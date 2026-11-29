@@ -50,12 +50,12 @@ public sealed class AnswerOrchestrator
                 {
                     // 字母可能是服务端映射后的结果，但答案文本更可信：
                     // 先按内容在本地选项里重新定位，内容匹配不上才用原字母。
-                    var resolved = AnswerTextResolver.Resolve(q, sr.AnswerText, sr.AnswerLetter);
-                    bool valid = q.Options.Count == 0 || resolved.Options.Count > 0;
+                    var dbResolved = AnswerTextResolver.Resolve(q, sr.AnswerText, sr.AnswerLetter);
+                    bool valid = q.Options.Count == 0 || dbResolved.Options.Count > 0;
 
-                    if (resolved.Letter.Length > 0 && valid)
+                    if (dbResolved.Letter.Length > 0 && valid)
                     {
-                        var hit = BuildFromDb(q, sr, resolved, sw);
+                        var hit = BuildFromDb(q, sr, dbResolved, sw);
                         _config.TodayCount++;
                         _config.TodayHit++;
                         AnswerReady?.Invoke(hit);
