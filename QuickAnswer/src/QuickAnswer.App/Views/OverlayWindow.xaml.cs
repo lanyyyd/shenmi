@@ -15,13 +15,20 @@ namespace QuickAnswer.App.Views;
 /// </summary>
 public sealed partial class OverlayWindow : Window
 {
-    private const int FullWidth = 232;
-    private const int FullHeight = 136;
-    private const int CompactHeight = 44;
+    private const int BaseWidth = 232;
+    private const int BaseHeight = 136;
+    private const int BaseCompactHeight = 44;
 
     private bool _compact;
     private bool _ready;
     private double _opacity = 0.30;
+
+    private double UiScale => Math.Clamp(App.Config.OverlayScale, 0.7, 1.6);
+    private int FullWidth => Math.Clamp((int)Math.Round(BaseWidth * UiScale), 176, 460);
+    private int FullHeight => Math.Clamp((int)Math.Round(BaseHeight * UiScale), 104, 300);
+    private int CompactHeight => Math.Clamp((int)Math.Round(BaseCompactHeight * UiScale), 34, 96);
+    private double LetterFontSize => Math.Clamp(App.Config.OverlayFontSize, 20, 120);
+    private double BodyFontSize => Math.Max(9.0, 12.0 * (LetterFontSize / 54.0));
 
     /// <summary>最近一次成功的答案。进度态结束后要能原样恢复。</summary>
     private AnswerResult? _lastResult;
@@ -153,24 +160,37 @@ public sealed partial class OverlayWindow : Window
 
         if (choiceLike && result.Letter.Length > 0)
         {
-            BigLetter.Visibility = Visibility.Visible;
+            ChoicePanel.Visibility = Visibility.Visible;
             TextScroller.Visibility = Visibility.Collapsed;
 
             BigLetter.Text = result.Letter;
-            // 多选答案（"A,C"）用略小字号，避免超出 232 的宽度
-            BigLetter.FontSize = result.Letter.Length > 1 ? 34 : 54;
+            // 多选答案（"A,C"）用略小字号，避免超出窗口宽度
+            BigLetter.FontSize = result.Letter.Length > 1
+                ? Math.Max(18, LetterFontSize * 0.63)
+                : LetterFontSize;
+
+            // 字母下面是屏幕上真实的那条选项文本，字母和内容始终跟着本地题目走。
+            ChoiceText.Text = result.Text;
+            ChoiceText.FontSize = Math.Max(9, BodyFontSize * 0.9);
+            ChoiceText.Visibility = _compact || string.IsNullOrWhiteSpace(result.Text)
+                ? Visibility.Collapsed
+                : Visibility.Visible;
         }
         else
         {
-            BigLetter.Visibility = Visibility.Collapsed;
+            ChoicePanel.Visibility = Visibility.Collapsed;
             TextScroller.Visibility = Visibility.Visible;
             BodyText.Text = string.IsNullOrWhiteSpace(result.Text) ? result.Detail : result.Text;
+            BodyText.FontSize = BodyFontSize;
+            BodyText.Visibility = _compact ? Visibility.Collapsed : Visibility.Visible;
         }
 
+        DetailLabel.Visibility = _compact ? Visibility.Collapsed : Visibility.Visible;
         DetailLabel.Text = result.LowConfidence
             ? result.Detail + " · 低置信"
             : result.Detail;
 
+        ApplyAppearance();
         SetOpacity(App.Config.OverlayOpacity);
         App.Config.OverlayLeft = (int)AppWindow.Position.X;
         App.Config.OverlayTop = (int)AppWindow.Position.Y;
@@ -189,10 +209,10 @@ public sealed partial class OverlayWindow : Window
         BusyRing.IsActive = true;
         Dot.Visibility = Visibility.Collapsed;
 
-        BigLetter.Visibility = Visibility.Collapsed;
+        ChoicePanel.Visibility = Visibility.Collapsed;
         TextScroller.Visibility = Visibility.Visible;
         BodyText.Text = text;
-        BodyText.FontSize = 13;
+        BodyText.FontSize = BodyFontSize + 1;
         BodyText.Foreground = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 147, 197, 253));
 
         SourceLabel.Text = "运行中";
@@ -223,21 +243,76 @@ public sealed partial class OverlayWindow : Window
         BusyRing.Visibility = Visibility.Collapsed;
         Dot.Visibility = Visibility.Visible;
 
-        BodyText.FontSize = 12;
-        BodyText.Foreground = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 226, 232, 240));
+        BodyText.FontSize = BodyFontSize;
+        BodyText.Foreground = new SolidColorBrush(TextColor());
+    }
+
+    /// <summary>设置页改动字号/颜色/透明度/尺寸后调用，立即生效。</summary>
+    public void ApplyAppearance()
+    {
+        var color = new SolidColorBrush(TextColor());
+        BigLetter.Foreground = color;
+        ChoiceText.Foreground = color;
+        BodyText.Foreground = new SolidColorBrush(TextColor());
+
+        if (_lastResult is { } last)
+        {
+            BigLetter.FontSize = last.Letter.Length > 1
+                ? Math.Max(18, LetterFontSize * 0.63)
+                : LetterFontSize;
+            ChoiceText.FontSize = Math.Max(9, BodyFontSize * 0.9);
+            BodyText.FontSize = BodyFontSize;
+        }
+
+        ChoiceText.MaxWidth = Math.Max(80, FullWidth - 32);
+        BodyText.LineHeight = Math.Max(14, BodyFontSize * 1.5);
+
+        ApplyWindowSize();
+    }
+
+    private void ApplyWindowSize()
+    {
+        try
+        {
+            int height = _compact ? CompactHeight : FullHeight;
+            WindowHelper.MoveTo(this, (int)AppWindow.Position.X, (int)AppWindow.Position.Y,
+                FullWidth, height);
+        }
+        catch
+        {
+        }
+    }
+
+    private Windows.UI.Color TextColor()
+    {
+        double opacity = Math.Clamp(App.Config.OverlayTextOpacity, 0.1, 1.0);
+        byte alpha = (byte)Math.Round(255 * opacity);
+        string hex = (App.Config.OverlayFontColor ?? "").Trim().TrimStart('#');
+        if (hex.Length == 6
+            && int.TryParse(hex, System.Globalization.NumberStyles.HexNumber, null, out int rgb))
+        {
+            return Windows.UI.Color.FromArgb(alpha,
+                (byte)((rgb >> 16) & 0xFF), (byte)((rgb >> 8) & 0xFF), (byte)(rgb & 0xFF));
+        }
+        return Windows.UI.Color.FromArgb(alpha, 255, 255, 255);
     }
 
     private void OnDoubleTapped(object sender, DoubleTappedRoutedEventArgs e)
     {
         _compact = !_compact;
+        ApplyWindowSize();
 
-        int h = _compact ? CompactHeight : FullHeight;
-        WindowHelper.MoveTo(this, (int)AppWindow.Position.X, (int)AppWindow.Position.Y, FullWidth, h);
+        if (_lastResult is { } last)
+        {
+            Render(last);
+            return;
+        }
 
         if (_compact)
         {
             BodyText.Visibility = Visibility.Collapsed;
             DetailLabel.Visibility = Visibility.Collapsed;
+            ChoiceText.Visibility = Visibility.Collapsed;
         }
         else
         {

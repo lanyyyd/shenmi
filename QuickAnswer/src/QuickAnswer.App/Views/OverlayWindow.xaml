@@ -34,8 +34,14 @@
 
         <!-- 答案主体 -->
         <Grid Grid.Row="1">
-            <TextBlock x:Name="BigLetter" Text="—" FontSize="54" FontWeight="Bold" Foreground="White"
-                       HorizontalAlignment="Center" VerticalAlignment="Center" />
+            <StackPanel x:Name="ChoicePanel" HorizontalAlignment="Center" VerticalAlignment="Center"
+                        Spacing="2">
+                <TextBlock x:Name="BigLetter" Text="—" FontSize="54" FontWeight="Bold" Foreground="White"
+                           HorizontalAlignment="Center" TextAlignment="Center" />
+                <TextBlock x:Name="ChoiceText" Text="" FontSize="10" Foreground="#FFE2E8F0"
+                           TextWrapping="Wrap" TextAlignment="Center" MaxLines="2" MaxWidth="200"
+                           TextTrimming="CharacterEllipsis" Visibility="Collapsed" />
+            </StackPanel>
 
             <ScrollViewer x:Name="TextScroller" Visibility="Collapsed"
                           VerticalScrollBarVisibility="Auto" Padding="10,0">

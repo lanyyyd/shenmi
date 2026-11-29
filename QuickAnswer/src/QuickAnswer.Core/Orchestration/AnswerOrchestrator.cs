@@ -46,16 +46,16 @@ public sealed class AnswerOrchestrator
             try
             {
                 var sr = await _api.SearchAsync(q, ct).ConfigureAwait(false);
-                if (sr is { Hit: true } && sr.Score >= _config.HitThreshold
-                    && !string.IsNullOrWhiteSpace(sr.AnswerLetter))
+                if (sr is { Hit: true } && sr.Score >= _config.HitThreshold)
                 {
-                    var keys = OptionMapper.SplitKeys(sr.AnswerLetter);
-                    bool valid = q.Options.Count == 0
-                                 || keys.All(k => q.Options.Any(o => o.Key.Equals(k, StringComparison.OrdinalIgnoreCase)));
+                    // 字母可能是服务端映射后的结果，但答案文本更可信：
+                    // 先按内容在本地选项里重新定位，内容匹配不上才用原字母。
+                    var resolved = AnswerTextResolver.Resolve(q, sr.AnswerText, sr.AnswerLetter);
+                    bool valid = q.Options.Count == 0 || resolved.Options.Count > 0;
 
-                    if (valid)
+                    if (resolved.Letter.Length > 0 && valid)
                     {
-                        var hit = BuildFromDb(q, sr, sw);
+                        var hit = BuildFromDb(q, sr, resolved, sw);
                         _config.TodayCount++;
                         _config.TodayHit++;
                         AnswerReady?.Invoke(hit);
@@ -110,19 +110,18 @@ public sealed class AnswerOrchestrator
         if (q.Type == QuestionType.Judge && (letter is "T" or "F"))
             letter = ResolveJudgeLetter(q, letter);
 
-        // ---------- 3. 校验 ----------
-        if (q.Options.Count > 0)
+        // ---------- 3. 以答案内容为准定位选项 ----------
+        var resolved = AnswerTextResolver.Resolve(q, dto.AnswerText, letter);
+        letter = resolved.Letter;
+
+        if (q.Options.Count > 0 && resolved.Options.Count == 0)
         {
-            var keys = OptionMapper.SplitKeys(letter);
-            if (keys.Length == 0 || keys.Any(k => q.Options.All(o => !o.Key.Equals(k, StringComparison.OrdinalIgnoreCase))))
-            {
-                var fail = AnswerResult.Fail("AI 返回的选项不在当前题目里");
-                AnswerReady?.Invoke(fail);
-                return fail;
-            }
+            var fail = AnswerResult.Fail("AI 返回的答案无法对应到当前选项");
+            AnswerReady?.Invoke(fail);
+            return fail;
         }
 
-        var result = BuildFromAi(q, dto, letter, solve, sw);
+        var result = BuildFromAi(q, dto, resolved, solve, sw);
         _config.TodayCount++;
         AnswerReady?.Invoke(result);
 
@@ -223,56 +222,48 @@ public sealed class AnswerOrchestrator
         _ => QuestionType.Unknown,
     };
 
-    private static AnswerResult BuildFromDb(ParsedQuestion q, SearchResponse sr, Stopwatch sw)
+    private static AnswerResult BuildFromDb(ParsedQuestion q, SearchResponse sr,
+        AnswerTextResolver.Resolved resolved, Stopwatch sw)
     {
-        var letter = sr.AnswerLetter ?? "";
-        var keys = OptionMapper.SplitKeys(letter);
+        // 优先展示本地真实选项文本：字母和内容都跟着屏幕上的题走。
+        var text = resolved.Options.Count > 0
+            ? string.Join("、", resolved.Options.Select(o => o.Text))
+            : (sr.AnswerText ?? "");
 
-        var result = new AnswerResult
+        return new AnswerResult
         {
             Type = q.Type,
-            Letter = letter,
-            Text = sr.AnswerText ?? "",
+            Letter = resolved.Letter,
+            Text = text,
             Confidence = sr.Score,
             Source = "题库",
             Detail = $"相似度 {sr.Score:P0} · {sw.ElapsedMilliseconds}ms",
             ElapsedMs = sw.ElapsedMilliseconds,
             LowConfidence = !string.Equals(sr.Confidence, "high", StringComparison.OrdinalIgnoreCase),
-            TargetOptions = q.Options
-                .Where(o => keys.Any(k => k.Equals(o.Key, StringComparison.OrdinalIgnoreCase)))
-                .ToList(),
+            TargetOptions = resolved.Options,
         };
-
-        if (result.Text.Length == 0)
-            result.Text = string.Join("、", result.TargetOptions.Select(o => o.Text));
-
-        return result;
     }
 
     private static AnswerResult BuildFromAi(
-        ParsedQuestion q, ApiAnswerDto dto, string letter, SolveResponse solve, Stopwatch sw)
+        ParsedQuestion q, ApiAnswerDto dto, AnswerTextResolver.Resolved resolved,
+        SolveResponse solve, Stopwatch sw)
     {
-        var keys = OptionMapper.SplitKeys(letter);
+        var text = resolved.Options.Count > 0
+            ? string.Join("、", resolved.Options.Select(o => o.Text))
+            : (dto.AnswerText ?? "");
 
-        var result = new AnswerResult
+        return new AnswerResult
         {
             Type = q.Type,
-            Letter = letter,
-            Text = dto.AnswerText ?? "",
+            Letter = resolved.Letter,
+            Text = text,
             Confidence = dto.Confidence,
             Source = "AI",
             Detail = $"{solve.Model ?? "AI"} · {(solve.ElapsedMs > 0 ? solve.ElapsedMs : sw.ElapsedMilliseconds)}ms",
             ElapsedMs = sw.ElapsedMilliseconds,
             LowConfidence = dto.Confidence < 0.6,
-            TargetOptions = q.Options
-                .Where(o => keys.Any(k => k.Equals(o.Key, StringComparison.OrdinalIgnoreCase)))
-                .ToList(),
+            TargetOptions = resolved.Options,
         };
-
-        if (result.Text.Length == 0 && result.TargetOptions.Count > 0)
-            result.Text = string.Join("、", result.TargetOptions.Select(o => o.Text));
-
-        return result;
     }
 
     private static string ResolveJudgeLetter(ParsedQuestion q, string tf)

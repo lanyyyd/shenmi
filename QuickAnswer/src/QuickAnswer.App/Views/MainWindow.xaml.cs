@@ -144,6 +144,19 @@ public sealed partial class MainWindow : Window
         OpacitySlider.Value = Math.Clamp(cfg.OverlayOpacity * 100, 0, 100);
         OpacityLabel.Text = DescribeOpacity(OpacitySlider.Value);
 
+        FontColorBox.Text = TryNormalizeHex(cfg.OverlayFontColor, out var colorHex)
+            ? colorHex : "#FFFFFF";
+        FontColorPreview.Background = new SolidColorBrush(ColorFromHex(FontColorBox.Text));
+
+        FontSizeSlider.Value = Math.Clamp(cfg.OverlayFontSize, 20, 100);
+        FontSizeLabel.Text = ((int)Math.Round(FontSizeSlider.Value)).ToString();
+
+        TextOpacitySlider.Value = Math.Clamp(cfg.OverlayTextOpacity * 100, 20, 100);
+        TextOpacityLabel.Text = $"{(int)Math.Round(TextOpacitySlider.Value)}%";
+
+        OverlayScaleSlider.Value = Math.Clamp(cfg.OverlayScale * 100, 70, 160);
+        OverlayScaleLabel.Text = $"{(int)Math.Round(OverlayScaleSlider.Value)}%";
+
         // 直接改 SelectedIndex 会触发 OnModeChanged，那里再写一次配置也无害（值没变）
         ModeBox.SelectedIndex = cfg.Mode == WorkMode.Vision ? 1 : 0;
 
@@ -1309,6 +1322,82 @@ public sealed partial class MainWindow : Window
             WindowHelper.ProtectFromCapture(this);
         else
             WindowHelper.DisableProtection(this);
+    }
+
+    private void OnFontColorChanged(object sender, TextChangedEventArgs e)
+    {
+        if (!_ready || FontColorPreview is null || FontColorBox is null)
+            return;
+        if (!TryNormalizeHex(FontColorBox.Text, out var hex))
+            return;
+
+        FontColorPreview.Background = new SolidColorBrush(ColorFromHex(hex));
+        App.Config.OverlayFontColor = hex;
+        _overlay?.ApplyAppearance();
+        App.Config.Save();
+    }
+
+    private void OnFontSizeChanged(object sender, RangeBaseValueChangedEventArgs e)
+    {
+        if (!_ready || FontSizeLabel is null)
+            return;
+
+        double size = Math.Round(e.NewValue);
+        FontSizeLabel.Text = size.ToString("0");
+        App.Config.OverlayFontSize = size;
+        _overlay?.ApplyAppearance();
+        App.Config.Save();
+    }
+
+    private void OnTextOpacityChanged(object sender, RangeBaseValueChangedEventArgs e)
+    {
+        if (!_ready || TextOpacityLabel is null)
+            return;
+
+        int pct = (int)Math.Round(e.NewValue);
+        TextOpacityLabel.Text = pct + "%";
+        App.Config.OverlayTextOpacity = pct / 100.0;
+        _overlay?.ApplyAppearance();
+        App.Config.Save();
+    }
+
+    private void OnOverlayScaleChanged(object sender, RangeBaseValueChangedEventArgs e)
+    {
+        if (!_ready || OverlayScaleLabel is null)
+            return;
+
+        int pct = (int)Math.Round(e.NewValue);
+        OverlayScaleLabel.Text = pct + "%";
+        App.Config.OverlayScale = pct / 100.0;
+        _overlay?.ApplyAppearance();
+        App.Config.Save();
+    }
+
+    private static bool TryNormalizeHex(string? text, out string normalized)
+    {
+        string value = (text ?? "").Trim().TrimStart('#');
+        if (value.Length == 6
+            && int.TryParse(value, System.Globalization.NumberStyles.HexNumber, null, out _))
+        {
+            normalized = "#" + value.ToUpperInvariant();
+            return true;
+        }
+
+        normalized = "";
+        return false;
+    }
+
+    private static Windows.UI.Color ColorFromHex(string? text, byte alpha = 255)
+    {
+        string value = (text ?? "").Trim().TrimStart('#');
+        if (value.Length == 6
+            && int.TryParse(value, System.Globalization.NumberStyles.HexNumber, null, out int rgb))
+        {
+            return Windows.UI.Color.FromArgb(alpha,
+                (byte)((rgb >> 16) & 0xFF), (byte)((rgb >> 8) & 0xFF), (byte)(rgb & 0xFF));
+        }
+
+        return Windows.UI.Color.FromArgb(alpha, 255, 255, 255);
     }
 
     private void OnOpacityChanged(object sender, RangeBaseValueChangedEventArgs e)

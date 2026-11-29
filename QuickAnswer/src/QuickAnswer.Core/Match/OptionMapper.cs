@@ -54,8 +54,8 @@ public static class OptionMapper
 
         var ln = new string[local.Count];
         var dn = new string[db.Count];
-        for (int i = 0; i < local.Count; i++) ln[i] = NormalizeOption(local[i].Text, local[i].Key);
-        for (int i = 0; i < db.Count; i++) dn[i] = NormalizeOption(db[i].Text, db[i].Key);
+        for (int i = 0; i < local.Count; i++) ln[i] = NormalizeOptionText(local[i].Text, local[i].Key);
+        for (int i = 0; i < db.Count; i++) dn[i] = NormalizeOptionText(db[i].Text, db[i].Key);
 
         bool fragile = db.Any(o => LooksFragile(o.Text)) || local.Any(o => LooksFragile(o.Text));
 
@@ -66,7 +66,7 @@ public static class OptionMapper
         var sim = new double[db.Count, local.Count];
         for (int i = 0; i < db.Count; i++)
             for (int j = 0; j < local.Count; j++)
-                sim[i, j] = OptionSimilarity(dn[i], ln[j]);
+                sim[i, j] = ScoreOption(dn[i], ln[j]);
 
         // 全局按相似度降序贪心，避免「先到先得」造成顺序依赖
         var pairs = new List<(int D, int L, double S)>(db.Count * local.Count);
@@ -120,8 +120,8 @@ public static class OptionMapper
         };
     }
 
-    /// <summary>判断题跨表述归一：「正确/是/T」都视作「对」。</summary>
-    private static string NormalizeOption(string text, string key)
+    /// <summary>判断题跨表述归一：「正确/是/T」都视作「对」；普通选项只做文本归一化。</summary>
+    public static string NormalizeOptionText(string text, string key = "")
     {
         var n = TextNormalizer.Normalize(text);
         if (n.Length == 0 && key.Length > 0)
@@ -161,7 +161,7 @@ public static class OptionMapper
         {
             for (int j = i + 1; j < normalized.Length; j++)
             {
-                if (OptionSimilarity(normalized[i], normalized[j]) >= 0.85)
+                if (ScoreOption(normalized[i], normalized[j]) >= 0.85)
                     return true;
             }
         }
@@ -174,7 +174,7 @@ public static class OptionMapper
     /// n-gram 相似度直接归零，但人看只是「错了一个字」。
     /// 长选项仍用 n-gram，对整段错位更鲁棒。
     /// </summary>
-    private static double OptionSimilarity(string a, string b)
+    public static double ScoreOption(string a, string b)
     {
         if (a.Length == 0 || b.Length == 0)
             return 0;

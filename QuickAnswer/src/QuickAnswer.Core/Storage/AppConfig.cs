@@ -76,6 +76,19 @@ public sealed class AppConfig
     /// <summary>true = 隐蔽模式（在题目上直接标注）；false = 悬浮窗。</summary>
     public bool StealthMode { get; set; }
 
+    // ---- 悬浮小窗外观 ----
+    /// <summary>答案字母字号（逻辑像素），20–120。</summary>
+    public double OverlayFontSize { get; set; } = 54;
+
+    /// <summary>小窗文字颜色，#RRGGBB。</summary>
+    public string OverlayFontColor { get; set; } = "#FFFFFF";
+
+    /// <summary>小窗文字不透明度 0.1–1.0（背景透明度是 OverlayOpacity）。</summary>
+    public double OverlayTextOpacity { get; set; } = 1.0;
+
+    /// <summary>小窗整体缩放 0.7–1.6，同时改变窗口尺寸。</summary>
+    public double OverlayScale { get; set; } = 1.0;
+
     public double OverlayOpacity { get; set; } = 0.30;
 
     public bool ClickThrough { get; set; } = true;
