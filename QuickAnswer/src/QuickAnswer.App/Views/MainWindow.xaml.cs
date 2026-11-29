@@ -144,18 +144,7 @@ public sealed partial class MainWindow : Window
         OpacitySlider.Value = Math.Clamp(cfg.OverlayOpacity * 100, 0, 100);
         OpacityLabel.Text = DescribeOpacity(OpacitySlider.Value);
 
-        FontColorBox.Text = TryNormalizeHex(cfg.OverlayFontColor, out var colorHex)
-            ? colorHex : "#FFFFFF";
-        FontColorPreview.Background = new SolidColorBrush(ColorFromHex(FontColorBox.Text));
-
-        FontSizeSlider.Value = Math.Clamp(cfg.OverlayFontSize, 20, 100);
-        FontSizeLabel.Text = ((int)Math.Round(FontSizeSlider.Value)).ToString();
-
-        TextOpacitySlider.Value = Math.Clamp(cfg.OverlayTextOpacity * 100, 20, 100);
-        TextOpacityLabel.Text = $"{(int)Math.Round(TextOpacitySlider.Value)}%";
-
-        OverlayScaleSlider.Value = Math.Clamp(cfg.OverlayScale * 100, 70, 160);
-        OverlayScaleLabel.Text = $"{(int)Math.Round(OverlayScaleSlider.Value)}%";
+        // 外观（字体颜色/字号/文字透明度/尺寸）在设置页里调，见 BuildOverlaySection
 
         // 直接改 SelectedIndex 会触发 OnModeChanged，那里再写一次配置也无害（值没变）
         ModeBox.SelectedIndex = cfg.Mode == WorkMode.Vision ? 1 : 0;
@@ -1127,7 +1116,7 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    /// <summary>设置页里的浮层设置：点击穿透、位置复位。</summary>
+    /// <summary>设置页里的浮层设置：点击穿透、外观（颜色/字号/文字透明度/尺寸）、位置复位。</summary>
     private UIElement BuildOverlaySection()
     {
         var box = new StackPanel { Spacing = 8, Margin = new Thickness(0, 4, 0, 0) };
@@ -1198,6 +1187,88 @@ public sealed partial class MainWindow : Window
         copyRow.Children.Add(copyToggle);
         box.Children.Add(copyRow);
 
+        // ---- 外观：普通小窗和隐蔽模式浮层共用同一套设置 ----
+        box.Children.Add(new TextBlock
+        {
+            Text = "外观（两种浮层共用）",
+            FontSize = 11,
+            Margin = new Thickness(0, 6, 0, 0),
+            Foreground = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 107, 114, 128)),
+        });
+
+        var colorRow = new Grid();
+        colorRow.Children.Add(new TextBlock
+        {
+            Text = "字体颜色",
+            FontSize = 12,
+            VerticalAlignment = VerticalAlignment.Center,
+        });
+
+        var colorPreview = new Border
+        {
+            Width = 18,
+            Height = 18,
+            CornerRadius = new CornerRadius(4),
+            BorderThickness = new Thickness(1),
+            BorderBrush = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 51, 65, 85)),
+        };
+
+        var colorBox = new TextBox
+        {
+            Width = 92,
+            Height = 32,
+            Text = TryNormalizeHex(App.Config.OverlayFontColor, out var colorHex) ? colorHex : "#FFFFFF",
+            PlaceholderText = "#RRGGBB",
+        };
+        colorPreview.Background = new SolidColorBrush(ColorFromHex(colorBox.Text));
+
+        colorBox.TextChanged += (_, _) =>
+        {
+            if (!TryNormalizeHex(colorBox.Text, out var value))
+                return;
+
+            colorPreview.Background = new SolidColorBrush(ColorFromHex(value));
+            App.Config.OverlayFontColor = value;
+            ApplyOverlayAppearance();
+            App.Config.Save();
+        };
+
+        var colorStack = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 8,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        colorStack.Children.Add(colorPreview);
+        colorStack.Children.Add(colorBox);
+        colorRow.Children.Add(colorStack);
+        box.Children.Add(colorRow);
+
+        AddSliderRow("答案字号", 20, 100, 2, Math.Clamp(App.Config.OverlayFontSize, 20, 100),
+            v => ((int)Math.Round(v)).ToString(), v =>
+            {
+                App.Config.OverlayFontSize = Math.Round(v);
+                ApplyOverlayAppearance();
+                App.Config.Save();
+            });
+
+        AddSliderRow("文字透明度", 20, 100, 5, Math.Clamp(App.Config.OverlayTextOpacity * 100, 20, 100),
+            v => $"{(int)Math.Round(v)}%", v =>
+            {
+                App.Config.OverlayTextOpacity = Math.Round(v) / 100.0;
+                ApplyOverlayAppearance();
+                App.Config.Save();
+            });
+
+        AddSliderRow("浮层大小", 70, 160, 5, Math.Clamp(App.Config.OverlayScale * 100, 70, 160),
+            v => $"{(int)Math.Round(v)}%", v =>
+            {
+                App.Config.OverlayScale = Math.Round(v) / 100.0;
+                ApplyOverlayAppearance();
+                App.Config.Save();
+            });
+
         var reset = new Button
         {
             Content = "把浮层复位到屏幕中央",
@@ -1205,6 +1276,57 @@ public sealed partial class MainWindow : Window
         };
         reset.Click += (_, _) => ResetOverlayPositions();
         box.Children.Add(reset);
+
+        void AddSliderRow(string title, double min, double max, double step, double value,
+            Func<double, string> format, Action<double> apply)
+        {
+            var grid = new Grid();
+
+            grid.Children.Add(new TextBlock
+            {
+                Text = title,
+                FontSize = 12,
+                VerticalAlignment = VerticalAlignment.Center,
+            });
+
+            var slider = new Slider
+            {
+                Width = 150,
+                Minimum = min,
+                Maximum = max,
+                StepFrequency = step,
+                Value = value,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+
+            var label = new TextBlock
+            {
+                Text = format(value),
+                FontSize = 11,
+                MinWidth = 48,
+                TextAlignment = TextAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+
+            var stack = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 8,
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            stack.Children.Add(slider);
+            stack.Children.Add(label);
+            grid.Children.Add(stack);
+
+            slider.ValueChanged += (_, e) =>
+            {
+                label.Text = format(e.NewValue);
+                apply(e.NewValue);
+            };
+
+            box.Children.Add(grid);
+        }
 
         return box;
     }
@@ -1324,53 +1446,11 @@ public sealed partial class MainWindow : Window
             WindowHelper.DisableProtection(this);
     }
 
-    private void OnFontColorChanged(object sender, TextChangedEventArgs e)
+    /// <summary>外观改动同时作用于普通小窗和隐蔽模式浮层。</summary>
+    private void ApplyOverlayAppearance()
     {
-        if (!_ready || FontColorPreview is null || FontColorBox is null)
-            return;
-        if (!TryNormalizeHex(FontColorBox.Text, out var hex))
-            return;
-
-        FontColorPreview.Background = new SolidColorBrush(ColorFromHex(hex));
-        App.Config.OverlayFontColor = hex;
         _overlay?.ApplyAppearance();
-        App.Config.Save();
-    }
-
-    private void OnFontSizeChanged(object sender, RangeBaseValueChangedEventArgs e)
-    {
-        if (!_ready || FontSizeLabel is null)
-            return;
-
-        double size = Math.Round(e.NewValue);
-        FontSizeLabel.Text = size.ToString("0");
-        App.Config.OverlayFontSize = size;
-        _overlay?.ApplyAppearance();
-        App.Config.Save();
-    }
-
-    private void OnTextOpacityChanged(object sender, RangeBaseValueChangedEventArgs e)
-    {
-        if (!_ready || TextOpacityLabel is null)
-            return;
-
-        int pct = (int)Math.Round(e.NewValue);
-        TextOpacityLabel.Text = pct + "%";
-        App.Config.OverlayTextOpacity = pct / 100.0;
-        _overlay?.ApplyAppearance();
-        App.Config.Save();
-    }
-
-    private void OnOverlayScaleChanged(object sender, RangeBaseValueChangedEventArgs e)
-    {
-        if (!_ready || OverlayScaleLabel is null)
-            return;
-
-        int pct = (int)Math.Round(e.NewValue);
-        OverlayScaleLabel.Text = pct + "%";
-        App.Config.OverlayScale = pct / 100.0;
-        _overlay?.ApplyAppearance();
-        App.Config.Save();
+        _stealth?.ApplyAppearance();
     }
 
     private static bool TryNormalizeHex(string? text, out string normalized)

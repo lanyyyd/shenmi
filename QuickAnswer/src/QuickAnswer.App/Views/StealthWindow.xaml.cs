@@ -51,6 +51,12 @@ public sealed partial class StealthWindow : Window
     private bool _ready;
     private bool _placed;
 
+    /// <summary>字号以设置里的 54 为基准等比换算，和普通小窗保持一致的观感。</summary>
+    private double FontScale => Math.Clamp(App.Config.OverlayFontSize, 20, 120) / 54.0;
+    private double UiScale => Math.Clamp(App.Config.OverlayScale, 0.7, 1.6);
+    private double LetterFontSize => Math.Clamp(40 * FontScale, 14, 96);
+    private double BodyFontSize => Math.Clamp(14.5 * FontScale, 8, 40);
+
     private bool _dragging;
     private int _dragCursorX, _dragCursorY;
     private int _dragOriginX, _dragOriginY;
@@ -163,13 +169,13 @@ public sealed partial class StealthWindow : Window
         LetterText.Visibility = Visibility.Collapsed;
         BodyText.Visibility = Visibility.Visible;
         BodyText.Text = text;
-        BodyText.FontSize = 15;
+        BodyText.FontSize = BodyFontSize + 1;
 
         SourceLabel.Text = "运行中";
         HintLabel.Text = HintText;
 
-        _logicalW = MinWidth;
-        _logicalH = MinHeight;
+        _logicalW = (int)Math.Round(MinWidth * UiScale);
+        _logicalH = (int)Math.Round(MinHeight * UiScale);
 
         ApplyOpacity();
 
@@ -207,7 +213,7 @@ public sealed partial class StealthWindow : Window
         BusyRing.Visibility = Visibility.Collapsed;
         Dot.Visibility = Visibility.Visible;
 
-        BodyText.FontSize = 14.5;
+        BodyText.FontSize = BodyFontSize;
     }
 
     public void Clear()
@@ -238,6 +244,22 @@ public sealed partial class StealthWindow : Window
         ApplyOpacity();
     }
 
+    /// <summary>设置页改动字体颜色/字号/文字透明度/尺寸后调用，立即生效。</summary>
+    public void ApplyAppearance()
+    {
+        if (_lastResult is { } last && ApplyContent(last))
+        {
+            ApplyOpacity();
+            PlaceWindow();
+
+            if (AppWindow.IsVisible)
+                WindowHelper.ShowNoActivate(this);
+            return;
+        }
+
+        ApplyOpacity();
+    }
+
     private bool ApplyContent(AnswerResult result)
     {
         RestoreChrome();
@@ -252,10 +274,11 @@ public sealed partial class StealthWindow : Window
 
         LetterText.Visibility = hasLetter ? Visibility.Visible : Visibility.Collapsed;
         LetterText.Text = letter;
-        LetterText.FontSize = letter.Length > 1 ? 26 : 40;
+        LetterText.FontSize = letter.Length > 1 ? LetterFontSize * 0.65 : LetterFontSize;
 
         BodyText.Visibility = text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
         BodyText.Text = text;
+        BodyText.FontSize = BodyFontSize;
 
         SourceLabel.Text = string.IsNullOrWhiteSpace(result.Detail)
             ? (result.Source.Length > 0 ? result.Source : "QuickAnswer")
@@ -278,26 +301,34 @@ public sealed partial class StealthWindow : Window
     /// </summary>
     private void MeasureCard(bool hasLetter, string letter, string text)
     {
-        int letterWidth = hasLetter ? (letter.Length > 1 ? 66 : 40) : 0;
+        double letterSize = hasLetter ? (letter.Length > 1 ? LetterFontSize * 0.65 : LetterFontSize) : 0;
+        int letterWidth = hasLetter ? (int)Math.Round(letter.Length * letterSize * 0.72) : 0;
 
         // 只有字母 → 小卡片；有正文 → 固定 300 宽，太长就换行 + 省略号，
-        // 不让窗口横着铺满屏幕
-        int width = text.Length == 0
+        // 不让窗口横着铺满屏幕。「浮层大小」在此基础上整体缩放。
+        int baseWidth = text.Length == 0
             ? (hasLetter ? LetterCardWidth : MinWidth)
             : TextCardWidth;
+        int width = (int)Math.Round(baseWidth * UiScale);
 
         int textWidth = Math.Max(60, width - SidePadding - (hasLetter ? letterWidth + 12 : 0));
-        int perLine = Math.Max(4, textWidth / 15);
+        double perChar = Math.Max(6.0, BodyFontSize * 0.95);
+        int perLine = Math.Max(4, (int)(textWidth / perChar));
         int lines = text.Length == 0
             ? 0
-            : Math.Clamp((text.Length + perLine - 1) / perLine, 1, 6);
+            : Math.Clamp((text.Length + perLine - 1) / perLine, 1, 8);
 
+        double lineHeight = Math.Max(14, BodyFontSize * 1.45);
         int bodyHeight = text.Length == 0
-            ? (hasLetter ? 46 : 18)
-            : Math.Max(lines * 21, hasLetter ? 46 : 21);
+            ? (hasLetter ? (int)Math.Round(Math.Max(letterSize * 1.2, lineHeight)) : (int)Math.Round(lineHeight))
+            : (int)Math.Round(Math.Max(lines * lineHeight, hasLetter ? letterSize * 1.2 : lineHeight));
 
-        _logicalW = width;
-        _logicalH = Math.Clamp(ChromeHeight + bodyHeight, MinHeight, MaxHeight);
+        int chrome = (int)Math.Round(ChromeHeight * UiScale);
+        int minHeight = (int)Math.Round(MinHeight * UiScale);
+        int maxHeight = (int)Math.Round(MaxHeight * UiScale);
+
+        _logicalW = Math.Max(160, width);
+        _logicalH = Math.Clamp(chrome + bodyHeight, minHeight, maxHeight);
     }
 
     private void ApplyOpacity()
@@ -321,15 +352,49 @@ public sealed partial class StealthWindow : Window
 
         bool noBg = alpha == 0;
 
-        LetterText.Foreground = new SolidColorBrush(noBg ? LetterColorNoBg : LetterColor);
-        BodyText.Foreground = new SolidColorBrush(noBg ? BodyColorNoBg : BodyColor);
+        byte textAlpha = (byte)Math.Round(255 * Math.Clamp(App.Config.OverlayTextOpacity, 0.1, 1.0));
+
+        bool custom = TryParseFontColor(out var customColor);
+        bool defaultWhite = customColor.R == 255 && customColor.G == 255 && customColor.B == 255;
+
+        if (custom && !(noBg && defaultWhite))
+        {
+            // 用户自己挑的颜色优先，文字透明度独立于背景透明度
+            var color = Windows.UI.Color.FromArgb(textAlpha, customColor.R, customColor.G, customColor.B);
+            LetterText.Foreground = new SolidColorBrush(color);
+            BodyText.Foreground = new SolidColorBrush(color);
+        }
+        else
+        {
+            // 默认白色 + 没有背景：白字压在白卷子上看不见，退回深色一套
+            LetterText.Foreground = new SolidColorBrush(WithAlpha(noBg ? LetterColorNoBg : LetterColor, textAlpha));
+            BodyText.Foreground = new SolidColorBrush(WithAlpha(noBg ? BodyColorNoBg : BodyColor, textAlpha));
+        }
 
         var minor = new SolidColorBrush(noBg
-            ? Windows.UI.Color.FromArgb(255, 71, 85, 105)
-            : Windows.UI.Color.FromArgb(255, 148, 163, 184));
+            ? Windows.UI.Color.FromArgb(textAlpha, 71, 85, 105)
+            : Windows.UI.Color.FromArgb(textAlpha, 148, 163, 184));
         SourceLabel.Foreground = minor;
         HintLabel.Foreground = minor;
     }
+
+    private static bool TryParseFontColor(out Windows.UI.Color color)
+    {
+        string hex = (App.Config.OverlayFontColor ?? "").Trim().TrimStart('#');
+        if (hex.Length == 6
+            && int.TryParse(hex, System.Globalization.NumberStyles.HexNumber, null, out int rgb))
+        {
+            color = Windows.UI.Color.FromArgb(255,
+                (byte)((rgb >> 16) & 0xFF), (byte)((rgb >> 8) & 0xFF), (byte)(rgb & 0xFF));
+            return true;
+        }
+
+        color = Windows.UI.Color.FromArgb(255, 255, 255, 255);
+        return false;
+    }
+
+    private static Windows.UI.Color WithAlpha(Windows.UI.Color color, byte alpha)
+        => Windows.UI.Color.FromArgb(alpha, color.R, color.G, color.B);
 
     // ---------------------------------------------------------------- 定位
 

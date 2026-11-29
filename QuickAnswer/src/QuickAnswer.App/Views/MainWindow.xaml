@@ -95,58 +95,6 @@
                     </StackPanel>
                 </Grid>
 
-                <!-- 小窗字体颜色 -->
-                <Grid>
-                    <TextBlock Text="字体颜色" FontSize="11" Foreground="{StaticResource QaSubBrush}"
-                               VerticalAlignment="Center" />
-                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8"
-                                VerticalAlignment="Center">
-                        <Border x:Name="FontColorPreview" Width="18" Height="18" CornerRadius="4"
-                                Background="White" BorderThickness="1" BorderBrush="#334155" />
-                        <TextBox x:Name="FontColorBox" Width="92" Height="32" Text="#FFFFFF"
-                                 PlaceholderText="#RRGGBB" TextChanged="OnFontColorChanged" />
-                    </StackPanel>
-                </Grid>
-
-                <!-- 小窗字号 -->
-                <Grid>
-                    <TextBlock Text="答案字号" FontSize="11" Foreground="{StaticResource QaSubBrush}"
-                               VerticalAlignment="Center" />
-                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="10"
-                                VerticalAlignment="Center">
-                        <Slider x:Name="FontSizeSlider" Width="168" Minimum="20" Maximum="100" Value="54"
-                                StepFrequency="2" ValueChanged="OnFontSizeChanged" />
-                        <TextBlock x:Name="FontSizeLabel" Text="54" FontSize="11" MinWidth="76"
-                                   TextAlignment="Right" Foreground="{StaticResource QaTextBrush}" />
-                    </StackPanel>
-                </Grid>
-
-                <!-- 小窗文字透明度 -->
-                <Grid>
-                    <TextBlock Text="文字透明度" FontSize="11" Foreground="{StaticResource QaSubBrush}"
-                               VerticalAlignment="Center" />
-                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="10"
-                                VerticalAlignment="Center">
-                        <Slider x:Name="TextOpacitySlider" Width="168" Minimum="20" Maximum="100" Value="100"
-                                StepFrequency="5" ValueChanged="OnTextOpacityChanged" />
-                        <TextBlock x:Name="TextOpacityLabel" Text="100%" FontSize="11" MinWidth="76"
-                                   TextAlignment="Right" Foreground="{StaticResource QaTextBrush}" />
-                    </StackPanel>
-                </Grid>
-
-                <!-- 小窗尺寸 -->
-                <Grid>
-                    <TextBlock Text="小窗大小" FontSize="11" Foreground="{StaticResource QaSubBrush}"
-                               VerticalAlignment="Center" />
-                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="10"
-                                VerticalAlignment="Center">
-                        <Slider x:Name="OverlayScaleSlider" Width="168" Minimum="70" Maximum="160" Value="100"
-                                StepFrequency="5" ValueChanged="OnOverlayScaleChanged" />
-                        <TextBlock x:Name="OverlayScaleLabel" Text="100%" FontSize="11" MinWidth="76"
-                                   TextAlignment="Right" Foreground="{StaticResource QaTextBrush}" />
-                    </StackPanel>
-                </Grid>
-
                 <!-- 开关区 -->
                 <StackPanel Spacing="10" Margin="0,2,0,2">
                     <Grid>
