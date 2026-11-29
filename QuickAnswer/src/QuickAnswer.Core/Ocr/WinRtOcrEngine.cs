@@ -13,6 +13,15 @@ public interface IOcrEngine
     string Name { get; }
     bool IsAvailable { get; }
 
+    /// <summary>不可用原因，界面上用来提示用户。</summary>
+    string? UnavailableReason { get; }
+
+    /// <summary>
+    /// true 表示引擎自己处理原图（PP-OCR 这类自然图像模型），
+    /// 调用方不要走为 Windows OCR 准备的灰度/二值化预处理。
+    /// </summary>
+    bool UsesRawImage { get; }
+
     /// <summary>
     /// 识别一张已经处理好的图。坐标按 <see cref="CapturedImage.Scale"/> 除回去，
     /// 再加上 <see cref="CapturedImage.SourceRect"/> 的偏移，得到屏幕坐标。
@@ -39,6 +48,7 @@ public sealed class WinRtOcrEngine : IOcrEngine
     public string Name => "Windows OCR";
     public bool IsAvailable => _engine is not null;
     public string? UnavailableReason { get; }
+    public bool UsesRawImage => false;
 
     private WinRtOcrEngine(OcrEngine? engine, string? reason)
     {

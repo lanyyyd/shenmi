@@ -60,6 +60,12 @@ public sealed class AppConfig
     /// <summary>OCR 前的放大倍数。小字识别率靠它，不要低于 1.5。实际会用自适应倍数覆盖。</summary>
     public double OcrScale { get; set; } = 2.0;
 
+    /// <summary>
+    /// OCR 认出来的文本像题目、但置信度/质量分过低时，自动改用 AI 识图兜底一次，
+    /// 而不是直接把"看不清"丢给用户。
+    /// </summary>
+    public bool AutoVisionFallback { get; set; } = true;
+
     /// <summary>保留最近 20 次识别样本（截图 + 文本）到 %LOCALAPPDATA%\QuickAnswer\diag，用于排查识别问题。</summary>
     public bool SaveDiagnostics { get; set; } = true;
 

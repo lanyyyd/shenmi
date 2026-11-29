@@ -5,8 +5,11 @@ using QuickAnswer.Core.Models;
 
 namespace QuickAnswer.Core.Parse;
 
-/// <summary>OCR 出来的一行文字 + 它在屏幕上的位置（物理像素）。</summary>
-public sealed record OcrTextLine(string Text, ScreenRect Rect);
+/// <summary>
+/// OCR 出来的一行文字 + 它在屏幕上的位置（物理像素）。
+/// Confidence 小于 0 表示引擎没有返回置信度（Windows OCR）。
+/// </summary>
+public sealed record OcrTextLine(string Text, ScreenRect Rect, double Confidence = -1);
 
 /// <summary>
 /// 把 OCR 的散乱文本还原成「题干 + 选项 + 题型」。

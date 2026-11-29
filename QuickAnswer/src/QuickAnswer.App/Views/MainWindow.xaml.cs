@@ -36,7 +36,7 @@ public sealed partial class MainWindow : Window
     /// <summary>视觉模式下截图缩到这个最长边再发出去。再大模型自己也会缩，白花 token。</summary>
     private const int VisionMaxSide = 1600;
 
-    private readonly WinRtOcrEngine _ocr;
+    private readonly IOcrEngine _ocr;
     private readonly OcrPipeline _pipeline;
     private readonly AnswerOrchestrator _orchestrator;
 
@@ -67,7 +67,7 @@ public sealed partial class MainWindow : Window
         // 隐蔽只作用于悬浮窗和标注层，不该让用户找不到主程序。
         AppWindow.IsShownInSwitchers = true;
 
-        _ocr = WinRtOcrEngine.Create();
+        _ocr = OcrEngineFactory.Create();
         _pipeline = new OcrPipeline(_ocr);
         OcrDiagnostics.Enabled = App.Config.SaveDiagnostics;
         _orchestrator = new AnswerOrchestrator(App.Api, App.Config)
@@ -105,6 +105,10 @@ public sealed partial class MainWindow : Window
         {
             SetStatus("OCR 不可用", "#FFDC2626");
             PreviewAnswer.Text = _ocr.UnavailableReason ?? "系统缺少 OCR 语言包";
+        }
+        else
+        {
+            SetStatus("OCR：" + _ocr.Name, "#FF166534");
         }
 
         _ = LoadModelsAsync();
@@ -404,6 +408,30 @@ public sealed partial class MainWindow : Window
             // 手动识别（force）不受此限，用户都主动点了，就照他的意思跑。
             if (!force && outcome.Quality.IsPoor)
             {
+                bool looksLikeQuestion = question.RawOcr.Length >= 6
+                        && TextNormalizer.ChineseRatio(question.RawOcr) >= 0.25;
+
+                // 文本像是题目，但引擎自己都没把握：直接让多模态模型看原图，
+                // 比把"看不清"丢给用户更有用。
+                if (App.Config.AutoVisionFallback && looksLikeQuestion)
+                {
+                    Post(() =>
+                    {
+                        SetStatus("OCR 置信度低，改用 AI 识图…", "#FFD97706");
+                        ShowProgressOnOverlay("OCR 不准，改用 AI 识图中…");
+                    });
+                    _ = OcrDiagnostics.SaveAsync(outcome, region, question, "质量分过低，转 AI 识图");
+
+                    // 先记指纹，避免同一帧因为 OCR 一直低分而反复走视觉模型。
+                    _lastFingerprint = BuildFingerprint(question);
+                    _lastTriggerUtc = DateTime.UtcNow;
+
+                    progressed = true;
+                    await RecognizeByVisionAsync(region, ct).ConfigureAwait(false);
+                    answered = true;
+                    return;
+                }
+
                 Post(() => SetStatus("这块看不清，建议重新框选", "#FFD97706"));
                 _ = OcrDiagnostics.SaveAsync(outcome, region, question, "质量分过低，未作答");
                 return;
@@ -638,6 +666,7 @@ public sealed partial class MainWindow : Window
                 var q = QuestionParser.Parse(outcome.Lines);
 
                 var sb = new StringBuilder();
+                sb.AppendLine($"引擎 {_ocr.Name}");
                 sb.AppendLine($"质量分 {outcome.Quality.Score:0.00}   {outcome.Variant} · {outcome.Scale:0.0}x · 第 {outcome.Attempts} 次 · {outcome.ElapsedMs}ms");
                 sb.AppendLine($"字数 {outcome.Quality.Chars} · 行 {outcome.Quality.Lines} · 中文 {outcome.Quality.ChineseRatio:P0} · 行高 {outcome.Quality.MedianLineHeight:0}px");
                 sb.AppendLine();

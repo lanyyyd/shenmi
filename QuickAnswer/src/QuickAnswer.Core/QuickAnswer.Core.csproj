@@ -10,4 +10,9 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
 
+  <ItemGroup>
+    <!-- PP-OCRv5 ONNX 推理（ONNX Runtime + SkiaSharp），中文识别模型见 Assets/ocr -->
+    <PackageReference Include="RapidOcrNet" Version="4.2.0" />
+  </ItemGroup>
+
 </Project>

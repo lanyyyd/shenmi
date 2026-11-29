@@ -56,7 +56,7 @@ public sealed class OcrPipeline
         if (best is null)
             return null;
 
-        if (!ct.IsCancellationRequested && best.Quality.Score < OcrQuality.Good)
+        if (!_engine.UsesRawImage && !ct.IsCancellationRequested && best.Quality.Score < OcrQuality.Good)
         {
             // 换一条通路：锐化对细笔画有效，但遇到浅底浅字、或者本身带噪点的截图反而更差
             var alt = await PassAsync(raw, scale, ImageVariant.Soft, 2, ct).ConfigureAwait(false);
@@ -64,7 +64,7 @@ public sealed class OcrPipeline
                 best = alt;
         }
 
-        if (!ct.IsCancellationRequested && best.Quality.Score < OcrQuality.Good)
+        if (!_engine.UsesRawImage && !ct.IsCancellationRequested && best.Quality.Score < OcrQuality.Good)
         {
             // 还是不行，多半是字太小。按实测行高把倍数提上去再试一次。
             double need = ClampScale(region, OcrQuality.SuggestScale(best.Quality.MedianLineHeight, scale));
@@ -86,7 +86,10 @@ public sealed class OcrPipeline
         if (ct.IsCancellationRequested)
             return null;
 
-        var img = ImagePreprocessor.Prepare(raw, scale, variant);
+        // PP-OCR 这类模型直接吃彩色原图；为 Windows OCR 做的灰度/反相/锐化会伤它的准确率。
+        CapturedImage? img = _engine.UsesRawImage
+            ? raw
+            : ImagePreprocessor.Prepare(raw, scale, variant);
         if (img is null)
             return null;
 
@@ -96,8 +99,8 @@ public sealed class OcrPipeline
         {
             Lines = lines,
             Quality = OcrQuality.Evaluate(lines),
-            Scale = scale,
-            Variant = variant.ToString(),
+            Scale = _engine.UsesRawImage ? 1.0 : scale,
+            Variant = _engine.UsesRawImage ? "Raw" : variant.ToString(),
             Attempts = attempt,
             Image = img,
         };

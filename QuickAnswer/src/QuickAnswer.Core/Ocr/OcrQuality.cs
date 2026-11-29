@@ -30,6 +30,7 @@ public readonly record struct OcrQuality(
 
         int chars = 0, cn = 0;
         var heights = new List<int>(lines.Count);
+        var confidences = new List<double>(lines.Count);
 
         foreach (var line in lines)
         {
@@ -46,6 +47,8 @@ public readonly record struct OcrQuality(
 
             if (line.Rect.Height > 0)
                 heights.Add(line.Rect.Height);
+            if (line.Confidence >= 0)
+                confidences.Add(line.Confidence);
         }
 
         if (chars == 0)
@@ -61,7 +64,15 @@ public readonly record struct OcrQuality(
         double lineScore = Math.Clamp(lines.Count / 3.0, 0, 1);
         double sizeScore = Math.Clamp(median / 14.0, 0, 1);
 
-        double score = 0.30 * textScore + 0.25 * cnScore + 0.15 * lineScore + 0.30 * sizeScore;
+        double heuristic = 0.30 * textScore + 0.25 * cnScore + 0.15 * lineScore + 0.30 * sizeScore;
+
+        // PP-OCR 这类引擎会返回真实置信度，以它为主；Windows OCR 没有置信度，退回启发式。
+        double score = heuristic;
+        if (confidences.Count >= Math.Max(1, lines.Count / 2))
+        {
+            double average = confidences.Average();
+            score = 0.75 * average + 0.25 * heuristic;
+        }
 
         return new OcrQuality(Math.Round(score, 3), chars, lines.Count, Math.Round(cnRatio, 3), median);
     }
