@@ -243,7 +243,8 @@ def map_options(local_options: list[dict], db_options: list[dict], db_answer: st
         or any(p in (o.get("text") or "") for o in local_options for p in FRAGILE_PHRASES)
 
     # 选项之间高度相似（增大/增加/减少/减小）时提高阈值，宁可失败也不串位
-    threshold = 0.65
+    # 0.65 对 OCR 错一个字已经偏严；0.60 仍能挡住无关选项。
+    threshold = 0.60
     for i in range(len(dn)):
         for j in range(i + 1, len(dn)):
             if option_similarity(dn[i], dn[j]) >= 0.85:
@@ -298,8 +299,79 @@ def _load_options(raw: Any) -> list[dict]:
         return []
 
 
+def _variants_for(ids: list[int]) -> dict[int, list[str]]:
+    """批量取题目的历史 OCR 变体，让它们一起参与相似度计算。"""
+    out: dict[int, list[str]] = {}
+    if not ids:
+        return out
+
+    for start in range(0, len(ids), 400):
+        chunk = ids[start:start + 400]
+        marks = ",".join("?" * len(chunk))
+        for row in query_all(
+            f"SELECT question_id, stem_norm FROM qa_variants WHERE question_id IN ({marks})",
+            chunk,
+        ):
+            norm = row["stem_norm"] or ""
+            if norm:
+                out.setdefault(int(row["question_id"]), []).append(norm)
+    return out
+
+
+def _answer_by_text(local_options: list[dict], db_options: list[dict],
+                    db_answer_text: str, db_answer_letter: str) -> str:
+    """选项对不齐时，用题库答案文本到本地选项里找最像的一个。
+
+    只在题干高度相似时调用，并要求最佳匹配明显高于第二候选，
+    避免「增大/增加」这类近似选项串位。
+    """
+    answer = normalize(db_answer_text or "")
+    if not answer:
+        target_key = (db_answer_letter or "").strip().upper()
+        for option in db_options:
+            if str(option.get("key", "")).strip().upper() == target_key:
+                answer = _norm_option(option.get("text", ""), option.get("key", ""))
+                break
+    if not answer:
+        return ""
+
+    scored = []
+    for option in local_options:
+        key = str(option.get("key", "")).strip().upper()
+        norm = _norm_option(option.get("text", ""), key)
+        scored.append((option_similarity(answer, norm), key))
+    scored.sort(reverse=True)
+    if not scored:
+        return ""
+
+    best_sim, best_key = scored[0]
+    second_sim = scored[1][0] if len(scored) > 1 else 0.0
+    if best_sim >= 0.62 and (best_sim >= 0.85 or best_sim - second_sim >= 0.12):
+        return best_key
+    return ""
+
+
+def _remember_variant(qid: int, stem_norm: str) -> None:
+    """把本次命中的 OCR 写法记成变体，下次同样的错字能直接命中。"""
+    if not stem_norm:
+        return
+    count = query_one(
+        "SELECT COUNT(*) AS c FROM qa_variants WHERE question_id = ?", (qid,))["c"]
+    if count and int(count) >= 50:
+        return
+    if query_one(
+        "SELECT id FROM qa_variants WHERE question_id = ? AND stem_norm = ? LIMIT 1",
+        (qid, stem_norm),
+    ):
+        return
+    execute(
+        "INSERT INTO qa_variants (question_id, stem_norm, raw_ocr) VALUES (?,?,?)",
+        (qid, stem_norm, ""),
+    )
+
+
 def search(stem: str, options: list[dict], qtype: str = "choice") -> dict:
-    """两段式检索：索引粗筛 → Python 精排 → 选项映射校验。"""
+    """两段式检索：索引粗筛 → 变体/精排 → 选项映射校验。"""
     ensure_schema()
 
     stem_norm = normalize(stem)
@@ -310,6 +382,8 @@ def search(stem: str, options: list[dict], qtype: str = "choice") -> dict:
     if not rows:
         return {"hit": False, "reason": "题库无候选"}
 
+    variants = _variants_for([int(r["id"]) for r in rows])
+
     best: Optional[dict] = None
     best_score = 0.0
     best_reason = "相似度过低"
@@ -317,28 +391,42 @@ def search(stem: str, options: list[dict], qtype: str = "choice") -> dict:
     for row in rows:
         db_stem = row["stem_norm"] or ""
         stem_sim = dice(stem_norm, db_stem)
+        # 历史 OCR 变体也算：同一道题别人读成别的错字时也能命中。
+        for variant in variants.get(int(row["id"]), ()):
+            stem_sim = max(stem_sim, dice(stem_norm, variant))
 
         db_opts = _load_options(row["options"])
         opt_sim = 0.0
         if db_opts and options:
             opt_sim = _avg_option_similarity(options, db_opts)
 
-        score = 0.7 * stem_sim + 0.3 * opt_sim if db_opts else stem_sim
+        if db_opts:
+            ok, local_key, reason, _fragile = map_options(
+                options, db_opts, row["answer_letter"] or "")
+            if ok:
+                # 选项能一一对上，比逐项相似度更强的证据，直接给满分。
+                opt_sim = 1.0
+            elif stem_sim >= 0.90:
+                # 选项数量不一致/个别选项 OCR 缺失时，按答案文本兜底定位。
+                local_key = _answer_by_text(
+                    options, db_opts, row["answer_text"] or "", row["answer_letter"] or "")
+                if local_key:
+                    ok = True
+                    opt_sim = max(opt_sim, 0.85)
+            if not ok:
+                best_reason = reason
+                continue
+
+            answer_letter = local_key
+            score = 0.7 * stem_sim + 0.3 * opt_sim
+        else:
+            answer_letter = row["answer_letter"] or ""
+            score = stem_sim
 
         if score <= best_score:
             continue
 
         best_score = score
-
-        if db_opts:
-            ok, local_key, reason, _fragile = map_options(options, db_opts, row["answer_letter"] or "")
-            if not ok:
-                best_reason = reason
-                continue
-            answer_letter = local_key
-        else:
-            answer_letter = row["answer_letter"] or ""
-
         best = {
             "hit": True,
             "question_id": row["id"],
@@ -354,6 +442,7 @@ def search(stem: str, options: list[dict], qtype: str = "choice") -> dict:
         return {"hit": False, "reason": best_reason, "best_score": round(best_score, 4)}
 
     execute("UPDATE qa_questions SET hit_count = hit_count + 1 WHERE id = ?", (best["question_id"],))
+    _remember_variant(best["question_id"], stem_norm)
     return best
 
 
@@ -371,27 +460,32 @@ def _candidates(stem_norm: str) -> list:
     if len(rows) >= 5:
         return rows
 
-    # OCR 开头就可能错字，head 对不上。题库还小，扫一遍更稳。
+    # OCR 开头就可能错字，head 对不上。题库还小的时候全表扫最稳，
+    # 5000 条以内（典型场景只有几十到几百条）开销可以忽略。
     total = query_one("SELECT COUNT(*) AS c FROM qa_questions")["c"]
-    if total and total <= 20000:
+    if total and total <= 5000:
         return query_all(
             "SELECT * FROM qa_questions WHERE status IN ('verified','pending') "
-            "ORDER BY id DESC LIMIT 3000"
+            "ORDER BY id DESC LIMIT 5000"
         )
 
     return rows
 
 
 def _avg_option_similarity(local: list[dict], db: list[dict]) -> float:
+    """每个题库选项找最相似的本地选项后取平均，不要求顺序一致。
+
+    题目 App 经常打乱选项顺序，按 index 逐个比较会让正确答案的分数无端掉到阈值以下。
+    """
     if not local or not db:
         return 0.0
-    n = min(len(local), len(db))
+
+    ln = [_norm_option(o.get("text", ""), o.get("key", "")) for o in local]
+    dn = [_norm_option(o.get("text", ""), o.get("key", "")) for o in db]
     total = 0.0
-    for i in range(n):
-        a = _norm_option(local[i].get("text", ""), local[i].get("key", ""))
-        b = _norm_option(db[i].get("text", ""), db[i].get("key", ""))
-        total += option_similarity(a, b)
-    return total / n
+    for b in dn:
+        total += max((option_similarity(b, a) for a in ln), default=0.0)
+    return total / len(dn)
 
 
 # ============================================================ 上报与投票
