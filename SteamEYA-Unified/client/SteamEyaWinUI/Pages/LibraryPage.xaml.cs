@@ -43,6 +43,9 @@ public sealed partial class LibraryPage : Page, INotifyPropertyChanged
     private string _openListPath = "/";
     private bool _openListConfigured;
 
+    // OpenList 文件路径 → 已解析的存储方直链。目录来回切换后仍能按它认出队列里的任务。
+    private readonly Dictionary<string, string> _resolvedUrls = new(StringComparer.Ordinal);
+
     public LibraryPage()
     {
         InitializeComponent();
@@ -188,6 +191,17 @@ public sealed partial class LibraryPage : Page, INotifyPropertyChanged
 
         _openListPath = snapshot.Path;
         _all = [.. snapshot.Items];
+
+        // 之前下载过的文件换过目录再回来，恢复直链以便按钮显示「已加入」而不是又变回「下载」。
+        foreach (var item in _all)
+        {
+            if (!string.IsNullOrEmpty(item.FullPath) &&
+                _resolvedUrls.TryGetValue(item.FullPath, out var resolved))
+            {
+                item.SetResolvedUrl(resolved);
+            }
+        }
+
         _categories = [];
         _syncedAt = null;
         _fromCache = false;
@@ -493,7 +507,7 @@ public sealed partial class LibraryPage : Page, INotifyPropertyChanged
 
     // ---------------- 下载 ----------------
 
-    private void OnActionClick(object sender, RoutedEventArgs e)
+    private async void OnActionClick(object sender, RoutedEventArgs e)
     {
         if ((sender as FrameworkElement)?.Tag is not LibraryResourceItem item)
         {
@@ -525,11 +539,33 @@ public sealed partial class LibraryPage : Page, INotifyPropertyChanged
             return;
         }
 
+        // OpenList 的 /d 代理可能对游客 401，先换存储方直链（raw_url）再加入下载队列。
+        var downloadUrl = item.Url;
+        if (_source == LibrarySource.OpenList && !string.IsNullOrEmpty(item.FullPath))
+        {
+            try
+            {
+                var openListBase = OpenListService.NormalizeBaseUrl(
+                    AppState.SettingsService.Load().OpenListUrl ?? AppSettings.DefaultOpenListUrl);
+                var resolved = await OpenListService.ResolveDownloadUrlAsync(openListBase, item.FullPath);
+                if (!string.IsNullOrWhiteSpace(resolved))
+                {
+                    item.SetResolvedUrl(resolved);
+                    _resolvedUrls[item.FullPath] = resolved;
+                    downloadUrl = resolved;
+                }
+            }
+            catch (Exception ex)
+            {
+                AppLog.Warn($"获取 OpenList 直链失败，改用站内直链：{ex.Message}");
+            }
+        }
+
         try
         {
             var settings = AppState.SettingsService.Load();
             var directory = DownloadPaths.ResolveDirectory(settings);
-            var task = DownloadManager.Instance.Enqueue(item.Url, directory, settings.DownloadThreadCount);
+            var task = DownloadManager.Instance.Enqueue(downloadUrl, directory, settings.DownloadThreadCount);
 
             item.SetState(LibraryDownloadState.InQueue);
             AppState.ShowStatus(

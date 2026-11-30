@@ -126,6 +126,69 @@ internal static class OpenListService
         return new OpenListSnapshot { Path = targetPath, Items = items };
     }
 
+    /// <summary>
+    /// 点击下载时用 /api/fs/get 取存储方直链（raw_url）。
+    /// 部分站点的 /d 代理对游客返回 401，而 raw_url 是云存储的签名直链，支持 Range；
+    /// 取不到（例如本地存储）时退回 /d 直链。
+    /// </summary>
+    public static async Task<string> ResolveDownloadUrlAsync(
+        string baseUrl,
+        string path,
+        CancellationToken cancellationToken = default)
+    {
+        var normalizedBase = NormalizeBaseUrl(baseUrl);
+        if (normalizedBase.Length == 0)
+        {
+            throw new InvalidOperationException("没有配置 OpenList 地址");
+        }
+
+        var targetPath = NormalizePath(path);
+        var requestBody = new OpenListGetRequest { Path = targetPath };
+
+        using var request = new HttpRequestMessage(HttpMethod.Post, normalizedBase + "/api/fs/get")
+        {
+            Content = new StringContent(
+                JsonSerializer.Serialize(requestBody, LibraryJsonContext.Default.OpenListGetRequest),
+                Encoding.UTF8,
+                "application/json")
+        };
+        request.Headers.UserAgent.ParseAdd("TeaTT-Pocket/1.0");
+        request.Headers.Accept.ParseAdd("application/json");
+
+        using var response = await Http
+            .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
+            .ConfigureAwait(false);
+
+        if (!response.IsSuccessStatusCode)
+        {
+            throw new HttpRequestException($"{(int)response.StatusCode} {response.ReasonPhrase}");
+        }
+
+        await using var stream = await response.Content
+            .ReadAsStreamAsync(cancellationToken)
+            .ConfigureAwait(false);
+
+        var payload = await JsonSerializer
+            .DeserializeAsync(stream, LibraryJsonContext.Default.OpenListGetResponse, cancellationToken)
+            .ConfigureAwait(false);
+
+        if (payload is null)
+        {
+            throw new InvalidOperationException("OpenList 没有返回有效数据");
+        }
+
+        if (payload.Code != 200)
+        {
+            throw new InvalidOperationException(
+                string.IsNullOrWhiteSpace(payload.Message) ? $"code={payload.Code}" : payload.Message!);
+        }
+
+        var rawUrl = payload.Data?.RawUrl;
+        return string.IsNullOrWhiteSpace(rawUrl)
+            ? BuildDownloadUrl(normalizedBase, targetPath, null)
+            : rawUrl!;
+    }
+
     private static string EncodePath(string path)
     {
         if (string.IsNullOrEmpty(path) || path == "/")

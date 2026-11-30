@@ -119,6 +119,41 @@ internal sealed class OpenListListData
     public bool Write { get; set; }
 }
 
+/// <summary>POST /api/fs/get 的请求体：拿单个文件的真实下载地址。</summary>
+internal sealed class OpenListGetRequest
+{
+    [JsonPropertyName("path")]
+    public string Path { get; set; } = "/";
+
+    [JsonPropertyName("password")]
+    public string Password { get; set; } = "";
+}
+
+internal sealed class OpenListGetResponse
+{
+    [JsonPropertyName("code")]
+    public int Code { get; set; }
+
+    [JsonPropertyName("message")]
+    public string? Message { get; set; }
+
+    [JsonPropertyName("data")]
+    public OpenListGetData? Data { get; set; }
+}
+
+internal sealed class OpenListGetData
+{
+    [JsonPropertyName("name")]
+    public string? Name { get; set; }
+
+    [JsonPropertyName("is_dir")]
+    public bool IsDir { get; set; }
+
+    /// <summary>存储方直链（可能是带时效签名的 CDN 地址）；本地存储可能为空。</summary>
+    [JsonPropertyName("raw_url")]
+    public string? RawUrl { get; set; }
+}
+
 internal sealed class OpenListEntry
 {
     [JsonPropertyName("name")]
@@ -200,12 +235,16 @@ public sealed partial class LibraryResourceItem : INotifyPropertyChanged
 
     public string Title { get; }
 
-    public string Url { get; }
+    /// <summary>下载地址；OpenList 文件在点击下载时会被替换成存储方直链。</summary>
+    public string Url { get; private set; }
 
     /// <summary>OpenList 中的完整路径；官方资源库条目为空。</summary>
     public string FullPath { get; }
 
     public bool IsFolder => _isFolder;
+
+    /// <summary>OpenList 解析出存储方直链后写回，下载状态按它匹配队列。</summary>
+    internal void SetResolvedUrl(string url) => Url = url;
 
     public string Category { get; }
 
@@ -307,4 +346,6 @@ public sealed partial class LibraryResourceItem : INotifyPropertyChanged
 [JsonSerializable(typeof(LibraryCacheDocument))]
 [JsonSerializable(typeof(OpenListListRequest))]
 [JsonSerializable(typeof(OpenListListResponse))]
+[JsonSerializable(typeof(OpenListGetRequest))]
+[JsonSerializable(typeof(OpenListGetResponse))]
 internal sealed partial class LibraryJsonContext : JsonSerializerContext;
