@@ -341,6 +341,7 @@ internal static class SettingsSyncService
         {
             AppState.UiColorService.Apply(settings.UiColor, settings.UiColorAnimated, settings.Theme);
             MainWindow.Instance?.ApplyTheme(UiColorService.ResolveElementTheme(settings.Theme, settings.UiColor));
+            GlassEffectService.Apply(settings);
             MainWindow.Instance?.ApplyCustomBackground(settings);
         });
     }

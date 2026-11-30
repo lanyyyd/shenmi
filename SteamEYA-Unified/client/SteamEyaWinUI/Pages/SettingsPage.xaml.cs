@@ -96,6 +96,18 @@ public sealed partial class SettingsPage : Page, INotifyPropertyChanged
                 _syncing = false;
             }
 
+            // 玻璃材质下拉项内容是本地化的，重置 SelectedItem 强制刷新显示。
+            var glassMaterial = GlassMaterialComboBox.SelectedItem;
+            if (glassMaterial is not null)
+            {
+                _syncing = true;
+                GlassMaterialComboBox.SelectedItem = null;
+                GlassMaterialComboBox.SelectedItem = glassMaterial;
+                _syncing = false;
+            }
+
+            UpdateGlassControls();
+
             // 未设置时 SteamPathText 显示的是本地化占位文案，需随语言刷新（已设置时是中性路径，刷新无副作用）。
             UpdateSteamPathText();
 
@@ -264,6 +276,15 @@ public sealed partial class SettingsPage : Page, INotifyPropertyChanged
             CustomBackgroundOpacitySlider.Value = Math.Clamp(settings.CustomBackgroundOpacity, 0.1, 0.9);
             UpdateCustomBackgroundControls();
             DownloadThreadBox.Value = Math.Clamp(settings.DownloadThreadCount, 1, 256);
+            GlassEnabledToggle.IsOn = settings.GlassEnabled;
+            GlassEffectToggle.IsOn = settings.GlassEffectEnabled;
+            GlassMaterialComboBox.SelectedItem =
+                FindByTag(GlassMaterialComboBox, NormalizeGlassMaterial(settings.GlassMaterial)) ??
+                GlassMaterialComboBox.Items[0];
+            GlassBlurSlider.Value = Math.Clamp(settings.GlassBlurRadius, 0, 64);
+            GlassRefractionSlider.Value = Math.Clamp(settings.GlassRefractionStrength, 0, 128);
+            GlassDispersionSlider.Value = Math.Clamp(settings.GlassDispersionStrength, 0, 16);
+            GlassTintSlider.Value = Math.Clamp(settings.GlassTintOpacity, 0, 1);
             RefreshMirrorList();
             BuildNotifyModeItems(settings.NotificationMode);
             IslandDurationBox.Value = Math.Clamp(settings.IslandDurationSeconds, 1, 30);
@@ -283,6 +304,7 @@ public sealed partial class SettingsPage : Page, INotifyPropertyChanged
         DataFolderPathText.Text = AppState.SettingsService.AppFolderPath;
         UpdateSteamPathText();
         UpdateDownloadDirText();
+        UpdateGlassControls();
     }
 
     /// <summary>显示当前持久化的 Steam 安装目录；未设置时显示占位文案（启动会自动检测）。</summary>
@@ -629,6 +651,8 @@ public sealed partial class SettingsPage : Page, INotifyPropertyChanged
     {
         MainWindow.Instance?.ApplyTheme(UiColorService.ResolveElementTheme(settings.Theme, settings.UiColor));
         AppState.UiColorService.Apply(settings.UiColor, settings.UiColorAnimated, settings.Theme);
+        // 玻璃画刷的兜底色跟随深浅主题，主题切换后刷新一次。
+        GlassEffectService.Apply(settings);
         UpdateThemeColorControls(settings);
     }
 
@@ -682,6 +706,143 @@ public sealed partial class SettingsPage : Page, INotifyPropertyChanged
         MainWindow.Instance?.ApplyTheme(UiColorService.ResolveElementTheme(settings.Theme, settings.UiColor));
         UpdateThemeColorControls(settings);
         SettingsSyncService.NotifyChanged();
+    }
+
+    // ---------- 液体玻璃 ----------
+
+    private static string NormalizeGlassMaterial(string? material) =>
+        string.Equals(material, "Frosted", StringComparison.OrdinalIgnoreCase) ? "Frosted" : "Liquid";
+
+    private void GlassEnabledToggle_Toggled(object sender, RoutedEventArgs e)
+    {
+        if (_syncing)
+        {
+            return;
+        }
+
+        SaveGlassSettings(settings => settings.GlassEnabled = GlassEnabledToggle.IsOn);
+    }
+
+    private void GlassEffectToggle_Toggled(object sender, RoutedEventArgs e)
+    {
+        if (_syncing)
+        {
+            return;
+        }
+
+        SaveGlassSettings(settings => settings.GlassEffectEnabled = GlassEffectToggle.IsOn);
+    }
+
+    private void GlassMaterialComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_syncing || (GlassMaterialComboBox.SelectedItem as ComboBoxItem)?.Tag is not string material)
+        {
+            return;
+        }
+
+        SaveGlassSettings(settings => settings.GlassMaterial = NormalizeGlassMaterial(material));
+    }
+
+    private void GlassBlurSlider_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
+    {
+        if (_syncing)
+        {
+            return;
+        }
+
+        SaveGlassSettings(settings => settings.GlassBlurRadius = Math.Clamp(e.NewValue, 0, 64));
+    }
+
+    private void GlassRefractionSlider_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
+    {
+        if (_syncing)
+        {
+            return;
+        }
+
+        SaveGlassSettings(settings => settings.GlassRefractionStrength = Math.Clamp(e.NewValue, 0, 128));
+    }
+
+    private void GlassDispersionSlider_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
+    {
+        if (_syncing)
+        {
+            return;
+        }
+
+        SaveGlassSettings(settings => settings.GlassDispersionStrength = Math.Clamp(e.NewValue, 0, 16));
+    }
+
+    private void GlassTintSlider_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
+    {
+        if (_syncing)
+        {
+            return;
+        }
+
+        SaveGlassSettings(settings => settings.GlassTintOpacity = Math.Clamp(e.NewValue, 0, 1));
+    }
+
+    private void GlassResetButton_Click(object sender, RoutedEventArgs e)
+    {
+        var settings = AppState.SettingsService.Load();
+        settings.GlassBlurRadius = AppSettings.DefaultGlassBlurRadius;
+        settings.GlassRefractionStrength = AppSettings.DefaultGlassRefractionStrength;
+        settings.GlassDispersionStrength = AppSettings.DefaultGlassDispersionStrength;
+        settings.GlassTintOpacity = AppSettings.DefaultGlassTintOpacity;
+        AppState.SettingsService.Save(settings);
+        GlassEffectService.Apply(settings);
+
+        _syncing = true;
+        try
+        {
+            GlassBlurSlider.Value = settings.GlassBlurRadius;
+            GlassRefractionSlider.Value = settings.GlassRefractionStrength;
+            GlassDispersionSlider.Value = settings.GlassDispersionStrength;
+            GlassTintSlider.Value = settings.GlassTintOpacity;
+        }
+        finally
+        {
+            _syncing = false;
+        }
+
+        UpdateGlassControls();
+        SettingsSyncService.NotifyChanged();
+    }
+
+    /// <summary>落盘并即时套用到已挂载的玻璃画刷。</summary>
+    private void SaveGlassSettings(Action<AppSettings> mutate)
+    {
+        var settings = AppState.SettingsService.Load();
+        mutate(settings);
+        AppState.SettingsService.Save(settings);
+        GlassEffectService.Apply(settings);
+        UpdateGlassControls();
+        SettingsSyncService.NotifyChanged();
+    }
+
+    /// <summary>按总开关 / 玻璃效果 / 材质决定各控件是否可用，并提示系统不支持的情况。</summary>
+    private void UpdateGlassControls()
+    {
+        var available = GlassEffectService.IsAvailable;
+        var settings = AppState.SettingsService.Load();
+        var masterOn = available && settings.GlassEnabled;
+        var effectOn = masterOn && settings.GlassEffectEnabled;
+        var frosted = string.Equals(NormalizeGlassMaterial(settings.GlassMaterial), "Frosted", StringComparison.Ordinal);
+
+        GlassEnabledToggle.IsEnabled = available;
+        GlassEffectToggle.IsEnabled = masterOn;
+        GlassMaterialComboBox.IsEnabled = effectOn;
+        GlassBlurSlider.IsEnabled = effectOn;
+        GlassRefractionSlider.IsEnabled = effectOn && !frosted;
+        GlassDispersionSlider.IsEnabled = effectOn && !frosted;
+        GlassTintSlider.IsEnabled = effectOn;
+        GlassResetButton.IsEnabled = available;
+
+        GlassStatusText.Text = available
+            ? string.Empty
+            : Loc.T("Settings_Glass_Unsupported");
+        GlassStatusText.Visibility = available ? Visibility.Collapsed : Visibility.Visible;
     }
 
     // ---------- 自定义背景 ----------

@@ -151,6 +151,9 @@ public sealed partial class MainWindow : Window
         // 首次启动即解析并持久化 Steam 安装路径（之后上号直接复用，不再每次探测）。
         // 等内容进入可视树（XamlRoot 就绪）后再跑，检测失败才需要弹框。
         RootNavigationView.Loaded += OnRootNavigationViewLoaded;
+        // 玻璃画刷不会自动跟随 XamlRoot 的 DPI，进入可视树后补一次栅格化比例。
+        RootNavigationView.Loaded += (_, _) =>
+            GlassEffectService.UpdateRasterizationScale(RootNavigationView.XamlRoot?.RasterizationScale ?? 1);
         // 界面进入可视树（XamlRoot 就绪）后再检查更新并弹「检测到新版本」。
         RootNavigationView.Loaded += (_, _) => _ = RunStartupUpdateCheckAsync();
 

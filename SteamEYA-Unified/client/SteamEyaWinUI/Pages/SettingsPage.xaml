@@ -158,6 +158,129 @@
                 </Grid>
             </Border>
 
+            <!-- 液体玻璃：卡片材质总开关、玻璃效果开关、材质与光学参数 -->
+            <Border Style="{StaticResource CardBorderStyle}">
+                <StackPanel Spacing="12">
+                    <StackPanel Spacing="2">
+                        <TextBlock
+                            Text="{x:Bind Strings.Get('Settings_Glass_Section'), Mode=OneWay}"
+                            Style="{StaticResource SectionTitleTextStyle}" />
+                        <TextBlock
+                            Text="{x:Bind Strings.Get('Settings_Glass_Desc'), Mode=OneWay}"
+                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                            TextWrapping="Wrap" />
+                    </StackPanel>
+
+                    <Grid ColumnSpacing="16">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock
+                            Grid.Column="0"
+                            VerticalAlignment="Center"
+                            Text="{x:Bind Strings.Get('Settings_Glass_Enable'), Mode=OneWay}"
+                            TextWrapping="Wrap" />
+                        <ToggleSwitch
+                            x:Name="GlassEnabledToggle"
+                            Grid.Column="1"
+                            VerticalAlignment="Center"
+                            OnContent="{x:Null}"
+                            OffContent="{x:Null}"
+                            Toggled="GlassEnabledToggle_Toggled" />
+                    </Grid>
+
+                    <Grid ColumnSpacing="16">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock
+                            Grid.Column="0"
+                            VerticalAlignment="Center"
+                            Text="{x:Bind Strings.Get('Settings_Glass_Effect'), Mode=OneWay}"
+                            TextWrapping="Wrap" />
+                        <ToggleSwitch
+                            x:Name="GlassEffectToggle"
+                            Grid.Column="1"
+                            VerticalAlignment="Center"
+                            OnContent="{x:Null}"
+                            OffContent="{x:Null}"
+                            Toggled="GlassEffectToggle_Toggled" />
+                    </Grid>
+
+                    <Grid ColumnSpacing="16">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock
+                            Grid.Column="0"
+                            VerticalAlignment="Center"
+                            Text="{x:Bind Strings.Get('Settings_Glass_Material'), Mode=OneWay}"
+                            TextWrapping="Wrap" />
+                        <ComboBox
+                            x:Name="GlassMaterialComboBox"
+                            Grid.Column="1"
+                            MinWidth="180"
+                            VerticalAlignment="Center"
+                            SelectionChanged="GlassMaterialComboBox_SelectionChanged">
+                            <ComboBoxItem Tag="Liquid" Content="{x:Bind Strings.Get('Settings_Glass_Material_Liquid'), Mode=OneWay}" />
+                            <ComboBoxItem Tag="Frosted" Content="{x:Bind Strings.Get('Settings_Glass_Material_Frosted'), Mode=OneWay}" />
+                        </ComboBox>
+                    </Grid>
+
+                    <Slider
+                        x:Name="GlassBlurSlider"
+                        Header="{x:Bind Strings.Get('Settings_Glass_Blur'), Mode=OneWay}"
+                        Minimum="0"
+                        Maximum="64"
+                        StepFrequency="1"
+                        ValueChanged="GlassBlurSlider_ValueChanged" />
+                    <Slider
+                        x:Name="GlassRefractionSlider"
+                        Header="{x:Bind Strings.Get('Settings_Glass_Refraction'), Mode=OneWay}"
+                        Minimum="0"
+                        Maximum="128"
+                        StepFrequency="1"
+                        ValueChanged="GlassRefractionSlider_ValueChanged" />
+                    <Slider
+                        x:Name="GlassDispersionSlider"
+                        Header="{x:Bind Strings.Get('Settings_Glass_Dispersion'), Mode=OneWay}"
+                        Minimum="0"
+                        Maximum="16"
+                        StepFrequency="0.1"
+                        ValueChanged="GlassDispersionSlider_ValueChanged" />
+                    <Slider
+                        x:Name="GlassTintSlider"
+                        Header="{x:Bind Strings.Get('Settings_Glass_Tint'), Mode=OneWay}"
+                        Minimum="0"
+                        Maximum="1"
+                        StepFrequency="0.01"
+                        ValueChanged="GlassTintSlider_ValueChanged" />
+
+                    <Grid ColumnSpacing="12">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock
+                            x:Name="GlassStatusText"
+                            Grid.Column="0"
+                            VerticalAlignment="Center"
+                            FontSize="12"
+                            TextWrapping="Wrap"
+                            Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        <Button
+                            x:Name="GlassResetButton"
+                            Grid.Column="1"
+                            Click="GlassResetButton_Click">
+                            <TextBlock Text="{x:Bind Strings.Get('Settings_Glass_Reset'), Mode=OneWay}" />
+                        </Button>
+                    </Grid>
+                </StackPanel>
+            </Border>
+
             <!-- 自定义背景：图片（含 GIF）或视频（静音循环），二选一 -->
             <Border Style="{StaticResource CardBorderStyle}">
                 <StackPanel Spacing="10">
