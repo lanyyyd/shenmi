@@ -2,6 +2,7 @@ using Microsoft.UI;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
 using SteamEyaWinUI.Services;
 
 namespace SteamEyaWinUI;
@@ -146,6 +147,18 @@ public sealed partial class LoginWindow : Window
         {
             ShowInfo("当前注册需要邀请码，但暂无可用邀请码，请联系管理员", InfoBarSeverity.Warning);
         }
+    }
+
+    /// <summary>在输入框里按回车等同点击登录/注册按钮。</summary>
+    private void OnCredentialKeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        if (e.Key != Windows.System.VirtualKey.Enter || !AuthButton.IsEnabled)
+        {
+            return;
+        }
+
+        e.Handled = true;
+        OnAuthClick(AuthButton, new RoutedEventArgs());
     }
 
     private async void OnAuthClick(object sender, RoutedEventArgs e)

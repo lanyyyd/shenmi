@@ -1,10 +1,8 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
-    <!-- net10.0：net8.0 的 Native AOT 有 WinUI GC 挂死缺陷（dotnet/runtime#104582，.NET 9+ 才修复）。
-         目标 Windows SDK 提到 26100：WinUI.Composition.Hlsl / WinUI.LiquidGlass 的投影与 winmd
-         只提供 net10.0-windows10.0.26100 资产；最低运行系统仍由 TargetPlatformMinVersion 控制。 -->
-    <TargetFramework>net10.0-windows10.0.26100.0</TargetFramework>
+    <!-- net10.0：net8.0 的 Native AOT 有 WinUI GC 挂死缺陷（dotnet/runtime#104582，.NET 9+ 才修复）。 -->
+    <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
     <TargetPlatformMinVersion>10.0.17763.0</TargetPlatformMinVersion>
     <RootNamespace>SteamEyaWinUI</RootNamespace>
     <ApplicationManifest>app.manifest</ApplicationManifest>
@@ -83,16 +81,6 @@
          避免 WindowsAppSDK 元包拖入 onnxruntime/DirectML/AI 等无用载荷（约 40 MB）。
          自包含模式下 WinUI 组件包自带运行时 DLL，无需 Runtime 包。 -->
     <PackageReference Include="Microsoft.WindowsAppSDK.WinUI" Version="2.2.1" />
-    <!-- 液体玻璃材质（MIT，https://github.com/Millennium-Science-Technology-R-D-Inst/WinUI.Composition.Hlsl）。
-         只取 core 包的 LiquidGlassBrush；不引 WinUI.LiquidGlass 控件包，避免无用的控件模板与 VCLibs 依赖。 -->
-    <PackageReference Include="WinUI.Composition.Hlsl" Version="1.3.1" />
-    <!-- 消费第三方 WinRT 组件（winmd + 原生实现）需要 CsWinRT 的构建目标：
-         处理 WindowsMetadataReference、复制实现 DLL，并开启免清单激活（unpackaged）。 -->
-    <PackageReference Include="Microsoft.Windows.CsWinRT" Version="2.3.1" />
-    <!-- WinUI.Composition.Hlsl 的 nuspec 依赖写的是最低 WindowsAppSDK 1.6（单体包）。
-         本项目已改用拆分后的 WinUI 2.2.1 组件包，再拉 1.6 单体包会重复引入旧投影与 targets。
-         这里显式钉住 1.6 版本但 ExcludeAssets=all：只满足依赖图下限，不消费它的任何资产。 -->
-    <PackageReference Include="Microsoft.WindowsAppSDK" Version="1.6.240829007" ExcludeAssets="all" PrivateAssets="all" />
   </ItemGroup>
 
   <!-- 构建期校验：这个 DLL 丢了系统通知会静默退化成「注册失败」，只有真机点测试通知才发现。

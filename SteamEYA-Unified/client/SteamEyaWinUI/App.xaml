@@ -25,6 +25,12 @@
             <SolidColorBrush x:Key="AuroraGlassButtonBrush" Color="#7AFFFFFF" />
             <SolidColorBrush x:Key="AuroraGlassInputBrush" Color="#B8FFFFFF" />
             <SolidColorBrush x:Key="AuroraGlassBorderBrush" Color="#8FFFFFFF" />
+            <!-- 卡片玻璃高光描边：左上偏亮、右下稍暗，配合亚克力形成边缘反光。 -->
+            <LinearGradientBrush x:Key="CardGlassBorderBrush" StartPoint="0,0" EndPoint="1,1">
+                <GradientStop Color="#B8FFFFFF" Offset="0" />
+                <GradientStop Color="#33FFFFFF" Offset="0.55" />
+                <GradientStop Color="#7AFFFFFF" Offset="1" />
+            </LinearGradientBrush>
             <SolidColorBrush x:Key="AuroraPaneBrush" Color="#70FFFFFF" />
             <SolidColorBrush x:Key="AuroraTableHeaderBrush" Color="#38FFFFFF" />
             <SolidColorBrush x:Key="AuroraNavHoverBrush" Color="#4DFFFFFF" />
@@ -92,7 +98,7 @@
             <!-- 卡片容器 -->
             <Style x:Key="CardBorderStyle" TargetType="Border">
                 <Setter Property="Background" Value="{ThemeResource AuroraGlassBrush}" />
-                <Setter Property="BorderBrush" Value="{ThemeResource AuroraGlassBorderBrush}" />
+                <Setter Property="BorderBrush" Value="{ThemeResource CardGlassBorderBrush}" />
                 <Setter Property="BorderThickness" Value="1" />
                 <Setter Property="CornerRadius" Value="16" />
                 <Setter Property="Padding" Value="18" />

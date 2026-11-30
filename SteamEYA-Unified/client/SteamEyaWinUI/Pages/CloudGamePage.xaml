@@ -146,7 +146,7 @@
                 <RowDefinition Height="*" />
             </Grid.RowDefinitions>
             <StackPanel Grid.Row="0" Orientation="Horizontal" Spacing="10">
-                <TextBlock Text="账号状态（点任意账号即可选中）" Style="{StaticResource SubtitleTextBlockStyle}" />
+                <TextBlock Text="账号列表（点任意账号即可选中）" Style="{StaticResource SubtitleTextBlockStyle}" />
                 <Button Content="刷新" Click="OnRefreshStatus" />
             </StackPanel>
             <ListView

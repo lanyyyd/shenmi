@@ -245,30 +245,15 @@ internal sealed class AppSettings
     /// <summary>是否每秒自动旋转界面主题色。</summary>
     public bool UiColorAnimated { get; set; }
 
-    /// <summary>液体玻璃总开关：关闭后卡片回到普通半透明样式（默认开启）。</summary>
+    /// <summary>玻璃效果总开关：关闭后卡片回到普通半透明样式（默认开启）。</summary>
     public bool GlassEnabled { get; set; } = true;
 
-    /// <summary>玻璃效果开关：关闭后保留半透明卡片但不再做模糊/折射，适合低配或远程桌面。</summary>
+    /// <summary>玻璃效果开关：关闭后保留半透明卡片但不再采样背景，适合低配或远程桌面。</summary>
     public bool GlassEffectEnabled { get; set; } = true;
 
-    /// <summary>玻璃材质：Liquid（液体玻璃，带折射与色散）/ Frosted（磨砂玻璃，只模糊不形变）。</summary>
-    public string GlassMaterial { get; set; } = "Liquid";
+    public const double DefaultGlassTintOpacity = 0.3;
 
-    public const double DefaultGlassBlurRadius = 12;
-    public const double DefaultGlassRefractionStrength = 24;
-    public const double DefaultGlassDispersionStrength = 1.2;
-    public const double DefaultGlassTintOpacity = 0.08;
-
-    /// <summary>玻璃模糊半径（DIP），范围 0–64。</summary>
-    public double GlassBlurRadius { get; set; } = DefaultGlassBlurRadius;
-
-    /// <summary>液体玻璃折射强度，范围 0–128；磨砂材质下忽略。</summary>
-    public double GlassRefractionStrength { get; set; } = DefaultGlassRefractionStrength;
-
-    /// <summary>液体玻璃色散强度，范围 0–16；磨砂材质下忽略。</summary>
-    public double GlassDispersionStrength { get; set; } = DefaultGlassDispersionStrength;
-
-    /// <summary>玻璃色调不透明度，范围 0–1。</summary>
+    /// <summary>玻璃浓度（亚克力色调不透明度），范围 0–1。</summary>
     public double GlassTintOpacity { get; set; } = DefaultGlassTintOpacity;
 
     /// <summary>

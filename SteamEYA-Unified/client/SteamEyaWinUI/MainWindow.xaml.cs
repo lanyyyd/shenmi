@@ -151,9 +151,6 @@ public sealed partial class MainWindow : Window
         // 首次启动即解析并持久化 Steam 安装路径（之后上号直接复用，不再每次探测）。
         // 等内容进入可视树（XamlRoot 就绪）后再跑，检测失败才需要弹框。
         RootNavigationView.Loaded += OnRootNavigationViewLoaded;
-        // 玻璃画刷不会自动跟随 XamlRoot 的 DPI，进入可视树后补一次栅格化比例。
-        RootNavigationView.Loaded += (_, _) =>
-            GlassEffectService.UpdateRasterizationScale(RootNavigationView.XamlRoot?.RasterizationScale ?? 1);
         // 界面进入可视树（XamlRoot 就绪）后再检查更新并弹「检测到新版本」。
         RootNavigationView.Loaded += (_, _) => _ = RunStartupUpdateCheckAsync();
 
@@ -175,6 +172,7 @@ public sealed partial class MainWindow : Window
         var offline = SessionState.Offline;
         LoginNavItem.Visibility = offline ? Visibility.Collapsed : Visibility.Visible;
         CloudGameNavItem.Visibility = offline ? Visibility.Collapsed : Visibility.Visible;
+        CachedAccountsNavItem.Visibility = offline ? Visibility.Collapsed : Visibility.Visible;
         CloudSaveNavItem.Visibility = offline ? Visibility.Collapsed : Visibility.Visible;
         AboutNavItem.Visibility = offline ? Visibility.Collapsed : Visibility.Visible;
 
@@ -616,6 +614,7 @@ public sealed partial class MainWindow : Window
             "chat" => typeof(ChatPage),
             "library" => typeof(LibraryPage),
             "toolbox" => typeof(ToolboxPage),
+            "cachedAccounts" => typeof(CachedAccountsPage),
             "cloudSave" => typeof(CloudSavePage),
             "lanTransfer" => typeof(LanTransferPage),
             "tools" => typeof(ToolsPage),
@@ -889,6 +888,7 @@ public sealed partial class MainWindow : Window
         CloudGameNavItem.Content = Loc.T("Nav_CloudGame");
         ChatNavItem.Content = Loc.T("Nav_Chat");
         LibraryNavItem.Content = Loc.T("Nav_Library");
+        CachedAccountsNavItem.Content = Loc.T("Nav_CachedAccounts");
         ToolboxNavItem.Content = Loc.T("Nav_Toolbox");
         CloudSaveNavItem.Content = Loc.T("Nav_CloudSave");
         LanTransferNavItem.Content = Loc.T("Nav_LanTransfer");

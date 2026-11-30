@@ -60,223 +60,194 @@
                 </Grid>
             </Border>
 
-            <!-- 语言：用 ComboBox 而非堆叠单选，既紧凑（避免页面出现多余滚动条）又适配可增长的语言列表 -->
+            <!-- 语言与外观：语言、主题、玻璃效果合并为一组，减少设置页卡片数量 -->
             <Border Style="{StaticResource CardBorderStyle}">
-                <Grid ColumnSpacing="16">
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="*" />
-                        <ColumnDefinition Width="Auto" />
-                    </Grid.ColumnDefinitions>
-                    <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
-                        <TextBlock
-                            Text="{x:Bind Strings.Get('Settings_Language_Section'), Mode=OneWay}"
-                            Style="{StaticResource SectionTitleTextStyle}" />
-                        <TextBlock
-                            Text="{x:Bind Strings.Get('Settings_Language_Desc'), Mode=OneWay}"
-                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                            TextWrapping="Wrap" />
-                    </StackPanel>
-                    <!-- 语言自称名不随界面语言变化；选项在 code-behind 按已加载语言包动态生成 -->
-                    <ComboBox
-                        x:Name="LanguageComboBox"
-                        Grid.Column="1"
-                        MinWidth="180"
-                        VerticalAlignment="Center"
-                        SelectionChanged="LanguageComboBox_SelectionChanged" />
-                </Grid>
-            </Border>
-
-            <!-- 主题 -->
-            <Border Style="{StaticResource CardBorderStyle}">
-                <Grid ColumnSpacing="16">
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="*" />
-                        <ColumnDefinition Width="Auto" />
-                    </Grid.ColumnDefinitions>
-                    <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
-                        <TextBlock
-                            Text="{x:Bind Strings.Get('Settings_Theme_Section'), Mode=OneWay}"
-                            Style="{StaticResource SectionTitleTextStyle}" />
-                        <TextBlock
-                            Text="{x:Bind Strings.Get('Settings_Theme_Desc'), Mode=OneWay}"
-                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                            TextWrapping="Wrap" />
-                    </StackPanel>
-                    <StackPanel
-                        Grid.Column="1"
-                        Orientation="Horizontal"
-                        Spacing="8"
-                        VerticalAlignment="Center">
-                        <ComboBox
-                            x:Name="ThemeComboBox"
-                            MinWidth="180"
-                            VerticalAlignment="Center"
-                            SelectionChanged="ThemeComboBox_SelectionChanged">
-                            <ComboBoxItem Tag="Default" Content="{x:Bind Strings.Get('Settings_Theme_System'), Mode=OneWay}" />
-                            <ComboBoxItem Tag="Light" Content="{x:Bind Strings.Get('Settings_Theme_Light'), Mode=OneWay}" />
-                            <ComboBoxItem Tag="Dark" Content="{x:Bind Strings.Get('Settings_Theme_Dark'), Mode=OneWay}" />
-                            <ComboBoxItem Tag="Custom" Content="{x:Bind Strings.Get('Settings_Theme_Custom'), Mode=OneWay}" />
-                        </ComboBox>
-                        <!-- 仅在「自定义」主题下可见：挑主题色 / 复位主题色 -->
-                        <Button
-                            x:Name="ThemeColorButton"
-                            MinWidth="0"
-                            VerticalAlignment="Center"
-                            Visibility="Collapsed">
-                            <StackPanel Orientation="Horizontal" Spacing="8">
-                                <Border
-                                    x:Name="ThemeColorSwatch"
-                                    Width="18"
-                                    Height="18"
-                                    CornerRadius="4"
-                                    BorderThickness="1"
-                                    BorderBrush="{ThemeResource AuroraGlassBorderBrush}"
-                                    Background="{ThemeResource CustomUiBrush}" />
-                                <TextBlock Text="{x:Bind Strings.Get('Settings_Theme_Color_Button'), Mode=OneWay}" />
-                            </StackPanel>
-                            <Button.Flyout>
-                                <Flyout>
-                                    <StackPanel Spacing="8">
-                                        <ColorPicker
-                                            x:Name="ThemeColorPicker"
-                                            IsAlphaEnabled="False"
-                                            IsAlphaSliderVisible="False"
-                                            IsAlphaTextInputVisible="False"
-                                            ColorChanged="ThemeColorPicker_ColorChanged" />
-                                        <Button
-                                            HorizontalAlignment="Right"
-                                            MinWidth="0"
-                                            Click="ResetThemeColorButton_Click">
-                                            <TextBlock Text="{x:Bind Strings.Get('Settings_Theme_Color_Reset'), Mode=OneWay}" />
-                                        </Button>
-                                    </StackPanel>
-                                </Flyout>
-                            </Button.Flyout>
-                        </Button>
-                    </StackPanel>
-                </Grid>
-            </Border>
-
-            <!-- 液体玻璃：卡片材质总开关、玻璃效果开关、材质与光学参数 -->
-            <Border Style="{StaticResource CardBorderStyle}">
-                <StackPanel Spacing="12">
+                <StackPanel Spacing="16">
                     <StackPanel Spacing="2">
                         <TextBlock
-                            Text="{x:Bind Strings.Get('Settings_Glass_Section'), Mode=OneWay}"
+                            Text="{x:Bind Strings.Get('Settings_Appearance_Section'), Mode=OneWay}"
                             Style="{StaticResource SectionTitleTextStyle}" />
                         <TextBlock
-                            Text="{x:Bind Strings.Get('Settings_Glass_Desc'), Mode=OneWay}"
+                            Text="{x:Bind Strings.Get('Settings_Appearance_Desc'), Mode=OneWay}"
                             Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                             TextWrapping="Wrap" />
                     </StackPanel>
 
+                    <!-- 语言：用 ComboBox 而非堆叠单选，既紧凑又适配可增长的语言列表 -->
                     <Grid ColumnSpacing="16">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*" />
                             <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
-                        <TextBlock
-                            Grid.Column="0"
-                            VerticalAlignment="Center"
-                            Text="{x:Bind Strings.Get('Settings_Glass_Enable'), Mode=OneWay}"
-                            TextWrapping="Wrap" />
-                        <ToggleSwitch
-                            x:Name="GlassEnabledToggle"
-                            Grid.Column="1"
-                            VerticalAlignment="Center"
-                            OnContent="{x:Null}"
-                            OffContent="{x:Null}"
-                            Toggled="GlassEnabledToggle_Toggled" />
-                    </Grid>
-
-                    <Grid ColumnSpacing="16">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*" />
-                            <ColumnDefinition Width="Auto" />
-                        </Grid.ColumnDefinitions>
-                        <TextBlock
-                            Grid.Column="0"
-                            VerticalAlignment="Center"
-                            Text="{x:Bind Strings.Get('Settings_Glass_Effect'), Mode=OneWay}"
-                            TextWrapping="Wrap" />
-                        <ToggleSwitch
-                            x:Name="GlassEffectToggle"
-                            Grid.Column="1"
-                            VerticalAlignment="Center"
-                            OnContent="{x:Null}"
-                            OffContent="{x:Null}"
-                            Toggled="GlassEffectToggle_Toggled" />
-                    </Grid>
-
-                    <Grid ColumnSpacing="16">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*" />
-                            <ColumnDefinition Width="Auto" />
-                        </Grid.ColumnDefinitions>
-                        <TextBlock
-                            Grid.Column="0"
-                            VerticalAlignment="Center"
-                            Text="{x:Bind Strings.Get('Settings_Glass_Material'), Mode=OneWay}"
-                            TextWrapping="Wrap" />
+                        <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
+                            <TextBlock
+                                Text="{x:Bind Strings.Get('Settings_Language_Section'), Mode=OneWay}"
+                                Style="{StaticResource SectionTitleTextStyle}" />
+                            <TextBlock
+                                Text="{x:Bind Strings.Get('Settings_Language_Desc'), Mode=OneWay}"
+                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                TextWrapping="Wrap" />
+                        </StackPanel>
+                        <!-- 语言自称名不随界面语言变化；选项在 code-behind 按已加载语言包动态生成 -->
                         <ComboBox
-                            x:Name="GlassMaterialComboBox"
+                            x:Name="LanguageComboBox"
                             Grid.Column="1"
                             MinWidth="180"
                             VerticalAlignment="Center"
-                            SelectionChanged="GlassMaterialComboBox_SelectionChanged">
-                            <ComboBoxItem Tag="Liquid" Content="{x:Bind Strings.Get('Settings_Glass_Material_Liquid'), Mode=OneWay}" />
-                            <ComboBoxItem Tag="Frosted" Content="{x:Bind Strings.Get('Settings_Glass_Material_Frosted'), Mode=OneWay}" />
-                        </ComboBox>
+                            SelectionChanged="LanguageComboBox_SelectionChanged" />
                     </Grid>
 
-                    <Slider
-                        x:Name="GlassBlurSlider"
-                        Header="{x:Bind Strings.Get('Settings_Glass_Blur'), Mode=OneWay}"
-                        Minimum="0"
-                        Maximum="64"
-                        StepFrequency="1"
-                        ValueChanged="GlassBlurSlider_ValueChanged" />
-                    <Slider
-                        x:Name="GlassRefractionSlider"
-                        Header="{x:Bind Strings.Get('Settings_Glass_Refraction'), Mode=OneWay}"
-                        Minimum="0"
-                        Maximum="128"
-                        StepFrequency="1"
-                        ValueChanged="GlassRefractionSlider_ValueChanged" />
-                    <Slider
-                        x:Name="GlassDispersionSlider"
-                        Header="{x:Bind Strings.Get('Settings_Glass_Dispersion'), Mode=OneWay}"
-                        Minimum="0"
-                        Maximum="16"
-                        StepFrequency="0.1"
-                        ValueChanged="GlassDispersionSlider_ValueChanged" />
-                    <Slider
-                        x:Name="GlassTintSlider"
-                        Header="{x:Bind Strings.Get('Settings_Glass_Tint'), Mode=OneWay}"
-                        Minimum="0"
-                        Maximum="1"
-                        StepFrequency="0.01"
-                        ValueChanged="GlassTintSlider_ValueChanged" />
+                    <Rectangle Height="1" Fill="{ThemeResource AuroraGlassBorderBrush}" Opacity="0.55" />
 
-                    <Grid ColumnSpacing="12">
+                    <!-- 主题 -->
+                    <Grid ColumnSpacing="16">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*" />
                             <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
-                        <TextBlock
-                            x:Name="GlassStatusText"
-                            Grid.Column="0"
-                            VerticalAlignment="Center"
-                            FontSize="12"
-                            TextWrapping="Wrap"
-                            Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                        <Button
-                            x:Name="GlassResetButton"
+                        <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
+                            <TextBlock
+                                Text="{x:Bind Strings.Get('Settings_Theme_Section'), Mode=OneWay}"
+                                Style="{StaticResource SectionTitleTextStyle}" />
+                            <TextBlock
+                                Text="{x:Bind Strings.Get('Settings_Theme_Desc'), Mode=OneWay}"
+                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                TextWrapping="Wrap" />
+                        </StackPanel>
+                        <StackPanel
                             Grid.Column="1"
-                            Click="GlassResetButton_Click">
-                            <TextBlock Text="{x:Bind Strings.Get('Settings_Glass_Reset'), Mode=OneWay}" />
-                        </Button>
+                            Orientation="Horizontal"
+                            Spacing="8"
+                            VerticalAlignment="Center">
+                            <ComboBox
+                                x:Name="ThemeComboBox"
+                                MinWidth="180"
+                                VerticalAlignment="Center"
+                                SelectionChanged="ThemeComboBox_SelectionChanged">
+                                <ComboBoxItem Tag="Default" Content="{x:Bind Strings.Get('Settings_Theme_System'), Mode=OneWay}" />
+                                <ComboBoxItem Tag="Light" Content="{x:Bind Strings.Get('Settings_Theme_Light'), Mode=OneWay}" />
+                                <ComboBoxItem Tag="Dark" Content="{x:Bind Strings.Get('Settings_Theme_Dark'), Mode=OneWay}" />
+                                <ComboBoxItem Tag="Custom" Content="{x:Bind Strings.Get('Settings_Theme_Custom'), Mode=OneWay}" />
+                            </ComboBox>
+                            <!-- 仅在「自定义」主题下可见：挑主题色 / 复位主题色 -->
+                            <Button
+                                x:Name="ThemeColorButton"
+                                MinWidth="0"
+                                VerticalAlignment="Center"
+                                Visibility="Collapsed">
+                                <StackPanel Orientation="Horizontal" Spacing="8">
+                                    <Border
+                                        x:Name="ThemeColorSwatch"
+                                        Width="18"
+                                        Height="18"
+                                        CornerRadius="4"
+                                        BorderThickness="1"
+                                        BorderBrush="{ThemeResource AuroraGlassBorderBrush}"
+                                        Background="{ThemeResource CustomUiBrush}" />
+                                    <TextBlock Text="{x:Bind Strings.Get('Settings_Theme_Color_Button'), Mode=OneWay}" />
+                                </StackPanel>
+                                <Button.Flyout>
+                                    <Flyout>
+                                        <StackPanel Spacing="8">
+                                            <ColorPicker
+                                                x:Name="ThemeColorPicker"
+                                                IsAlphaEnabled="False"
+                                                IsAlphaSliderVisible="False"
+                                                IsAlphaTextInputVisible="False"
+                                                ColorChanged="ThemeColorPicker_ColorChanged" />
+                                            <Button
+                                                HorizontalAlignment="Right"
+                                                MinWidth="0"
+                                                Click="ResetThemeColorButton_Click">
+                                                <TextBlock Text="{x:Bind Strings.Get('Settings_Theme_Color_Reset'), Mode=OneWay}" />
+                                            </Button>
+                                        </StackPanel>
+                                    </Flyout>
+                                </Button.Flyout>
+                            </Button>
+                        </StackPanel>
                     </Grid>
+
+                    <Rectangle Height="1" Fill="{ThemeResource AuroraGlassBorderBrush}" Opacity="0.55" />
+
+                    <!-- 玻璃效果：系统亚克力，开关 + 浓度 -->
+                    <StackPanel Spacing="10">
+                        <StackPanel Spacing="2">
+                            <TextBlock
+                                Text="{x:Bind Strings.Get('Settings_Glass_Section'), Mode=OneWay}"
+                                Style="{StaticResource SectionTitleTextStyle}" />
+                            <TextBlock
+                                Text="{x:Bind Strings.Get('Settings_Glass_Desc'), Mode=OneWay}"
+                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                TextWrapping="Wrap" />
+                        </StackPanel>
+
+                        <Grid ColumnSpacing="16">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <TextBlock
+                                Grid.Column="0"
+                                VerticalAlignment="Center"
+                                Text="{x:Bind Strings.Get('Settings_Glass_Enable'), Mode=OneWay}"
+                                TextWrapping="Wrap" />
+                            <ToggleSwitch
+                                x:Name="GlassEnabledToggle"
+                                Grid.Column="1"
+                                VerticalAlignment="Center"
+                                OnContent="{x:Null}"
+                                OffContent="{x:Null}"
+                                Toggled="GlassEnabledToggle_Toggled" />
+                        </Grid>
+
+                        <Grid ColumnSpacing="16">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <TextBlock
+                                Grid.Column="0"
+                                VerticalAlignment="Center"
+                                Text="{x:Bind Strings.Get('Settings_Glass_Effect'), Mode=OneWay}"
+                                TextWrapping="Wrap" />
+                            <ToggleSwitch
+                                x:Name="GlassEffectToggle"
+                                Grid.Column="1"
+                                VerticalAlignment="Center"
+                                OnContent="{x:Null}"
+                                OffContent="{x:Null}"
+                                Toggled="GlassEffectToggle_Toggled" />
+                        </Grid>
+
+                        <Slider
+                            x:Name="GlassTintSlider"
+                            Header="{x:Bind Strings.Get('Settings_Glass_Tint'), Mode=OneWay}"
+                            Minimum="0"
+                            Maximum="1"
+                            StepFrequency="0.01"
+                            ValueChanged="GlassTintSlider_ValueChanged" />
+
+                        <Grid ColumnSpacing="12">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <TextBlock
+                                x:Name="GlassStatusText"
+                                Grid.Column="0"
+                                VerticalAlignment="Center"
+                                FontSize="12"
+                                TextWrapping="Wrap"
+                                Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            <Button
+                                x:Name="GlassResetButton"
+                                Grid.Column="1"
+                                Click="GlassResetButton_Click">
+                                <TextBlock Text="{x:Bind Strings.Get('Settings_Glass_Reset'), Mode=OneWay}" />
+                            </Button>
+                        </Grid>
+                    </StackPanel>
                 </StackPanel>
             </Border>
 
