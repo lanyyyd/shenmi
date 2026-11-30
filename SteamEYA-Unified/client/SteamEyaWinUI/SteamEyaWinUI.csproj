@@ -43,6 +43,9 @@
     <Content Include="Assets\Logo.png" CopyToOutputDirectory="PreserveNewest" />
     <!-- 登录页品牌标志（神秘の魔法武器书法 logo，透明底）。 -->
     <Content Include="Assets\LoginLogo.png" CopyToOutputDirectory="PreserveNewest" />
+    <!-- 玻璃底图：卡片亚克力的模糊对象，浅/深主题各一张。 -->
+    <Content Include="Assets\GlassBackdropLight.png" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="Assets\GlassBackdropDark.png" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <ItemGroup>

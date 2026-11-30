@@ -42,6 +42,11 @@ public sealed partial class MainWindow : Window
     private bool _exiting;
     private bool _closeDialogOpen;
 
+    // 玻璃底图：只在浅/深模式切换时换 Source，避免每次应用设置都重新解码 PNG。
+    private const string LightGlassBackdropUri = "ms-appx:///Assets/GlassBackdropLight.png";
+    private const string DarkGlassBackdropUri = "ms-appx:///Assets/GlassBackdropDark.png";
+    private string? _glassBackdropUri;
+
     // 通知点击跳转防重入：灵动岛淡出期间仍可再点，重复导航会让页面初始化重入。
     private int _notificationClickBusy;
 
@@ -770,6 +775,15 @@ public sealed partial class MainWindow : Window
         {
             root.RequestedTheme = theme;
         }
+
+        // 深浅主题切换后玻璃底图要跟着换，否则深色界面下垫着浅色极光图。
+        var settings = AppState.SettingsService.Load();
+        ApplyGlassBackdrop(
+            settings.GlassEnabled && settings.GlassEffectEnabled,
+            string.Equals(
+                UiColorService.ResolveEffectiveTheme(settings.Theme, settings.UiColor),
+                "Dark",
+                StringComparison.OrdinalIgnoreCase));
     }
 
     /// <summary>自定义背景视频的播放器（静音循环）。</summary>
@@ -798,6 +812,40 @@ public sealed partial class MainWindow : Window
             AppState.SettingsService.GetCustomBackgroundImagePath(settings),
             settings.CustomBackgroundEnabled,
             settings.CustomBackgroundOpacity);
+
+        ApplyGlassBackdrop(
+            settings.GlassEnabled && settings.GlassEffectEnabled,
+            string.Equals(
+                UiColorService.ResolveEffectiveTheme(settings.Theme, settings.UiColor),
+                "Dark",
+                StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>
+    /// 显示/隐藏内置玻璃底图。卡片的亚克力画刷只模糊「下面已有的内容」，
+    /// 没有自定义背景时底下是纯渐变，模糊完跟没模糊一样，所以垫一张带光斑的极光图。
+    /// 用户自定义了背景图/视频时让位，避免两层叠在一起。
+    /// </summary>
+    internal void ApplyGlassBackdrop(bool enabled, bool dark)
+    {
+        var hasCustomBackground =
+            CustomBackgroundImage.Visibility == Visibility.Visible ||
+            CustomBackgroundMedia.Visibility == Visibility.Visible;
+
+        if (!enabled || hasCustomBackground)
+        {
+            GlassBackdropImage.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        var uri = dark ? DarkGlassBackdropUri : LightGlassBackdropUri;
+        if (!string.Equals(_glassBackdropUri, uri, StringComparison.Ordinal))
+        {
+            _glassBackdropUri = uri;
+            GlassBackdropImage.Source = new BitmapImage { UriSource = new Uri(uri) };
+        }
+
+        GlassBackdropImage.Visibility = Visibility.Visible;
     }
 
     /// <summary>应用或隐藏自定义背景：图片走 Image（保留 GIF 动画），视频走 MediaPlayerElement（静音循环）。</summary>

@@ -34,7 +34,7 @@ internal static class GlassEffectService
             {
                 TintColor = Color.FromArgb(255, 255, 255, 255),
                 TintOpacity = Math.Clamp(settings.GlassTintOpacity, 0, 1),
-                TintLuminosityOpacity = 0.85,
+                TintLuminosityOpacity = 0.60,
                 FallbackColor = FallbackColorFor(settings),
             };
 
@@ -69,10 +69,14 @@ internal static class GlassEffectService
                 ? Color.FromArgb(255, 36, 32, 52)
                 : Color.FromArgb(255, 255, 255, 255);
             _brush.TintOpacity = Math.Clamp(settings.GlassTintOpacity, 0, 1);
-            _brush.TintLuminosityOpacity = dark ? 0.55 : 0.85;
+            _brush.TintLuminosityOpacity = dark ? 0.35 : 0.45;
             _brush.FallbackColor = FallbackColorFor(settings);
             // 关闭时使用兜底纯色，避免继续采样背景，远程桌面/低配下更省。
             _brush.AlwaysUseFallback = !enabled;
+
+            // 亚克力只模糊「底下已有的内容」，没有自定义背景时就垫一张极光光斑底图，
+            // 否则模糊的是纯渐变，肉眼完全看不出玻璃。
+            MainWindow.Instance?.ApplyGlassBackdrop(enabled, dark);
         }
         catch (Exception ex)
         {
