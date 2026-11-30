@@ -44,7 +44,7 @@ internal sealed class UpdateInstallerService
             (string.IsNullOrWhiteSpace(update.Sha256) || VerifySha256(targetPath, update.Sha256)))
         {
             var existing = new FileInfo(targetPath).Length;
-            Report(progress, existing, existing, update.MirrorLabel);
+            Report(progress, existing, existing);
             return targetPath;
         }
 
@@ -57,7 +57,7 @@ internal sealed class UpdateInstallerService
         var runTask = engine.RunAsync();
         while (!runTask.IsCompleted)
         {
-            Report(progress, engine.ReceivedBytes, engine.TotalBytes > 0 ? engine.TotalBytes : null, update.MirrorLabel);
+            Report(progress, engine.ReceivedBytes, engine.TotalBytes > 0 ? engine.TotalBytes : null);
             await Task.WhenAny(runTask, Task.Delay(250, CancellationToken.None));
         }
 
@@ -70,7 +70,7 @@ internal sealed class UpdateInstallerService
         }
 
         var total = engine.TotalBytes > 0 ? engine.TotalBytes : (long?)null;
-        Report(progress, engine.ReceivedBytes, total, update.MirrorLabel);
+        Report(progress, engine.ReceivedBytes, total);
 
         if (!string.IsNullOrWhiteSpace(update.Sha256) && !VerifySha256(downloaded, update.Sha256))
         {
@@ -81,8 +81,8 @@ internal sealed class UpdateInstallerService
         return downloaded;
     }
 
-    private static void Report(IProgress<UpdateDownloadProgress>? progress, long received, long? total, string? mirrorLabel)
-        => progress?.Report(new UpdateDownloadProgress(received, total, mirrorLabel));
+    private static void Report(IProgress<UpdateDownloadProgress>? progress, long received, long? total)
+        => progress?.Report(new UpdateDownloadProgress(received, total));
 
     private static string DescribeFailure(DownloadEngine engine)
     {
@@ -197,4 +197,4 @@ internal sealed class UpdateInstallerService
     }
 }
 
-internal sealed record UpdateDownloadProgress(long BytesReceived, long? TotalBytes, string? MirrorLabel = null);
+internal sealed record UpdateDownloadProgress(long BytesReceived, long? TotalBytes);

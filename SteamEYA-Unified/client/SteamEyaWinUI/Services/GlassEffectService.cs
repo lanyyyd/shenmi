@@ -81,7 +81,9 @@ internal static class GlassEffectService
             var scale = rasterizationScale ?? CurrentRasterizationScale();
             if (scale is > 0)
             {
-                _brush.RasterizationScale = Math.Clamp(scale.Value, 0.01, 16);
+                // 高 DPI 下不按物理像素采样：玻璃本身是模糊的，按 1x 渲染能大幅减少
+                // 每张卡片的 backdrop 采样开销，滚动/拖动明显更稳，肉眼几乎看不出差异。
+                _brush.RasterizationScale = Math.Clamp(Math.Min(scale.Value, 1.0), 0.01, 1.0);
             }
         }
         catch (Exception ex)

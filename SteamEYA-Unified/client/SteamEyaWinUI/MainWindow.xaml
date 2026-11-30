@@ -116,13 +116,6 @@
                 </NavigationViewItem>
 
                 <NavigationViewItem
-                    x:Name="CachedAccountsNavItem"
-                    Tag="cachedAccounts">
-                    <NavigationViewItem.Icon>
-                        <FontIcon Glyph="&#xE777;" />
-                    </NavigationViewItem.Icon>
-                </NavigationViewItem>
-                <NavigationViewItem
                     x:Name="CloudSaveNavItem"
                     Tag="cloudSave">
                     <NavigationViewItem.Icon>

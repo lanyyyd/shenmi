@@ -175,7 +175,6 @@ public sealed partial class MainWindow : Window
         var offline = SessionState.Offline;
         LoginNavItem.Visibility = offline ? Visibility.Collapsed : Visibility.Visible;
         CloudGameNavItem.Visibility = offline ? Visibility.Collapsed : Visibility.Visible;
-        CachedAccountsNavItem.Visibility = offline ? Visibility.Collapsed : Visibility.Visible;
         CloudSaveNavItem.Visibility = offline ? Visibility.Collapsed : Visibility.Visible;
         AboutNavItem.Visibility = offline ? Visibility.Collapsed : Visibility.Visible;
 
@@ -330,7 +329,7 @@ public sealed partial class MainWindow : Window
         {
             panel.Children.Add(new TextBlock { Text = info.Notes, TextWrapping = TextWrapping.Wrap });
         }
-        // GitHub「最新 tag」兜底拿不到资产大小/发布时间时，不显示这两行，避免出现「0 B / --」。
+        // 服务端没返回包大小/发布时间时，不显示这两行，避免出现「0 B / --」。
         if (info.FileSize > 0)
         {
             panel.Children.Add(new TextBlock
@@ -617,7 +616,6 @@ public sealed partial class MainWindow : Window
             "chat" => typeof(ChatPage),
             "library" => typeof(LibraryPage),
             "toolbox" => typeof(ToolboxPage),
-            "cachedAccounts" => typeof(CachedAccountsPage),
             "cloudSave" => typeof(CloudSavePage),
             "lanTransfer" => typeof(LanTransferPage),
             "tools" => typeof(ToolsPage),
@@ -892,7 +890,6 @@ public sealed partial class MainWindow : Window
         ChatNavItem.Content = Loc.T("Nav_Chat");
         LibraryNavItem.Content = Loc.T("Nav_Library");
         ToolboxNavItem.Content = Loc.T("Nav_Toolbox");
-        CachedAccountsNavItem.Content = Loc.T("Nav_CachedAccounts");
         CloudSaveNavItem.Content = Loc.T("Nav_CloudSave");
         LanTransferNavItem.Content = Loc.T("Nav_LanTransfer");
         if (!AppEdition.IsNoJiYu)

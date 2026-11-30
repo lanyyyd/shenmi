@@ -1,4 +1,3 @@
-using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
@@ -38,16 +37,15 @@ public sealed partial class SettingsPage : Page, INotifyPropertyChanged
     private bool _reportingWallpaperProgress;
     private bool _recordingScreenshotHotkey;
 
-    // 更新镜像源列表（ListView 直接拖动重排这个集合）。
-    private readonly ObservableCollection<MirrorRow> _mirrors = [];
-    private bool _mirrorTesting;
+    // 玻璃参数在内存里改、画刷立即刷新；落盘防抖，避免拖滑杆时每帧读写 settings.json。
+    private AppSettings? _glassSettings;
+    private DispatcherQueueTimer? _glassSaveTimer;
 
     public SettingsPage()
     {
         // XAML 初始化取色器/滑杆/开关时可能触发变更事件；暂时屏蔽，避免首帧用默认值覆盖已保存设置。
         _syncing = true;
         InitializeComponent();
-        MirrorList.ItemsSource = _mirrors;
         _syncing = false;
 
         // 语言切换后，让本页所有 {x:Bind Strings.Get(...), Mode=OneWay} 重新求值（主题项文本等）。
@@ -66,6 +64,16 @@ public sealed partial class SettingsPage : Page, INotifyPropertyChanged
         BuildLanguageItems();
         BuildModeItems();
         SyncFromSettings();
+    }
+
+    protected override void OnNavigatedFrom(NavigationEventArgs e)
+    {
+        base.OnNavigatedFrom(e);
+        // 离开页面前把防抖中的玻璃参数落盘，避免刚拖完滑杆就切页导致丢失。
+        if (_glassSaveTimer?.IsRunning == true)
+        {
+            PersistGlassSettings();
+        }
     }
 
     private void OnLanguageChanged()
@@ -265,6 +273,7 @@ public sealed partial class SettingsPage : Page, INotifyPropertyChanged
         try
         {
             var settings = AppState.SettingsService.Load();
+            _glassSettings = settings;
             LanguageComboBox.SelectedItem = FindByTag(LanguageComboBox, Loc.CurrentCode);
             ThemeComboBox.SelectedItem = FindByTag(ThemeComboBox, settings.Theme) ?? ThemeComboBox.Items[0];
             ChatModeComboBox.SelectedItem = FindByTag(ChatModeComboBox, NormalizeChatMode(settings.ChatMode));
@@ -285,12 +294,10 @@ public sealed partial class SettingsPage : Page, INotifyPropertyChanged
             GlassRefractionSlider.Value = Math.Clamp(settings.GlassRefractionStrength, 0, 128);
             GlassDispersionSlider.Value = Math.Clamp(settings.GlassDispersionStrength, 0, 16);
             GlassTintSlider.Value = Math.Clamp(settings.GlassTintOpacity, 0, 1);
-            RefreshMirrorList();
             BuildNotifyModeItems(settings.NotificationMode);
             IslandDurationBox.Value = Math.Clamp(settings.IslandDurationSeconds, 1, 30);
             DebugModeSwitch.IsOn = settings.DebugMode;
             LogPathText.Text = AppLog.LogFilePath;
-            RefreshNotifyDiagnostics();
             ScreenshotHotkeyBox.Text = ScreenshotService.FormatHotkey(
                 settings.ScreenshotHotkeyMods, settings.ScreenshotHotkeyVk);
             SyncModeSelection();
@@ -380,136 +387,6 @@ public sealed partial class SettingsPage : Page, INotifyPropertyChanged
         settings.DownloadDirectory = null;
         AppState.SettingsService.Save(settings);
         UpdateDownloadDirText();
-    }
-
-    // ---------- 更新镜像源 ----------
-
-    /// <summary>把设置里的镜像源填入列表（未配置时用内置默认）。</summary>
-    private void RefreshMirrorList()
-    {
-        var sources = UpdateService.GetConfiguredMirrors();
-        _mirrors.Clear();
-        foreach (var source in sources)
-        {
-            _mirrors.Add(new MirrorRow { Url = source });
-        }
-    }
-
-    private void SaveMirrorOrder()
-    {
-        var settings = AppState.SettingsService.Load();
-        settings.UpdateMirrors = _mirrors.Select(row => row.Url).ToList();
-        AppState.SettingsService.Save(settings);
-    }
-
-    private void MirrorList_DragItemsCompleted(ListViewBase sender, DragItemsCompletedEventArgs args)
-    {
-        // ListView 内部已把 ObservableCollection 重排，落盘即保留新顺序。
-        SaveMirrorOrder();
-        MirrorStatusText.Text = string.Empty;
-    }
-
-    private void RemoveMirrorButton_Click(object sender, RoutedEventArgs e)
-    {
-        if ((sender as FrameworkElement)?.DataContext is not MirrorRow row)
-        {
-            return;
-        }
-
-        _mirrors.Remove(row);
-        SaveMirrorOrder();
-        MirrorStatusText.Text = string.Empty;
-    }
-
-    private void AddMirrorButton_Click(object sender, RoutedEventArgs e) => AddMirrorFromInput();
-
-    private void MirrorInputBox_KeyDown(object sender, KeyRoutedEventArgs e)
-    {
-        if (e.Key == VirtualKey.Enter)
-        {
-            AddMirrorFromInput();
-            e.Handled = true;
-        }
-    }
-
-    private void AddMirrorFromInput()
-    {
-        var normalized = UpdateService.NormalizeMirrors([MirrorInputBox.Text]);
-        if (normalized.Count == 0)
-        {
-            MirrorStatusText.Text = Loc.T("Settings_Mirror_Invalid");
-            return;
-        }
-
-        var url = normalized[0];
-        if (_mirrors.Any(row => string.Equals(row.Url, url, StringComparison.OrdinalIgnoreCase)))
-        {
-            MirrorStatusText.Text = Loc.T("Settings_Mirror_Duplicate");
-            return;
-        }
-
-        _mirrors.Add(new MirrorRow { Url = url });
-        MirrorInputBox.Text = string.Empty;
-        MirrorStatusText.Text = string.Empty;
-        SaveMirrorOrder();
-    }
-
-    private void MirrorResetButton_Click(object sender, RoutedEventArgs e)
-    {
-        _mirrors.Clear();
-        foreach (var source in UpdateService.DefaultMirrors)
-        {
-            _mirrors.Add(new MirrorRow { Url = source });
-        }
-
-        SaveMirrorOrder();
-        MirrorStatusText.Text = string.Empty;
-    }
-
-    private async void MirrorSpeedTestButton_Click(object sender, RoutedEventArgs e)
-    {
-        if (_mirrorTesting || _mirrors.Count == 0)
-        {
-            return;
-        }
-
-        _mirrorTesting = true;
-        MirrorSpeedTestButton.IsEnabled = false;
-        MirrorStatusText.Text = Loc.T("Settings_Mirror_Testing");
-
-        try
-        {
-            var rows = _mirrors.ToList();
-            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(12));
-            var results = await Task.WhenAll(
-                rows.Select(row => UpdateService.ProbeMirrorLatencyAsync(row.Url, cts.Token)));
-
-            for (var i = 0; i < rows.Count; i++)
-            {
-                rows[i].SetLatency(results[i]);
-            }
-
-            // 延迟升序重排（不可达排在最后，同延迟保持原顺序）。
-            var ordered = rows.OrderBy(row => row.LatencyMs ?? long.MaxValue).ToList();
-            _mirrors.Clear();
-            foreach (var row in ordered)
-            {
-                _mirrors.Add(row);
-            }
-
-            SaveMirrorOrder();
-            MirrorStatusText.Text = Loc.T("Settings_Mirror_TestDone");
-        }
-        catch (Exception ex)
-        {
-            AppLog.Warn($"镜像源测速失败：{ex.Message}");
-            MirrorStatusText.Text = Loc.Tf("Settings_Mirror_TestFailed_Format", ex.Message);
-        }
-        finally
-        {
-            _mirrorTesting = false;
-            MirrorSpeedTestButton.IsEnabled = true;
-        }
     }
 
     // ---------- 截图快捷键 ----------
@@ -720,7 +597,7 @@ public sealed partial class SettingsPage : Page, INotifyPropertyChanged
             return;
         }
 
-        SaveGlassSettings(settings => settings.GlassEnabled = GlassEnabledToggle.IsOn);
+        SaveGlassSettings(settings => settings.GlassEnabled = GlassEnabledToggle.IsOn, persistNow: true);
     }
 
     private void GlassEffectToggle_Toggled(object sender, RoutedEventArgs e)
@@ -730,7 +607,7 @@ public sealed partial class SettingsPage : Page, INotifyPropertyChanged
             return;
         }
 
-        SaveGlassSettings(settings => settings.GlassEffectEnabled = GlassEffectToggle.IsOn);
+        SaveGlassSettings(settings => settings.GlassEffectEnabled = GlassEffectToggle.IsOn, persistNow: true);
     }
 
     private void GlassMaterialComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -740,7 +617,7 @@ public sealed partial class SettingsPage : Page, INotifyPropertyChanged
             return;
         }
 
-        SaveGlassSettings(settings => settings.GlassMaterial = NormalizeGlassMaterial(material));
+        SaveGlassSettings(settings => settings.GlassMaterial = NormalizeGlassMaterial(material), persistNow: true);
     }
 
     private void GlassBlurSlider_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
@@ -785,39 +662,82 @@ public sealed partial class SettingsPage : Page, INotifyPropertyChanged
 
     private void GlassResetButton_Click(object sender, RoutedEventArgs e)
     {
-        var settings = AppState.SettingsService.Load();
-        settings.GlassBlurRadius = AppSettings.DefaultGlassBlurRadius;
-        settings.GlassRefractionStrength = AppSettings.DefaultGlassRefractionStrength;
-        settings.GlassDispersionStrength = AppSettings.DefaultGlassDispersionStrength;
-        settings.GlassTintOpacity = AppSettings.DefaultGlassTintOpacity;
-        AppState.SettingsService.Save(settings);
-        GlassEffectService.Apply(settings);
+        SaveGlassSettings(settings =>
+        {
+            settings.GlassBlurRadius = AppSettings.DefaultGlassBlurRadius;
+            settings.GlassRefractionStrength = AppSettings.DefaultGlassRefractionStrength;
+            settings.GlassDispersionStrength = AppSettings.DefaultGlassDispersionStrength;
+            settings.GlassTintOpacity = AppSettings.DefaultGlassTintOpacity;
+        }, persistNow: true);
 
         _syncing = true;
         try
         {
-            GlassBlurSlider.Value = settings.GlassBlurRadius;
-            GlassRefractionSlider.Value = settings.GlassRefractionStrength;
-            GlassDispersionSlider.Value = settings.GlassDispersionStrength;
-            GlassTintSlider.Value = settings.GlassTintOpacity;
+            GlassBlurSlider.Value = AppSettings.DefaultGlassBlurRadius;
+            GlassRefractionSlider.Value = AppSettings.DefaultGlassRefractionStrength;
+            GlassDispersionSlider.Value = AppSettings.DefaultGlassDispersionStrength;
+            GlassTintSlider.Value = AppSettings.DefaultGlassTintOpacity;
         }
         finally
         {
             _syncing = false;
         }
-
-        UpdateGlassControls();
-        SettingsSyncService.NotifyChanged();
     }
 
-    /// <summary>落盘并即时套用到已挂载的玻璃画刷。</summary>
-    private void SaveGlassSettings(Action<AppSettings> mutate)
+    /// <summary>
+    /// 修改玻璃设置：画刷立即套用以保证预览跟手；滑杆拖动期间只更新内存，
+    /// 停止拖动后再落盘并同步，避免每帧读写 settings.json 造成卡顿。
+    /// </summary>
+    private void SaveGlassSettings(Action<AppSettings> mutate, bool persistNow = false)
     {
-        var settings = AppState.SettingsService.Load();
+        var settings = _glassSettings ??= AppState.SettingsService.Load();
         mutate(settings);
-        AppState.SettingsService.Save(settings);
         GlassEffectService.Apply(settings);
         UpdateGlassControls();
+
+        if (persistNow)
+        {
+            PersistGlassSettings();
+        }
+        else
+        {
+            ScheduleGlassPersist();
+        }
+    }
+
+    private void ScheduleGlassPersist()
+    {
+        if (_glassSaveTimer is null)
+        {
+            _glassSaveTimer = _dispatcherQueue.CreateTimer();
+            _glassSaveTimer.Interval = TimeSpan.FromMilliseconds(500);
+            _glassSaveTimer.IsRepeating = false;
+            _glassSaveTimer.Tick += (_, _) => PersistGlassSettings();
+        }
+
+        _glassSaveTimer.Stop();
+        _glassSaveTimer.Start();
+    }
+
+    /// <summary>把内存里的玻璃参数合并进最新的设置文件（只覆盖玻璃字段，避免冲掉别处改动）。</summary>
+    private void PersistGlassSettings()
+    {
+        _glassSaveTimer?.Stop();
+        if (_glassSettings is not { } draft)
+        {
+            return;
+        }
+
+        var settings = AppState.SettingsService.Load();
+        settings.GlassEnabled = draft.GlassEnabled;
+        settings.GlassEffectEnabled = draft.GlassEffectEnabled;
+        settings.GlassMaterial = draft.GlassMaterial;
+        settings.GlassBlurRadius = draft.GlassBlurRadius;
+        settings.GlassRefractionStrength = draft.GlassRefractionStrength;
+        settings.GlassDispersionStrength = draft.GlassDispersionStrength;
+        settings.GlassTintOpacity = draft.GlassTintOpacity;
+        AppState.SettingsService.Save(settings);
+        _glassSettings = settings;
         SettingsSyncService.NotifyChanged();
     }
 
@@ -825,7 +745,7 @@ public sealed partial class SettingsPage : Page, INotifyPropertyChanged
     private void UpdateGlassControls()
     {
         var available = GlassEffectService.IsAvailable;
-        var settings = AppState.SettingsService.Load();
+        var settings = _glassSettings ??= AppState.SettingsService.Load();
         var masterOn = available && settings.GlassEnabled;
         var effectOn = masterOn && settings.GlassEffectEnabled;
         var frosted = string.Equals(NormalizeGlassMaterial(settings.GlassMaterial), "Frosted", StringComparison.Ordinal);
@@ -1323,7 +1243,6 @@ public sealed partial class SettingsPage : Page, INotifyPropertyChanged
         AppState.SettingsService.Save(settings);
         NotificationService.ReloadChannel();
         AppLog.Debug($"通知方式改为 {mode}");
-        RefreshNotifyDiagnostics();
     }
 
     private void IslandDurationBox_ValueChanged(NumberBox sender, NumberBoxValueChangedEventArgs args)
@@ -1345,11 +1264,10 @@ public sealed partial class SettingsPage : Page, INotifyPropertyChanged
         AppLog.Debug($"灵动岛停留时长改为 {seconds} 秒");
     }
 
-    // 自检：立刻弹一条测试通知，并把两条通道的实际状态写在下方，便于用户直接回传。
+    // 自检：立刻弹一条测试通知，实际走哪条通道由通知服务内部决定。
     private void NotifyTestButton_Click(object sender, RoutedEventArgs e)
     {
-        var diag = NotificationService.Test();
-        NotifyDiagText.Text = diag;
+        NotificationService.Test();
         AppState.ShowStatus(Loc.T("Settings_Notify_TestDone"), InfoBarSeverity.Informational);
     }
 
@@ -1370,7 +1288,6 @@ public sealed partial class SettingsPage : Page, INotifyPropertyChanged
         settings.DebugMode = enabled;
         AppState.SettingsService.Save(settings);
         AppLog.SetDebugEnabled(enabled);
-        RefreshNotifyDiagnostics();
     }
 
     private void OpenLogFolderButton_Click(object sender, RoutedEventArgs e)
@@ -1392,52 +1309,4 @@ public sealed partial class SettingsPage : Page, INotifyPropertyChanged
         }
     }
 
-    private void RefreshNotifyDiagnostics()
-    {
-        if (NotifyDiagText is null)
-        {
-            return;
-        }
-
-        try
-        {
-            NotifyDiagText.Text = NotificationService.Describe();
-        }
-        catch (Exception ex)
-        {
-            NotifyDiagText.Text = ex.Message;
-        }
-    }
-}
-
-/// <summary>设置页「更新镜像源」列表行：URL + 最近一次测速延迟。</summary>
-public sealed class MirrorRow : INotifyPropertyChanged
-{
-    private long? _latencyMs;
-    private bool _tested;
-
-    public string Url { get; init; } = string.Empty;
-
-    /// <summary>测速延迟（毫秒）；null 表示不可达。</summary>
-    public long? LatencyMs => _latencyMs;
-
-    /// <summary>是否已测过速（未测时右侧不显示延迟文本）。</summary>
-    public bool Tested => _tested;
-
-    public string LatencyText => !_tested
-        ? string.Empty
-        : _latencyMs is { } ms
-            ? Loc.Tf("Settings_Mirror_Latency_Format", ms)
-            : Loc.T("Settings_Mirror_Unreachable");
-
-    public void SetLatency(long? latencyMs)
-    {
-        _latencyMs = latencyMs;
-        _tested = true;
-        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(LatencyMs)));
-        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Tested)));
-        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(LatencyText)));
-    }
-
-    public event PropertyChangedEventHandler? PropertyChanged;
 }
