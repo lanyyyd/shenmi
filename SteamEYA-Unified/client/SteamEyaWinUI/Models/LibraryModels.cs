@@ -74,6 +74,72 @@ internal sealed class LibraryCacheDocument
     public List<string> Categories { get; set; } = [];
 }
 
+// ---------------- OpenList（Alist v3 兼容）数据契约 ----------------
+
+/// <summary>POST /api/fs/list 的请求体。</summary>
+internal sealed class OpenListListRequest
+{
+    [JsonPropertyName("path")]
+    public string Path { get; set; } = "/";
+
+    [JsonPropertyName("password")]
+    public string Password { get; set; } = "";
+
+    [JsonPropertyName("page")]
+    public int Page { get; set; } = 1;
+
+    [JsonPropertyName("per_page")]
+    public int PerPage { get; set; }
+
+    [JsonPropertyName("refresh")]
+    public bool Refresh { get; set; }
+}
+
+internal sealed class OpenListListResponse
+{
+    [JsonPropertyName("code")]
+    public int Code { get; set; }
+
+    [JsonPropertyName("message")]
+    public string? Message { get; set; }
+
+    [JsonPropertyName("data")]
+    public OpenListListData? Data { get; set; }
+}
+
+internal sealed class OpenListListData
+{
+    [JsonPropertyName("content")]
+    public List<OpenListEntry>? Content { get; set; }
+
+    [JsonPropertyName("total")]
+    public int Total { get; set; }
+
+    [JsonPropertyName("write")]
+    public bool Write { get; set; }
+}
+
+internal sealed class OpenListEntry
+{
+    [JsonPropertyName("name")]
+    public string? Name { get; set; }
+
+    [JsonPropertyName("size")]
+    public long Size { get; set; }
+
+    [JsonPropertyName("is_dir")]
+    public bool IsDir { get; set; }
+
+    [JsonPropertyName("modified")]
+    public string? Modified { get; set; }
+
+    [JsonPropertyName("created")]
+    public string? Created { get; set; }
+
+    [JsonPropertyName("sign")]
+    public string? Sign { get; set; }
+}
+
 // ---------------- 视图模型 ----------------
 
 /// <summary>卡片上的下载按钮状态。</summary>
@@ -93,6 +159,7 @@ public enum LibraryDownloadState
 public sealed partial class LibraryResourceItem : INotifyPropertyChanged
 {
     private LibraryDownloadState _state;
+    private readonly bool _isFolder;
 
     internal LibraryResourceItem(LibraryEntry entry)
     {
@@ -101,9 +168,32 @@ public sealed partial class LibraryResourceItem : INotifyPropertyChanged
         Url = entry.Url ?? string.Empty;
         Category = string.IsNullOrWhiteSpace(entry.Category) ? string.Empty : entry.Category!;
         Glyph = MapGlyph(entry.Icon);
+        FullPath = string.Empty;
 
         var day = FormatDay(entry.CreatedAt);
         DetailText = string.IsNullOrEmpty(Category) ? day : (string.IsNullOrEmpty(day) ? Category : $"{Category} · {day}");
+    }
+
+    /// <summary>OpenList 条目：文件夹可进入，文件直接下载。</summary>
+    internal LibraryResourceItem(OpenListEntry entry, string fullPath, string downloadUrl)
+    {
+        _isFolder = entry.IsDir;
+        Id = fullPath;
+        FullPath = fullPath;
+        Title = entry.Name ?? string.Empty;
+        Url = _isFolder ? string.Empty : downloadUrl;
+        Category = string.Empty;
+        Glyph = _isFolder ? "\uE8B7" : MapExtensionGlyph(Title);
+
+        if (_isFolder)
+        {
+            DetailText = Loc.T("Lib_Detail_Folder");
+            return;
+        }
+
+        var day = FormatDay(entry.Modified);
+        var size = FormatSize(entry.Size);
+        DetailText = string.IsNullOrEmpty(day) ? size : $"{size} · {day}";
     }
 
     public string Id { get; }
@@ -111,6 +201,11 @@ public sealed partial class LibraryResourceItem : INotifyPropertyChanged
     public string Title { get; }
 
     public string Url { get; }
+
+    /// <summary>OpenList 中的完整路径；官方资源库条目为空。</summary>
+    public string FullPath { get; }
+
+    public bool IsFolder => _isFolder;
 
     public string Category { get; }
 
@@ -122,11 +217,13 @@ public sealed partial class LibraryResourceItem : INotifyPropertyChanged
 
     public LibraryDownloadState State => _state;
 
-    public string ActionText => _state == LibraryDownloadState.InQueue
-        ? Loc.T("Lib_Action_Queued")
-        : Loc.T("Lib_Action_Download");
+    public string ActionText => _isFolder
+        ? Loc.T("Lib_Action_Open")
+        : _state == LibraryDownloadState.InQueue
+            ? Loc.T("Lib_Action_Queued")
+            : Loc.T("Lib_Action_Download");
 
-    public bool CanDownload => _state == LibraryDownloadState.Idle;
+    public bool CanDownload => !_isFolder && _state == LibraryDownloadState.Idle;
 
     public event PropertyChangedEventHandler? PropertyChanged;
 
@@ -143,9 +240,38 @@ public sealed partial class LibraryResourceItem : INotifyPropertyChanged
         PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(CanDownload)));
     }
 
-    /// <summary>语言切换后刷新按钮文案。</summary>
-    internal void RefreshLocalizedText() =>
+    /// <summary>语言切换后刷新按钮文案（文件夹的「文件夹」说明也要跟着换）。</summary>
+    internal void RefreshLocalizedText()
+    {
         PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(ActionText)));
+        if (_isFolder)
+        {
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(DetailText)));
+        }
+    }
+
+    private static string FormatSize(long bytes) => bytes switch
+    {
+        < 0 => string.Empty,
+        < 1024 => $"{bytes} B",
+        < 1024L * 1024 => $"{bytes / 1024.0:0.#} KB",
+        < 1024L * 1024 * 1024 => $"{bytes / 1024.0 / 1024:0.#} MB",
+        _ => $"{bytes / 1024.0 / 1024 / 1024:0.##} GB"
+    };
+
+    /// <summary>按扩展名挑图标；OpenList 没有 Font Awesome 图标字段。</summary>
+    private static string MapExtensionGlyph(string name)
+    {
+        return System.IO.Path.GetExtension(name).ToLowerInvariant() switch
+        {
+            ".mp4" or ".mkv" or ".avi" or ".mov" or ".wmv" or ".webm" or ".flv" or ".ts" or ".m4v" => "\uE714",
+            ".mp3" or ".flac" or ".wav" or ".aac" or ".ogg" or ".m4a" => "\uE8D6",
+            ".jpg" or ".jpeg" or ".png" or ".gif" or ".webp" or ".bmp" => "\uEB9F",
+            ".zip" or ".rar" or ".7z" or ".tar" or ".gz" or ".xz" => "\uE8B7",
+            ".exe" or ".msi" => "\uE896",
+            _ => "\uE8A5"
+        };
+    }
 
     private static string FormatDay(string? createdAt)
     {
@@ -179,4 +305,6 @@ public sealed partial class LibraryResourceItem : INotifyPropertyChanged
 [JsonSerializable(typeof(LibraryListResponse))]
 [JsonSerializable(typeof(LibraryCategoryResponse))]
 [JsonSerializable(typeof(LibraryCacheDocument))]
+[JsonSerializable(typeof(OpenListListRequest))]
+[JsonSerializable(typeof(OpenListListResponse))]
 internal sealed partial class LibraryJsonContext : JsonSerializerContext;

@@ -36,11 +36,6 @@ public partial class App : Application
         // 不会先闪一帧默认粉紫色再跳。
         AppState.UiColorService.Apply(startupSettings.UiColor, startupSettings.UiColorAnimated, startupSettings.Theme);
 
-        // 玻璃外观：在第一个窗口/页面构造前替换卡片画刷，保证首帧就是用户选定的效果。
-        // 组件不可用时内部会回退到原来的半透明 SolidColorBrush。
-        GlassEffectService.Install(startupSettings);
-        GlassEffectService.Apply(startupSettings);
-
         SessionState.Initialize();
 
         // 极域助手不依赖登录：开启「极域注入」时，客户端一启动就拉起内置原版 JiYuTrainer

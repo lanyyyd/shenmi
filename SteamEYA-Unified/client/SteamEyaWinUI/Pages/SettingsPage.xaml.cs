@@ -37,10 +37,6 @@ public sealed partial class SettingsPage : Page, INotifyPropertyChanged
     private bool _reportingWallpaperProgress;
     private bool _recordingScreenshotHotkey;
 
-    // 玻璃参数在内存里改、画刷立即刷新；落盘防抖，避免拖滑杆时每帧读写 settings.json。
-    private AppSettings? _glassSettings;
-    private DispatcherQueueTimer? _glassSaveTimer;
-
     public SettingsPage()
     {
         // XAML 初始化取色器/滑杆/开关时可能触发变更事件；暂时屏蔽，避免首帧用默认值覆盖已保存设置。
@@ -64,16 +60,6 @@ public sealed partial class SettingsPage : Page, INotifyPropertyChanged
         BuildLanguageItems();
         BuildModeItems();
         SyncFromSettings();
-    }
-
-    protected override void OnNavigatedFrom(NavigationEventArgs e)
-    {
-        base.OnNavigatedFrom(e);
-        // 离开页面前把防抖中的玻璃参数落盘，避免刚拖完滑杆就切页导致丢失。
-        if (_glassSaveTimer?.IsRunning == true)
-        {
-            PersistGlassSettings();
-        }
     }
 
     private void OnLanguageChanged()
@@ -103,8 +89,6 @@ public sealed partial class SettingsPage : Page, INotifyPropertyChanged
                 ChatModeComboBox.SelectedItem = chatMode;
                 _syncing = false;
             }
-
-            UpdateGlassControls();
 
             // 未设置时 SteamPathText 显示的是本地化占位文案，需随语言刷新（已设置时是中性路径，刷新无副作用）。
             UpdateSteamPathText();
@@ -263,7 +247,6 @@ public sealed partial class SettingsPage : Page, INotifyPropertyChanged
         try
         {
             var settings = AppState.SettingsService.Load();
-            _glassSettings = settings;
             LanguageComboBox.SelectedItem = FindByTag(LanguageComboBox, Loc.CurrentCode);
             ThemeComboBox.SelectedItem = FindByTag(ThemeComboBox, settings.Theme) ?? ThemeComboBox.Items[0];
             ChatModeComboBox.SelectedItem = FindByTag(ChatModeComboBox, NormalizeChatMode(settings.ChatMode));
@@ -275,9 +258,8 @@ public sealed partial class SettingsPage : Page, INotifyPropertyChanged
             CustomBackgroundOpacitySlider.Value = Math.Clamp(settings.CustomBackgroundOpacity, 0.1, 0.9);
             UpdateCustomBackgroundControls();
             DownloadThreadBox.Value = Math.Clamp(settings.DownloadThreadCount, 1, 256);
-            GlassEnabledToggle.IsOn = settings.GlassEnabled;
-            GlassEffectToggle.IsOn = settings.GlassEffectEnabled;
-            GlassTintSlider.Value = Math.Clamp(settings.GlassTintOpacity, 0, 1);
+            OpenListUrlBox.Text = settings.OpenListUrl ?? string.Empty;
+            OpenListRootBox.Text = settings.OpenListRootPath;
             BuildNotifyModeItems(settings.NotificationMode);
             IslandDurationBox.Value = Math.Clamp(settings.IslandDurationSeconds, 1, 30);
             DebugModeSwitch.IsOn = settings.DebugMode;
@@ -295,7 +277,6 @@ public sealed partial class SettingsPage : Page, INotifyPropertyChanged
         DataFolderPathText.Text = AppState.SettingsService.AppFolderPath;
         UpdateSteamPathText();
         UpdateDownloadDirText();
-        UpdateGlassControls();
     }
 
     /// <summary>显示当前持久化的 Steam 安装目录；未设置时显示占位文案（启动会自动检测）。</summary>
@@ -331,6 +312,42 @@ public sealed partial class SettingsPage : Page, INotifyPropertyChanged
         var settings = AppState.SettingsService.Load();
         settings.DownloadThreadCount = Math.Clamp(value, 1, 256);
         AppState.SettingsService.Save(settings);
+    }
+
+    // ---------- OpenList 资源库 ----------
+
+    private void OpenListSaveButton_Click(object sender, RoutedEventArgs e)
+    {
+        var raw = OpenListUrlBox.Text?.Trim() ?? string.Empty;
+        if (raw.Length > 0)
+        {
+            // 允许只填域名：没写协议就按 https 补全，再校验一次。
+            if (!raw.StartsWith("http://", StringComparison.OrdinalIgnoreCase) &&
+                !raw.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+            {
+                raw = "https://" + raw;
+            }
+
+            if (!Uri.TryCreate(raw, UriKind.Absolute, out var uri) ||
+                (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
+            {
+                OpenListStatusText.Text = Loc.T("Settings_OpenList_Invalid");
+                return;
+            }
+
+            raw = raw.TrimEnd('/');
+        }
+
+        var root = OpenListService.NormalizePath(OpenListRootBox.Text);
+        var settings = AppState.SettingsService.Load();
+        settings.OpenListUrl = raw.Length == 0 ? null : raw;
+        settings.OpenListRootPath = root;
+        AppState.SettingsService.Save(settings);
+        SettingsSyncService.NotifyChanged();
+
+        OpenListUrlBox.Text = raw;
+        OpenListRootBox.Text = root;
+        OpenListStatusText.Text = Loc.T("Settings_OpenList_Saved");
     }
 
     private async void DownloadDirButton_Click(object sender, RoutedEventArgs e)
@@ -512,8 +529,6 @@ public sealed partial class SettingsPage : Page, INotifyPropertyChanged
     {
         MainWindow.Instance?.ApplyTheme(UiColorService.ResolveElementTheme(settings.Theme, settings.UiColor));
         AppState.UiColorService.Apply(settings.UiColor, settings.UiColorAnimated, settings.Theme);
-        // 玻璃画刷的兜底色跟随深浅主题，主题切换后刷新一次。
-        GlassEffectService.Apply(settings);
         UpdateThemeColorControls(settings);
     }
 
@@ -567,127 +582,6 @@ public sealed partial class SettingsPage : Page, INotifyPropertyChanged
         MainWindow.Instance?.ApplyTheme(UiColorService.ResolveElementTheme(settings.Theme, settings.UiColor));
         UpdateThemeColorControls(settings);
         SettingsSyncService.NotifyChanged();
-    }
-
-    // ---------- 玻璃外观 ----------
-
-    private void GlassEnabledToggle_Toggled(object sender, RoutedEventArgs e)
-    {
-        if (_syncing)
-        {
-            return;
-        }
-
-        SaveGlassSettings(settings => settings.GlassEnabled = GlassEnabledToggle.IsOn, persistNow: true);
-    }
-
-    private void GlassEffectToggle_Toggled(object sender, RoutedEventArgs e)
-    {
-        if (_syncing)
-        {
-            return;
-        }
-
-        SaveGlassSettings(settings => settings.GlassEffectEnabled = GlassEffectToggle.IsOn, persistNow: true);
-    }
-
-    private void GlassTintSlider_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
-    {
-        if (_syncing)
-        {
-            return;
-        }
-
-        SaveGlassSettings(settings => settings.GlassTintOpacity = Math.Clamp(e.NewValue, 0, 1));
-    }
-
-    private void GlassResetButton_Click(object sender, RoutedEventArgs e)
-    {
-        SaveGlassSettings(
-            settings => settings.GlassTintOpacity = AppSettings.DefaultGlassTintOpacity,
-            persistNow: true);
-
-        _syncing = true;
-        try
-        {
-            GlassTintSlider.Value = AppSettings.DefaultGlassTintOpacity;
-        }
-        finally
-        {
-            _syncing = false;
-        }
-    }
-
-    /// <summary>
-    /// 修改玻璃设置：画刷立即套用以保证预览跟手；滑杆拖动期间只更新内存，
-    /// 停止拖动后再落盘并同步，避免每帧读写 settings.json 造成卡顿。
-    /// </summary>
-    private void SaveGlassSettings(Action<AppSettings> mutate, bool persistNow = false)
-    {
-        var settings = _glassSettings ??= AppState.SettingsService.Load();
-        mutate(settings);
-        GlassEffectService.Apply(settings);
-        UpdateGlassControls();
-
-        if (persistNow)
-        {
-            PersistGlassSettings();
-        }
-        else
-        {
-            ScheduleGlassPersist();
-        }
-    }
-
-    private void ScheduleGlassPersist()
-    {
-        if (_glassSaveTimer is null)
-        {
-            _glassSaveTimer = _dispatcherQueue.CreateTimer();
-            _glassSaveTimer.Interval = TimeSpan.FromMilliseconds(500);
-            _glassSaveTimer.IsRepeating = false;
-            _glassSaveTimer.Tick += (_, _) => PersistGlassSettings();
-        }
-
-        _glassSaveTimer.Stop();
-        _glassSaveTimer.Start();
-    }
-
-    /// <summary>把内存里的玻璃参数合并进最新的设置文件（只覆盖玻璃字段，避免冲掉别处改动）。</summary>
-    private void PersistGlassSettings()
-    {
-        _glassSaveTimer?.Stop();
-        if (_glassSettings is not { } draft)
-        {
-            return;
-        }
-
-        var settings = AppState.SettingsService.Load();
-        settings.GlassEnabled = draft.GlassEnabled;
-        settings.GlassEffectEnabled = draft.GlassEffectEnabled;
-        settings.GlassTintOpacity = draft.GlassTintOpacity;
-        AppState.SettingsService.Save(settings);
-        _glassSettings = settings;
-        SettingsSyncService.NotifyChanged();
-    }
-
-    /// <summary>按总开关 / 背景模糊决定各控件是否可用，并提示系统不支持的情况。</summary>
-    private void UpdateGlassControls()
-    {
-        var available = GlassEffectService.IsAvailable;
-        var settings = _glassSettings ??= AppState.SettingsService.Load();
-        var masterOn = available && settings.GlassEnabled;
-        var effectOn = masterOn && settings.GlassEffectEnabled;
-
-        GlassEnabledToggle.IsEnabled = available;
-        GlassEffectToggle.IsEnabled = masterOn;
-        GlassTintSlider.IsEnabled = effectOn;
-        GlassResetButton.IsEnabled = available;
-
-        GlassStatusText.Text = available
-            ? string.Empty
-            : Loc.T("Settings_Glass_Unsupported");
-        GlassStatusText.Visibility = available ? Visibility.Collapsed : Visibility.Visible;
     }
 
     // ---------- 自定义背景 ----------

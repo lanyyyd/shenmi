@@ -14,18 +14,6 @@
             <RowDefinition Height="*" />
         </Grid.RowDefinitions>
 
-        <!-- 玻璃底图：浅色/深色两张极光渐变 + 光斑图，仅玻璃开启且无自定义背景时显示。
-             卡片的亚克力画刷要靠它才“有东西可模糊”，否则模糊平铺渐变看不出玻璃。 -->
-        <Image
-            x:Name="GlassBackdropImage"
-            Grid.RowSpan="2"
-            Stretch="UniformToFill"
-            HorizontalAlignment="Stretch"
-            VerticalAlignment="Stretch"
-            IsHitTestVisible="False"
-            Opacity="0.92"
-            Visibility="Collapsed" />
-
         <!-- 自定义背景：图片（含 GIF）与视频（MP4 等）二选一，放在所有界面内容下方，
              透明区域由页面渐变色补足。视频静音循环播放。 -->
         <Image

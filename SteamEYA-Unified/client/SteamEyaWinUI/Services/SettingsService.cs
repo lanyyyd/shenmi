@@ -239,22 +239,17 @@ internal sealed class AppSettings
 
     public const int DefaultDownloadThreadCount = 64;
 
+    /// <summary>OpenList 站点地址（公开只读），例如 https://pan.example.com；null 表示未配置。</summary>
+    public string? OpenListUrl { get; set; }
+
+    /// <summary>资源库切到 OpenList 时默认进入的目录，默认根目录 /。</summary>
+    public string OpenListRootPath { get; set; } = "/";
+
     /// <summary>自定义界面主题色，格式 #RRGGBB 或 #AARRGGBB；null 表示使用默认 Aurora 主题色。</summary>
     public string? UiColor { get; set; }
 
     /// <summary>是否每秒自动旋转界面主题色。</summary>
     public bool UiColorAnimated { get; set; }
-
-    /// <summary>玻璃效果总开关：关闭后卡片回到普通半透明样式（默认开启）。</summary>
-    public bool GlassEnabled { get; set; } = true;
-
-    /// <summary>玻璃效果开关：关闭后保留半透明卡片但不再采样背景，适合低配或远程桌面。</summary>
-    public bool GlassEffectEnabled { get; set; } = true;
-
-    public const double DefaultGlassTintOpacity = 0.3;
-
-    /// <summary>玻璃浓度（亚克力色调不透明度），范围 0–1。</summary>
-    public double GlassTintOpacity { get; set; } = DefaultGlassTintOpacity;
 
     /// <summary>
     /// 聊天室运行模式：Auto（自动：优先完整版，加载失败回退原生）/ Web（完整版，内嵌网页版）/ Native（原生版）。

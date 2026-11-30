@@ -88,8 +88,12 @@
             IsOpen="False"
             Severity="Warning" />
 
-        <!-- 搜索 + 分类 -->
+        <!-- 数据来源切换 + 搜索 + 分类 -->
         <StackPanel Grid.Row="2" Spacing="10">
+            <StackPanel
+                x:Name="SourcePanel"
+                Orientation="Horizontal"
+                Spacing="8" />
             <TextBox
                 x:Name="SearchBox"
                 MaxWidth="420"

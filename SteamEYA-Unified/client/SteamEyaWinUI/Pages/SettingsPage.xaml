@@ -168,86 +168,6 @@
                         </StackPanel>
                     </Grid>
 
-                    <Rectangle Height="1" Fill="{ThemeResource AuroraGlassBorderBrush}" Opacity="0.55" />
-
-                    <!-- 玻璃效果：系统亚克力，开关 + 浓度 -->
-                    <StackPanel Spacing="10">
-                        <StackPanel Spacing="2">
-                            <TextBlock
-                                Text="{x:Bind Strings.Get('Settings_Glass_Section'), Mode=OneWay}"
-                                Style="{StaticResource SectionTitleTextStyle}" />
-                            <TextBlock
-                                Text="{x:Bind Strings.Get('Settings_Glass_Desc'), Mode=OneWay}"
-                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                                TextWrapping="Wrap" />
-                        </StackPanel>
-
-                        <Grid ColumnSpacing="16">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="Auto" />
-                            </Grid.ColumnDefinitions>
-                            <TextBlock
-                                Grid.Column="0"
-                                VerticalAlignment="Center"
-                                Text="{x:Bind Strings.Get('Settings_Glass_Enable'), Mode=OneWay}"
-                                TextWrapping="Wrap" />
-                            <ToggleSwitch
-                                x:Name="GlassEnabledToggle"
-                                Grid.Column="1"
-                                VerticalAlignment="Center"
-                                OnContent="{x:Null}"
-                                OffContent="{x:Null}"
-                                Toggled="GlassEnabledToggle_Toggled" />
-                        </Grid>
-
-                        <Grid ColumnSpacing="16">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="Auto" />
-                            </Grid.ColumnDefinitions>
-                            <TextBlock
-                                Grid.Column="0"
-                                VerticalAlignment="Center"
-                                Text="{x:Bind Strings.Get('Settings_Glass_Effect'), Mode=OneWay}"
-                                TextWrapping="Wrap" />
-                            <ToggleSwitch
-                                x:Name="GlassEffectToggle"
-                                Grid.Column="1"
-                                VerticalAlignment="Center"
-                                OnContent="{x:Null}"
-                                OffContent="{x:Null}"
-                                Toggled="GlassEffectToggle_Toggled" />
-                        </Grid>
-
-                        <Slider
-                            x:Name="GlassTintSlider"
-                            Header="{x:Bind Strings.Get('Settings_Glass_Tint'), Mode=OneWay}"
-                            Minimum="0"
-                            Maximum="1"
-                            StepFrequency="0.01"
-                            ValueChanged="GlassTintSlider_ValueChanged" />
-
-                        <Grid ColumnSpacing="12">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="Auto" />
-                            </Grid.ColumnDefinitions>
-                            <TextBlock
-                                x:Name="GlassStatusText"
-                                Grid.Column="0"
-                                VerticalAlignment="Center"
-                                FontSize="12"
-                                TextWrapping="Wrap"
-                                Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                            <Button
-                                x:Name="GlassResetButton"
-                                Grid.Column="1"
-                                Click="GlassResetButton_Click">
-                                <TextBlock Text="{x:Bind Strings.Get('Settings_Glass_Reset'), Mode=OneWay}" />
-                            </Button>
-                        </Grid>
-                    </StackPanel>
                 </StackPanel>
             </Border>
 
@@ -436,6 +356,46 @@
                             Style="{StaticResource CaptionTextBlockStyle}"
                             Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                             TextWrapping="Wrap" />
+                    </Grid>
+                </StackPanel>
+            </Border>
+
+            <!-- OpenList 资源库：公开只读站点，资源库页顶部可切换过去 -->
+            <Border Style="{StaticResource CardBorderStyle}">
+                <StackPanel Spacing="10">
+                    <TextBlock
+                        Text="{x:Bind Strings.Get('Settings_OpenList_Section'), Mode=OneWay}"
+                        Style="{StaticResource SectionTitleTextStyle}" />
+                    <TextBlock
+                        Text="{x:Bind Strings.Get('Settings_OpenList_Desc'), Mode=OneWay}"
+                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                        TextWrapping="Wrap" />
+                    <TextBox
+                        x:Name="OpenListUrlBox"
+                        Header="{x:Bind Strings.Get('Settings_OpenList_Url'), Mode=OneWay}"
+                        PlaceholderText="https://pan.example.com" />
+                    <TextBox
+                        x:Name="OpenListRootBox"
+                        Header="{x:Bind Strings.Get('Settings_OpenList_Root'), Mode=OneWay}"
+                        PlaceholderText="/" />
+                    <Grid ColumnSpacing="12">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock
+                            x:Name="OpenListStatusText"
+                            Grid.Column="0"
+                            VerticalAlignment="Center"
+                            FontSize="12"
+                            TextWrapping="Wrap"
+                            Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        <Button
+                            x:Name="OpenListSaveButton"
+                            Grid.Column="1"
+                            Click="OpenListSaveButton_Click">
+                            <TextBlock Text="{x:Bind Strings.Get('Settings_OpenList_Save'), Mode=OneWay}" />
+                        </Button>
                     </Grid>
                 </StackPanel>
             </Border>

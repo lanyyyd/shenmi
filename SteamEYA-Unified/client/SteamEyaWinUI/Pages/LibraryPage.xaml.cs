@@ -11,15 +11,21 @@ using SteamEyaWinUI.Services;
 namespace SteamEyaWinUI.Pages;
 
 /// <summary>
-/// 资源库：直接调用 t.teatt.top 的公开 JSON 接口（api.php），用原生卡片渲染，
-/// 下载按钮把直链丢给百宝箱的分片下载引擎，不经过浏览器也不嵌 WebView。
+/// 资源库：默认调用 t.teatt.top 的公开 JSON 接口（api.php）；顶部可切到自建 OpenList，
+/// 按目录浏览并直接下载。两种来源都用原生卡片渲染，下载按钮把直链丢给百宝箱的分片下载引擎。
 ///
-/// 数据策略见 <see cref="LibraryService"/>：内存 5 分钟 → 磁盘缓存 → 报错。
-/// 页面只做筛选、展示与入队，不做网络重试逻辑。
+/// 官方站数据策略见 <see cref="LibraryService"/>：内存 5 分钟 → 磁盘缓存 → 报错；
+/// OpenList 走 <see cref="OpenListService"/>，不做缓存。页面只做筛选、展示与入队。
 /// </summary>
 public sealed partial class LibraryPage : Page, INotifyPropertyChanged
 {
     private const string AllCategory = "";
+
+    private enum LibrarySource
+    {
+        Official,
+        OpenList
+    }
 
     private readonly DispatcherQueue _dispatcherQueue = DispatcherQueue.GetForCurrentThread();
 
@@ -31,6 +37,11 @@ public sealed partial class LibraryPage : Page, INotifyPropertyChanged
     private bool _fromCache;
     private bool _loading;
     private bool _loadedOnce;
+
+    // 顶部来源切换：默认官方资源站；切到 OpenList 后按目录浏览，路径越深面包屑越长。
+    private LibrarySource _source = LibrarySource.Official;
+    private string _openListPath = "/";
+    private bool _openListConfigured;
 
     public LibraryPage()
     {
@@ -52,6 +63,8 @@ public sealed partial class LibraryPage : Page, INotifyPropertyChanged
         if (!_loadedOnce)
         {
             _loadedOnce = true;
+            _openListPath = OpenListService.NormalizePath(AppState.SettingsService.Load().OpenListRootPath);
+            BuildSourcePills();
             _ = LoadAsync(forceRefresh: false);
             return;
         }
@@ -75,6 +88,7 @@ public sealed partial class LibraryPage : Page, INotifyPropertyChanged
                 item.RefreshLocalizedText();
             }
 
+            BuildSourcePills();
             BuildCategoryPills();
             UpdateHeaderText();
             UpdateEmptyText();
@@ -98,18 +112,14 @@ public sealed partial class LibraryPage : Page, INotifyPropertyChanged
 
         try
         {
-            var snapshot = await LibraryService.LoadAsync(forceRefresh);
-
-            _all = [.. snapshot.Items];
-            _categories = [.. snapshot.Categories];
-            _syncedAt = snapshot.SyncedAt;
-            _fromCache = snapshot.FromCache;
-
-            BuildCategoryPills();
-            ApplyFilter();
-            UpdateHeaderText();
-            UpdateNotice(snapshot);
-            SyncDownloadStates();
+            if (_source == LibrarySource.OpenList)
+            {
+                await LoadOpenListAsync();
+            }
+            else
+            {
+                await LoadOfficialAsync(forceRefresh);
+            }
         }
         catch (Exception ex)
         {
@@ -117,7 +127,16 @@ public sealed partial class LibraryPage : Page, INotifyPropertyChanged
             _all = [];
             ApplyFilter();
             UpdateHeaderText();
-            NoticeBar.IsOpen = false;
+            if (_source == LibrarySource.OpenList)
+            {
+                NoticeBar.Severity = InfoBarSeverity.Error;
+                NoticeBar.Message = Loc.Tf("Lib_OpenList_Failed_Format", ex.Message);
+                NoticeBar.IsOpen = true;
+            }
+            else
+            {
+                NoticeBar.IsOpen = false;
+            }
         }
         finally
         {
@@ -128,6 +147,62 @@ public sealed partial class LibraryPage : Page, INotifyPropertyChanged
         }
     }
 
+    private async Task LoadOfficialAsync(bool forceRefresh)
+    {
+        var snapshot = await LibraryService.LoadAsync(forceRefresh);
+
+        _all = [.. snapshot.Items];
+        _categories = [.. snapshot.Categories];
+        _syncedAt = snapshot.SyncedAt;
+        _fromCache = snapshot.FromCache;
+
+        BuildCategoryPills();
+        ApplyFilter();
+        UpdateHeaderText();
+        UpdateNotice(snapshot);
+        SyncDownloadStates();
+    }
+
+    /// <summary>按当前路径拉 OpenList 目录；文件夹排前面，点卡片可继续进入。</summary>
+    private async Task LoadOpenListAsync()
+    {
+        var settings = AppState.SettingsService.Load();
+        var baseUrl = OpenListService.NormalizeBaseUrl(settings.OpenListUrl);
+        _openListConfigured = baseUrl.Length > 0;
+
+        if (!_openListConfigured)
+        {
+            _all = [];
+            _categories = [];
+            BuildCategoryPills();
+            ApplyFilter();
+            UpdateHeaderText();
+            NoticeBar.Severity = InfoBarSeverity.Informational;
+            NoticeBar.Message = Loc.T("Lib_OpenList_NotConfigured");
+            NoticeBar.IsOpen = true;
+            return;
+        }
+
+        var snapshot = await OpenListService.ListAsync(baseUrl, _openListPath);
+
+        _openListPath = snapshot.Path;
+        _all = [.. snapshot.Items];
+        _categories = [];
+        _syncedAt = null;
+        _fromCache = false;
+
+        BuildCategoryPills();
+        ApplyFilter();
+        UpdateHeaderText();
+        NoticeBar.IsOpen = SessionState.Offline;
+        if (SessionState.Offline)
+        {
+            NoticeBar.Severity = InfoBarSeverity.Informational;
+            NoticeBar.Message = Loc.T("Lib_Notice_Offline");
+        }
+        SyncDownloadStates();
+    }
+
     private void RefreshClick(object sender, RoutedEventArgs e) => _ = LoadAsync(forceRefresh: true);
 
     private void OpenDownloadsClick(object sender, RoutedEventArgs e) => MainWindow.Instance?.NavigateToToolbox();
@@ -136,7 +211,17 @@ public sealed partial class LibraryPage : Page, INotifyPropertyChanged
     {
         try
         {
-            Process.Start(new ProcessStartInfo(LibraryService.SiteUrl) { UseShellExecute = true });
+            var url = LibraryService.SiteUrl;
+            if (_source == LibrarySource.OpenList)
+            {
+                var configured = OpenListService.NormalizeBaseUrl(AppState.SettingsService.Load().OpenListUrl);
+                if (configured.Length > 0)
+                {
+                    url = configured;
+                }
+            }
+
+            Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
         }
         catch (Exception ex)
         {
@@ -190,6 +275,23 @@ public sealed partial class LibraryPage : Page, INotifyPropertyChanged
             return;
         }
 
+        if (_source == LibrarySource.OpenList)
+        {
+            if (!_openListConfigured)
+            {
+                EmptyText.Text = Loc.T("Lib_OpenList_NotConfigured");
+            }
+            else
+            {
+                EmptyText.Text = _all.Count == 0
+                    ? Loc.T("Lib_OpenList_Empty")
+                    : Loc.T("Lib_Empty_NoMatch");
+            }
+
+            EmptyRetryButton.Visibility = Visibility.Visible;
+            return;
+        }
+
         if (_all.Count == 0)
         {
             EmptyText.Text = Loc.T("Lib_Empty_NoData");
@@ -201,9 +303,72 @@ public sealed partial class LibraryPage : Page, INotifyPropertyChanged
         EmptyRetryButton.Visibility = Visibility.Collapsed;
     }
 
+    private void BuildSourcePills()
+    {
+        if (SourcePanel is null)
+        {
+            return;
+        }
+
+        SourcePanel.Children.Clear();
+        AddSourcePill(Loc.T("Lib_Source_Official"), LibrarySource.Official);
+        AddSourcePill(Loc.T("Lib_Source_OpenList"), LibrarySource.OpenList);
+    }
+
+    private void AddSourcePill(string text, LibrarySource source)
+    {
+        var selected = _source == source;
+
+        var button = new Button
+        {
+            Content = text,
+            FontSize = 12,
+            Padding = new Thickness(14, 4, 14, 6),
+            CornerRadius = new CornerRadius(14),
+            Style = (Style)Resources[selected ? "LibraryPillSelectedStyle" : "LibraryPillStyle"]
+        };
+
+        button.Click += (_, _) =>
+        {
+            if (_source == source)
+            {
+                return;
+            }
+
+            _source = source;
+            _category = AllCategory;
+            if (source == LibrarySource.OpenList)
+            {
+                _openListPath = OpenListService.NormalizePath(
+                    AppState.SettingsService.Load().OpenListRootPath);
+            }
+
+            BuildSourcePills();
+            _ = LoadAsync(forceRefresh: true);
+        };
+
+        SourcePanel.Children.Add(button);
+    }
+
     private void BuildCategoryPills()
     {
         CategoryPanel.Children.Clear();
+
+        // OpenList 没有分类，胶囊换成目录面包屑：根目录 / 逐级子目录。
+        if (_source == LibrarySource.OpenList)
+        {
+            AddPill(Loc.T("Lib_OpenList_Root"), "/");
+
+            var accumulated = string.Empty;
+            foreach (var segment in _openListPath.Split('/', StringSplitOptions.RemoveEmptyEntries))
+            {
+                accumulated += "/" + segment;
+                AddPill(segment, accumulated);
+            }
+
+            return;
+        }
+
         AddPill(Loc.T("Lib_Category_All"), AllCategory);
 
         foreach (var category in _categories)
@@ -214,7 +379,9 @@ public sealed partial class LibraryPage : Page, INotifyPropertyChanged
 
     private void AddPill(string text, string value)
     {
-        var selected = string.Equals(_category, value, StringComparison.Ordinal);
+        var selected = _source == LibrarySource.OpenList
+            ? string.Equals(_openListPath, value, StringComparison.Ordinal)
+            : string.Equals(_category, value, StringComparison.Ordinal);
 
         var button = new Button
         {
@@ -228,6 +395,18 @@ public sealed partial class LibraryPage : Page, INotifyPropertyChanged
 
         button.Click += (_, _) =>
         {
+            if (_source == LibrarySource.OpenList)
+            {
+                if (string.Equals(_openListPath, value, StringComparison.Ordinal))
+                {
+                    return;
+                }
+
+                _openListPath = value;
+                _ = LoadAsync(forceRefresh: true);
+                return;
+            }
+
             if (string.Equals(_category, value, StringComparison.Ordinal))
             {
                 return;
@@ -247,6 +426,19 @@ public sealed partial class LibraryPage : Page, INotifyPropertyChanged
     {
         if (SyncText is null)
         {
+            return;
+        }
+
+        if (_source == LibrarySource.OpenList)
+        {
+            if (!_openListConfigured)
+            {
+                SyncText.Text = Loc.T("Lib_OpenList_NotConfigured");
+                return;
+            }
+
+            var pathLabel = _openListPath == "/" ? Loc.T("Lib_OpenList_Root") : _openListPath;
+            SyncText.Text = Loc.Tf("Lib_OpenList_Header_Format", _all.Count, pathLabel);
             return;
         }
 
@@ -306,6 +498,18 @@ public sealed partial class LibraryPage : Page, INotifyPropertyChanged
             return;
         }
 
+        if (item.IsFolder)
+        {
+            if (_source != LibrarySource.OpenList || string.IsNullOrEmpty(item.FullPath))
+            {
+                return;
+            }
+
+            _openListPath = item.FullPath;
+            _ = LoadAsync(forceRefresh: true);
+            return;
+        }
+
         if (item.State == LibraryDownloadState.InQueue)
         {
             AppState.ShowStatus(
@@ -359,6 +563,12 @@ public sealed partial class LibraryPage : Page, INotifyPropertyChanged
 
         foreach (var item in _all)
         {
+            // OpenList 文件夹没有下载地址，别拿空串去碰下载队列。
+            if (string.IsNullOrEmpty(item.Url))
+            {
+                continue;
+            }
+
             item.SetState(active.Contains(item.Url) ? LibraryDownloadState.InQueue : LibraryDownloadState.Idle);
         }
     }
