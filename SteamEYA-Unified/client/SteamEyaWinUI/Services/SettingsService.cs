@@ -239,8 +239,11 @@ internal sealed class AppSettings
 
     public const int DefaultDownloadThreadCount = 64;
 
-    /// <summary>OpenList 站点地址（公开只读），例如 https://pan.example.com；null 表示未配置。</summary>
-    public string? OpenListUrl { get; set; }
+    /// <summary>默认 OpenList 站点（茶π 网盘）。设置里清空会回落到这里。</summary>
+    public const string DefaultOpenListUrl = "https://pan.teatt.top";
+
+    /// <summary>OpenList 站点地址（公开只读）；null 时使用默认站点。</summary>
+    public string? OpenListUrl { get; set; } = DefaultOpenListUrl;
 
     /// <summary>资源库切到 OpenList 时默认进入的目录，默认根目录 /。</summary>
     public string OpenListRootPath { get; set; } = "/";

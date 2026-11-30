@@ -258,7 +258,7 @@ public sealed partial class SettingsPage : Page, INotifyPropertyChanged
             CustomBackgroundOpacitySlider.Value = Math.Clamp(settings.CustomBackgroundOpacity, 0.1, 0.9);
             UpdateCustomBackgroundControls();
             DownloadThreadBox.Value = Math.Clamp(settings.DownloadThreadCount, 1, 256);
-            OpenListUrlBox.Text = settings.OpenListUrl ?? string.Empty;
+            OpenListUrlBox.Text = settings.OpenListUrl ?? AppSettings.DefaultOpenListUrl;
             OpenListRootBox.Text = settings.OpenListRootPath;
             BuildNotifyModeItems(settings.NotificationMode);
             IslandDurationBox.Value = Math.Clamp(settings.IslandDurationSeconds, 1, 30);
@@ -319,6 +319,12 @@ public sealed partial class SettingsPage : Page, INotifyPropertyChanged
     private void OpenListSaveButton_Click(object sender, RoutedEventArgs e)
     {
         var raw = OpenListUrlBox.Text?.Trim() ?? string.Empty;
+        if (raw.Length == 0)
+        {
+            // 留空就用默认站点，避免资源库顶部出现一个不可用的 OpenList 入口。
+            raw = AppSettings.DefaultOpenListUrl;
+        }
+
         if (raw.Length > 0)
         {
             // 允许只填域名：没写协议就按 https 补全，再校验一次。
@@ -340,7 +346,7 @@ public sealed partial class SettingsPage : Page, INotifyPropertyChanged
 
         var root = OpenListService.NormalizePath(OpenListRootBox.Text);
         var settings = AppState.SettingsService.Load();
-        settings.OpenListUrl = raw.Length == 0 ? null : raw;
+        settings.OpenListUrl = raw;
         settings.OpenListRootPath = root;
         AppState.SettingsService.Save(settings);
         SettingsSyncService.NotifyChanged();

@@ -167,7 +167,8 @@ public sealed partial class LibraryPage : Page, INotifyPropertyChanged
     private async Task LoadOpenListAsync()
     {
         var settings = AppState.SettingsService.Load();
-        var baseUrl = OpenListService.NormalizeBaseUrl(settings.OpenListUrl);
+        var baseUrl = OpenListService.NormalizeBaseUrl(
+            settings.OpenListUrl ?? AppSettings.DefaultOpenListUrl);
         _openListConfigured = baseUrl.Length > 0;
 
         if (!_openListConfigured)
@@ -214,7 +215,8 @@ public sealed partial class LibraryPage : Page, INotifyPropertyChanged
             var url = LibraryService.SiteUrl;
             if (_source == LibrarySource.OpenList)
             {
-                var configured = OpenListService.NormalizeBaseUrl(AppState.SettingsService.Load().OpenListUrl);
+                var configured = OpenListService.NormalizeBaseUrl(
+                    AppState.SettingsService.Load().OpenListUrl ?? AppSettings.DefaultOpenListUrl);
                 if (configured.Length > 0)
                 {
                     url = configured;
