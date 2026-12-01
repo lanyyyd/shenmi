@@ -1,4 +1,6 @@
 using System.ComponentModel;
+using System.Globalization;
+using System.Text.Json;
 using System.Text.Json.Serialization;
 using SteamEyaWinUI.Localization;
 
@@ -9,7 +11,9 @@ namespace SteamEyaWinUI.Models;
 /// <summary>资源库列表接口 <c>api.php?t=&lt;时间戳&gt;</c> 的单条记录。</summary>
 internal sealed class LibraryEntry
 {
+    // 新旧站点对 id 的类型不一致（有的返回数字、有的返回字符串），统一按字符串读。
     [JsonPropertyName("id")]
+    [JsonConverter(typeof(FlexibleStringJsonConverter))]
     public string? Id { get; set; }
 
     [JsonPropertyName("title")]
@@ -32,6 +36,26 @@ internal sealed class LibraryEntry
 
     [JsonPropertyName("created_at")]
     public string? CreatedAt { get; set; }
+}
+
+/// <summary>兼容 JSON 里同一字段既是数字又是字符串的情况（资源 id）。</summary>
+internal sealed class FlexibleStringJsonConverter : JsonConverter<string>
+{
+    public override string Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        return reader.TokenType switch
+        {
+            JsonTokenType.String => reader.GetString() ?? string.Empty,
+            JsonTokenType.Number => reader.TryGetInt64(out var value)
+                ? value.ToString(CultureInfo.InvariantCulture)
+                : reader.GetDouble().ToString(CultureInfo.InvariantCulture),
+            JsonTokenType.Null => string.Empty,
+            _ => throw new JsonException($"不支持的 id 类型：{reader.TokenType}")
+        };
+    }
+
+    public override void Write(Utf8JsonWriter writer, string value, JsonSerializerOptions options) =>
+        writer.WriteStringValue(value);
 }
 
 internal sealed class LibraryCategoryEntry
@@ -59,6 +83,34 @@ internal sealed class LibraryCategoryResponse
 
     [JsonPropertyName("data")]
     public List<LibraryCategoryEntry>? Data { get; set; }
+}
+
+/// <summary>api.php?action=sources&amp;id=xxx：下载渠道详情（本地 / 备用）。</summary>
+internal sealed class LibrarySourcesResponse
+{
+    [JsonPropertyName("status")]
+    public string? Status { get; set; }
+
+    [JsonPropertyName("data")]
+    public LibrarySourceData? Data { get; set; }
+}
+
+internal sealed class LibrarySourceData
+{
+    [JsonPropertyName("local")]
+    public LibrarySourceChannel? Local { get; set; }
+
+    [JsonPropertyName("openlist")]
+    public LibrarySourceChannel? OpenList { get; set; }
+}
+
+internal sealed class LibrarySourceChannel
+{
+    [JsonPropertyName("status")]
+    public string? Status { get; set; }
+
+    [JsonPropertyName("url")]
+    public string? Url { get; set; }
 }
 
 /// <summary>落盘缓存：站点打不开或断网时用上一次的成功结果。</summary>
@@ -243,8 +295,15 @@ public sealed partial class LibraryResourceItem : INotifyPropertyChanged
 
     public bool IsFolder => _isFolder;
 
-    /// <summary>OpenList 解析出存储方直链后写回，下载状态按它匹配队列。</summary>
-    internal void SetResolvedUrl(string url) => Url = url;
+    /// <summary>是否已经解析过下载渠道（备用/普通），避免每次点击都请求 sources。</summary>
+    internal bool HasResolvedUrl { get; private set; }
+
+    /// <summary>解析出真实下载地址后写回，下载状态按它匹配队列。</summary>
+    internal void SetResolvedUrl(string url)
+    {
+        Url = url;
+        HasResolvedUrl = true;
+    }
 
     public string Category { get; }
 
@@ -344,6 +403,7 @@ public sealed partial class LibraryResourceItem : INotifyPropertyChanged
 [JsonSerializable(typeof(LibraryListResponse))]
 [JsonSerializable(typeof(LibraryCategoryResponse))]
 [JsonSerializable(typeof(LibraryCacheDocument))]
+[JsonSerializable(typeof(LibrarySourcesResponse))]
 [JsonSerializable(typeof(OpenListListRequest))]
 [JsonSerializable(typeof(OpenListListResponse))]
 [JsonSerializable(typeof(OpenListGetRequest))]

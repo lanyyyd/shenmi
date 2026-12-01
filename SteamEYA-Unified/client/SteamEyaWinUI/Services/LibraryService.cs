@@ -115,6 +115,80 @@ internal static class LibraryService
         }
     }
 
+    /// <summary>
+    /// 点下载时解析真实地址：站点会把文件同步到 OpenList，
+    /// 优先取「备用下载」（服务端 302 到实时直链），没有再退回「普通下载」，都失败就用列表 url 兜底。
+    /// </summary>
+    public static async Task<string> ResolveDownloadUrlAsync(
+        string id,
+        string fallbackUrl,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(id))
+        {
+            return fallbackUrl;
+        }
+
+        try
+        {
+            var stamp = DateTimeOffset.Now.ToUnixTimeMilliseconds();
+            var payload = await GetJsonAsync(
+                $"api.php?action=sources&id={Uri.EscapeDataString(id)}&t={stamp}",
+                LibraryJsonContext.Default.LibrarySourcesResponse,
+                cancellationToken).ConfigureAwait(false);
+
+            if (payload is null ||
+                !string.Equals(payload.Status, "success", StringComparison.OrdinalIgnoreCase) ||
+                payload.Data is null)
+            {
+                return fallbackUrl;
+            }
+
+            var backup = AbsoluteUrl(payload.Data.OpenList?.Url);
+            if (string.Equals(payload.Data.OpenList?.Status, "done", StringComparison.OrdinalIgnoreCase) &&
+                backup is not null)
+            {
+                AppLog.Debug($"资源库使用备用下载：id={id}");
+                return backup;
+            }
+
+            var normal = AbsoluteUrl(payload.Data.Local?.Url);
+            if (normal is not null)
+            {
+                return normal;
+            }
+        }
+        catch (Exception ex)
+        {
+            AppLog.Debug($"获取资源下载渠道失败，改用列表直链：{ex.Message}");
+        }
+
+        return fallbackUrl;
+    }
+
+    /// <summary>站点返回的渠道地址可能是相对路径（/quickstart.html）或协议相对（//cdn/...）。</summary>
+    private static string? AbsoluteUrl(string? url)
+    {
+        if (string.IsNullOrWhiteSpace(url))
+        {
+            return null;
+        }
+
+        var trimmed = url.Trim();
+        if (trimmed.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+        {
+            return trimmed;
+        }
+
+        if (trimmed.StartsWith("//", StringComparison.Ordinal))
+        {
+            return "https:" + trimmed;
+        }
+
+        return SiteUrl.TrimEnd('/') + "/" + trimmed.TrimStart('/');
+    }
+
     private static async Task<(List<LibraryEntry> Entries, List<string> Categories)> FetchAsync(
         CancellationToken cancellationToken)
     {

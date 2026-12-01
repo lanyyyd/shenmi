@@ -539,8 +539,16 @@ public sealed partial class LibraryPage : Page, INotifyPropertyChanged
             return;
         }
 
-        // OpenList 的 /d 代理可能对游客 401，先换存储方直链（raw_url）再加入下载队列。
         var downloadUrl = item.Url;
+
+        // 官方资源库：优先「备用下载」（OpenList 实时直链），没有备用才用「普通下载」。
+        if (_source == LibrarySource.Official && !item.HasResolvedUrl)
+        {
+            downloadUrl = await LibraryService.ResolveDownloadUrlAsync(item.Id, item.Url);
+            item.SetResolvedUrl(downloadUrl);
+        }
+
+        // OpenList 的 /d 代理可能对游客 401，先换存储方直链（raw_url）再加入下载队列。
         if (_source == LibrarySource.OpenList && !string.IsNullOrEmpty(item.FullPath))
         {
             try
