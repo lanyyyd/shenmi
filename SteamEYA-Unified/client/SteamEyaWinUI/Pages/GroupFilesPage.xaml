@@ -1,0 +1,314 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Page
+    x:Class="SteamEyaWinUI.Pages.GroupFilesPage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:models="using:SteamEyaWinUI.Models"
+    NavigationCacheMode="Required"
+    Loaded="OnPageLoaded">
+
+    <Grid
+        x:Name="RootGrid"
+        Padding="32,24,32,12"
+        RowSpacing="12"
+        AllowDrop="True"
+        DragOver="OnDragOver"
+        Drop="OnDrop">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+
+        <!-- 标题 + 上传 -->
+        <Grid Grid.Row="0" ColumnSpacing="12">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <StackPanel Grid.Column="0" Spacing="4">
+                <TextBlock
+                    Text="{x:Bind Strings.Get('GF_Title'), Mode=OneWay}"
+                    Style="{StaticResource PageTitleTextStyle}" />
+                <TextBlock
+                    x:Name="SubtitleText"
+                    Style="{StaticResource PageSubtitleTextStyle}" />
+            </StackPanel>
+            <StackPanel
+                Grid.Column="1"
+                VerticalAlignment="Center"
+                Orientation="Horizontal"
+                Spacing="8">
+                <Button x:Name="RefreshButton" Click="RefreshClick">
+                    <StackPanel Orientation="Horizontal" Spacing="6">
+                        <FontIcon Glyph="&#xE72C;" FontSize="14" />
+                        <TextBlock Text="{x:Bind Strings.Get('GF_Refresh'), Mode=OneWay}" />
+                    </StackPanel>
+                </Button>
+                <Button
+                    x:Name="UploadButton"
+                    Style="{StaticResource AccentButtonStyle}"
+                    Click="UploadClick">
+                    <StackPanel Orientation="Horizontal" Spacing="6">
+                        <FontIcon Glyph="&#xE898;" FontSize="14" />
+                        <TextBlock Text="{x:Bind Strings.Get('GF_Upload'), Mode=OneWay}" />
+                    </StackPanel>
+                </Button>
+            </StackPanel>
+        </Grid>
+
+        <!-- 上传队列 -->
+        <Border
+            x:Name="UploadPanel"
+            Grid.Row="1"
+            Style="{StaticResource CardBorderStyle}"
+            Visibility="Collapsed">
+            <StackPanel Spacing="8">
+                <TextBlock
+                    Text="{x:Bind Strings.Get('GF_Uploads_Title'), Mode=OneWay}"
+                    Style="{StaticResource SectionTitleTextStyle}" />
+                <ScrollViewer
+                    MaxHeight="220"
+                    VerticalScrollBarVisibility="Auto"
+                    VerticalScrollMode="Auto">
+                <ItemsRepeater ItemsSource="{x:Bind Uploads, Mode=OneWay}">
+                    <ItemsRepeater.ItemTemplate>
+                        <DataTemplate x:DataType="models:GroupUploadItem">
+                            <Grid
+                                ColumnSpacing="12"
+                                Margin="0,4"
+                                VerticalAlignment="Center">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="46" />
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+
+                                <StackPanel Grid.Column="0" Spacing="4">
+                                    <TextBlock
+                                        FontSize="13"
+                                        FontWeight="SemiBold"
+                                        Text="{x:Bind FileName}"
+                                        TextTrimming="CharacterEllipsis" />
+                                    <ProgressBar
+                                        Maximum="1"
+                                        Value="{x:Bind Progress, Mode=OneWay}" />
+                                    <StackPanel Orientation="Horizontal" Spacing="10">
+                                        <TextBlock
+                                            FontSize="11.5"
+                                            Foreground="{ThemeResource AuroraTextMutedBrush}"
+                                            Text="{x:Bind StatusText, Mode=OneWay}" />
+                                        <TextBlock
+                                            FontSize="11.5"
+                                            Foreground="{ThemeResource AuroraTextMutedBrush}"
+                                            Text="{x:Bind SpeedText, Mode=OneWay}" />
+                                        <TextBlock
+                                            FontSize="11.5"
+                                            Foreground="{ThemeResource AuroraTextMutedBrush}"
+                                            Text="{x:Bind SizeText}" />
+                                    </StackPanel>
+                                </StackPanel>
+
+                                <TextBlock
+                                    Grid.Column="1"
+                                    VerticalAlignment="Center"
+                                    HorizontalAlignment="Right"
+                                    FontSize="12"
+                                    Text="{x:Bind ProgressText, Mode=OneWay}" />
+
+                                <Button
+                                    Grid.Column="2"
+                                    Width="32"
+                                    Height="32"
+                                    Padding="0"
+                                    Tag="{x:Bind}"
+                                    Click="PauseUploadClick">
+                                    <FontIcon FontSize="12" Glyph="{x:Bind PauseGlyph, Mode=OneWay}" />
+                                </Button>
+                                <Button
+                                    Grid.Column="3"
+                                    Width="32"
+                                    Height="32"
+                                    Padding="0"
+                                    Tag="{x:Bind}"
+                                    Click="CancelUploadClick">
+                                    <FontIcon FontSize="12" Glyph="&#xE711;" />
+                                </Button>
+                            </Grid>
+                        </DataTemplate>
+                    </ItemsRepeater.ItemTemplate>
+                </ItemsRepeater>
+                </ScrollViewer>
+            </StackPanel>
+        </Border>
+
+        <!-- 搜索 / 拖拽提示 -->
+        <Grid Grid.Row="2" ColumnSpacing="12">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <TextBox
+                x:Name="SearchBox"
+                Grid.Column="0"
+                MaxWidth="420"
+                HorizontalAlignment="Left"
+                PlaceholderText="{x:Bind Strings.Get('GF_Search_Placeholder'), Mode=OneWay}"
+                TextChanged="SearchTextChanged" />
+            <TextBlock
+                Grid.Column="1"
+                VerticalAlignment="Center"
+                FontSize="12"
+                Foreground="{ThemeResource AuroraTextMutedBrush}"
+                Text="{x:Bind Strings.Get('GF_Drop_Hint'), Mode=OneWay}" />
+        </Grid>
+
+        <!-- 文件列表 -->
+        <Grid Grid.Row="3">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="*" />
+                <RowDefinition Height="Auto" />
+            </Grid.RowDefinitions>
+
+            <ListView
+                x:Name="FileList"
+                Grid.Row="0"
+                Padding="0,0,0,8"
+                SelectionMode="None">
+                <ListView.ItemContainerStyle>
+                    <Style TargetType="ListViewItem">
+                        <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                        <Setter Property="Padding" Value="0" />
+                        <Setter Property="Margin" Value="0,0,0,8" />
+                        <Setter Property="Background" Value="Transparent" />
+                    </Style>
+                </ListView.ItemContainerStyle>
+                <ListView.ItemTemplate>
+                    <DataTemplate x:DataType="models:GroupFileItem">
+                        <Border Style="{StaticResource CardBorderStyle}" Padding="12">
+                            <Grid ColumnSpacing="12">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+
+                                <Border
+                                    Grid.Column="0"
+                                    Width="34"
+                                    Height="34"
+                                    VerticalAlignment="Center"
+                                    Background="{ThemeResource AuroraNavSelectedBrush}"
+                                    CornerRadius="9">
+                                    <FontIcon
+                                        FontSize="15"
+                                        Foreground="{ThemeResource AuroraTextHeadingBrush}"
+                                        Glyph="{x:Bind Glyph}" />
+                                </Border>
+
+                                <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2">
+                                    <TextBlock
+                                        FontSize="13"
+                                        FontWeight="SemiBold"
+                                        Text="{x:Bind Name}"
+                                        TextTrimming="CharacterEllipsis" />
+                                    <TextBlock
+                                        FontSize="11.5"
+                                        Foreground="{ThemeResource AuroraTextMutedBrush}"
+                                        Text="{x:Bind UploaderName}" />
+                                </StackPanel>
+
+                                <TextBlock
+                                    Grid.Column="2"
+                                    MinWidth="78"
+                                    VerticalAlignment="Center"
+                                    FontSize="12"
+                                    Foreground="{ThemeResource AuroraTextMutedBrush}"
+                                    Text="{x:Bind SizeText}" />
+                                <TextBlock
+                                    Grid.Column="3"
+                                    MinWidth="86"
+                                    VerticalAlignment="Center"
+                                    FontSize="12"
+                                    Foreground="{ThemeResource AuroraTextMutedBrush}"
+                                    Text="{x:Bind CreatedText}" />
+                                <TextBlock
+                                    Grid.Column="4"
+                                    MinWidth="64"
+                                    VerticalAlignment="Center"
+                                    FontSize="12"
+                                    Foreground="{ThemeResource AuroraTextMutedBrush}"
+                                    Text="{x:Bind DownloadsText}" />
+
+                                <Button
+                                    Grid.Column="5"
+                                    VerticalAlignment="Center"
+                                    Tag="{x:Bind}"
+                                    Click="DownloadClick">
+                                    <StackPanel Orientation="Horizontal" Spacing="6">
+                                        <FontIcon Glyph="&#xE896;" FontSize="13" />
+                                        <TextBlock FontSize="12" Text="{x:Bind DownloadText, Mode=OneWay}" />
+                                    </StackPanel>
+                                </Button>
+                                <Button
+                                    Grid.Column="6"
+                                    VerticalAlignment="Center"
+                                    Visibility="{x:Bind CanDelete}"
+                                    Tag="{x:Bind}"
+                                    Click="DeleteClick">
+                                    <FontIcon Glyph="&#xE74D;" FontSize="13" />
+                                </Button>
+                            </Grid>
+                        </Border>
+                    </DataTemplate>
+                </ListView.ItemTemplate>
+            </ListView>
+
+            <Button
+                x:Name="LoadMoreButton"
+                Grid.Row="1"
+                HorizontalAlignment="Center"
+                Margin="0,4,0,0"
+                Visibility="Collapsed"
+                Click="LoadMoreClick">
+                <TextBlock Text="{x:Bind Strings.Get('GF_LoadMore'), Mode=OneWay}" />
+            </Button>
+
+            <!-- 空态 -->
+            <StackPanel
+                x:Name="EmptyPanel"
+                Grid.Row="0"
+                HorizontalAlignment="Center"
+                VerticalAlignment="Center"
+                Spacing="12"
+                Visibility="Collapsed">
+                <FontIcon
+                    FontSize="30"
+                    Foreground="{ThemeResource AuroraTextMutedBrush}"
+                    Glyph="&#xE8B7;" />
+                <TextBlock
+                    x:Name="EmptyText"
+                    HorizontalAlignment="Center"
+                    MaxWidth="380"
+                    TextAlignment="Center"
+                    TextWrapping="Wrap"
+                    Style="{StaticResource PageSubtitleTextStyle}" />
+            </StackPanel>
+
+            <ProgressRing
+                x:Name="LoadingRing"
+                Grid.Row="0"
+                Width="32"
+                Height="32"
+                HorizontalAlignment="Center"
+                VerticalAlignment="Center"
+                IsActive="False" />
+        </Grid>
+    </Grid>
+</Page>

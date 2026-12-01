@@ -108,6 +108,14 @@
                 </NavigationViewItem>
 
                 <NavigationViewItem
+                    x:Name="GroupFilesNavItem"
+                    Tag="groupFiles">
+                    <NavigationViewItem.Icon>
+                        <FontIcon Glyph="&#xE8B7;" />
+                    </NavigationViewItem.Icon>
+                </NavigationViewItem>
+
+                <NavigationViewItem
                     x:Name="LibraryNavItem"
                     Tag="library">
                     <NavigationViewItem.Icon>

@@ -257,6 +257,21 @@ CREATE TABLE IF NOT EXISTS stickers (
     created_at  INTEGER NOT NULL
 );
 
+-- 群文件：独立于聊天消息的共享文件区；内容按 sha256 去重，share_key 是对外下载标识。
+CREATE TABLE IF NOT EXISTS group_files (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    name        TEXT NOT NULL,
+    disk_name   TEXT NOT NULL,
+    size        INTEGER NOT NULL DEFAULT 0,
+    sha256      TEXT DEFAULT '',
+    uploader_id INTEGER NOT NULL,
+    downloads   INTEGER NOT NULL DEFAULT 0,
+    share_key   TEXT UNIQUE NOT NULL,
+    created_at  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_group_files_created ON group_files(id);
+CREATE INDEX IF NOT EXISTS idx_group_files_sha ON group_files(sha256);
+
 CREATE TABLE IF NOT EXISTS invite_codes (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     code       TEXT UNIQUE NOT NULL,
@@ -291,6 +306,39 @@ CREATE TABLE IF NOT EXISTS cloud_saves (
 );
 CREATE INDEX IF NOT EXISTS idx_save_user ON cloud_saves(user_id, game);
 CREATE INDEX IF NOT EXISTS idx_save_shared ON cloud_saves(game, shared);
+
+-- 增量备份快照：manifest 完整描述一份存档，file_path 为空的 cloud_saves 行指向这里。
+CREATE TABLE IF NOT EXISTS cloud_save_snapshots (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id       INTEGER NOT NULL,
+    game          TEXT NOT NULL DEFAULT 'minecraft',
+    world_key     TEXT NOT NULL,               -- 整合包版本::世界文件夹
+    version_name  TEXT DEFAULT '',
+    save_name     TEXT DEFAULT '',
+    save_folder   TEXT DEFAULT '',
+    save_path     TEXT DEFAULT '',
+    game_version  TEXT DEFAULT '',
+    manifest      TEXT NOT NULL,               -- manifest v2 JSON
+    total_size    INTEGER DEFAULT 0,           -- 逻辑大小
+    upload_size   INTEGER DEFAULT 0,           -- 增量包大小
+    status        TEXT DEFAULT 'ready',
+    cloud_save_id INTEGER DEFAULT 0,
+    saved_at      INTEGER,
+    created_at    INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_snapshot_user_world ON cloud_save_snapshots(user_id, world_key);
+
+-- 增量备份数据块：同用户同世界内按 SHA-256 去重。
+CREATE TABLE IF NOT EXISTS cloud_save_blobs (
+    user_id    INTEGER NOT NULL,
+    world_key  TEXT NOT NULL,
+    sha256     TEXT NOT NULL,
+    size       INTEGER DEFAULT 0,              -- 磁盘存储大小（含压缩标记）
+    ref_size   INTEGER DEFAULT 0,              -- 解压后的原始大小
+    path       TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (user_id, world_key, sha256)
+);
 
 -- 云存档的游戏目录：内置 3 个由服务端 seed，用户可自行添加（同名自动复用同一个 key，
 -- 这样不同用户给同一款游戏建的条目会合并，共享存档才能互相看见）。
@@ -701,6 +749,8 @@ def init_db() -> None:
         ("save_folder", "ALTER TABLE cloud_saves ADD COLUMN save_folder TEXT DEFAULT ''"),
         ("save_path", "ALTER TABLE cloud_saves ADD COLUMN save_path TEXT DEFAULT ''"),
         ("saved_at", "ALTER TABLE cloud_saves ADD COLUMN saved_at INTEGER"),
+        ("storage", "ALTER TABLE cloud_saves ADD COLUMN storage TEXT DEFAULT 'zip'"),
+        ("snapshot_id", "ALTER TABLE cloud_saves ADD COLUMN snapshot_id INTEGER DEFAULT 0"),
     ):
         if scols and _name not in scols:
             execute(_ddl)

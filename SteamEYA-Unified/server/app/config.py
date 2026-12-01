@@ -23,7 +23,10 @@ UPDATE_DIR = UPLOAD_DIR / "releases"          # 客户端安装包（「更新�
 POINT_ITEM_DIR = UPLOAD_DIR / "points"        # 积分商城商品图片
 ORDER_FILE_DIR = UPLOAD_DIR / "orders"        # 兑换订单兑现时下发的图片/视频
 GACHA_PRIZE_DIR = UPLOAD_DIR / "gacha"        # 抽卡实物奖品图片
+GROUP_FILE_DIR = UPLOAD_DIR / "groupfiles"    # 群文件正式存储（按 sha 去重）
+GROUP_UPLOAD_DIR = UPLOAD_DIR / "group-uploads"  # 群文件分片上传的临时目录
 for _d in (UPLOAD_DIR, AVATAR_DIR, STICKER_DIR, UPDATE_DIR, POINT_ITEM_DIR, ORDER_FILE_DIR, GACHA_PRIZE_DIR,
+           GROUP_FILE_DIR, GROUP_UPLOAD_DIR,
            UPLOAD_DIR / "images", UPLOAD_DIR / "videos", UPLOAD_DIR / "files"):
     _d.mkdir(parents=True, exist_ok=True)
 
@@ -37,6 +40,7 @@ ACCESS_TOKEN_EXPIRE_MINUTES = 60 * 24 * 7  # 7 天
 
 # 上传限制
 MAX_UPLOAD = 50 * 1024 * 1024   # 普通文件 50MB
+MAX_GROUP_FILE = 2 * 1024 * 1024 * 1024   # 群文件单文件 2GB（分片上传）
 MAX_AVATAR = 2 * 1024 * 1024    # 头像 2MB
 MAX_STICKER = 2 * 1024 * 1024   # 表情 2MB
 

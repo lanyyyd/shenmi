@@ -612,6 +612,7 @@ public sealed partial class MainWindow : Window
         {
             "cloudGame" => typeof(CloudGamePage),
             "chat" => typeof(ChatPage),
+            "groupFiles" => typeof(GroupFilesPage),
             "library" => typeof(LibraryPage),
             "toolbox" => typeof(ToolboxPage),
             "cachedAccounts" => typeof(CachedAccountsPage),
@@ -887,6 +888,7 @@ public sealed partial class MainWindow : Window
         LoginNavItem.Content = Loc.T("Nav_Login");
         CloudGameNavItem.Content = Loc.T("Nav_CloudGame");
         ChatNavItem.Content = Loc.T("Nav_Chat");
+        GroupFilesNavItem.Content = Loc.T("Nav_GroupFiles");
         LibraryNavItem.Content = Loc.T("Nav_Library");
         CachedAccountsNavItem.Content = Loc.T("Nav_CachedAccounts");
         ToolboxNavItem.Content = Loc.T("Nav_Toolbox");
