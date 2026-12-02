@@ -127,7 +127,7 @@ public sealed partial class CloudGamePage : Page
             var match = GameCombo.Items
                 .OfType<ComboBoxItem>()
                 .FirstOrDefault(item => string.Equals(item.Tag as string, target, StringComparison.Ordinal));
-
+            AppLog.Info($"云游戏列表：{games.Count} 个，目标 {target}，{(match is null ? "未命中，回退第一项" : "已选中")}");
             GameCombo.SelectedItem = match ?? GameCombo.Items[0];
         }
         catch (Exception ex)
@@ -213,7 +213,30 @@ public sealed partial class CloudGamePage : Page
         }
     }
 
-    private string CurrentGame => (GameCombo.SelectedItem as ComboBoxItem)?.Tag as string ?? "genshin";
+    private string CurrentGame => (GameCombo.SelectedItem as ComboBoxItem)?.Tag as string ?? string.Empty;
+
+    /// <summary>内置游戏的 key；自定义游戏需要服务端下发 URL 才能打开。</summary>
+    private static bool IsBuiltinGame(string game)
+        => game is "genshin" or "starrail" or "yihuan" or "bilibili";
+
+    /// <summary>当前游戏是否具备上号条件：内置游戏查引擎配置，自定义游戏必须有打开地址。</summary>
+    private bool HasPlayableGame(out string game, out string? url)
+    {
+        game = CurrentGame;
+        url = EngineTargetUrl;
+        if (string.IsNullOrWhiteSpace(game))
+        {
+            ShowInfo("请先在「游戏」里选择一个游戏", InfoBarSeverity.Warning);
+            return false;
+        }
+        if (!IsBuiltinGame(game) && string.IsNullOrWhiteSpace(url))
+        {
+            // 以前这里会把空 URL 传给引擎，引擎兜底打开原神；现在明确提示，避免串游戏。
+            ShowInfo("这个游戏没有配置打开地址，请重新添加或刷新游戏列表", InfoBarSeverity.Warning);
+            return false;
+        }
+        return true;
+    }
 
     private string CurrentBrowser => (BrowserCombo.SelectedItem as ComboBoxItem)?.Tag as string ?? "edge";
 
@@ -275,6 +298,8 @@ public sealed partial class CloudGamePage : Page
 
     private void OnGameChanged(object sender, SelectionChangedEventArgs e)
     {
+        var game = CurrentGame;
+        AppLog.Info($"云游戏选择变更：game={game}, name={CurrentGameName}, url={EngineTargetUrl ?? "(内置)"}");
         UpdateLoginButtonText();
         RebuildAccountCombo();
     }
@@ -311,10 +336,15 @@ public sealed partial class CloudGamePage : Page
         var match = GameCombo.Items
             .OfType<ComboBoxItem>()
             .FirstOrDefault(i => string.Equals(i.Tag as string, item.Game, StringComparison.Ordinal));
-        if (match is not null)
+        if (match is null)
         {
-            GameCombo.SelectedItem = match;   // 触发 OnGameChanged，先按游戏重建账号列表
+            // 账号来自一个当前不在可见游戏列表里的游戏（例如别人分享的自定义游戏）。
+            // 之前这里会静默留在上一个游戏，点上号就串到原神；现在把游戏补进下拉并选中。
+            AppLog.Warn($"账号游戏 {item.Game} 不在游戏列表，临时补入下拉");
+            match = new ComboBoxItem { Content = item.GameName, Tag = item.Game };
+            GameCombo.Items.Add(match);
         }
+        GameCombo.SelectedItem = match;   // 触发 OnGameChanged，先按游戏重建账号列表
         RebuildAccountCombo(item.GameUid);
 
         var name = string.IsNullOrWhiteSpace(item.Nickname) ? item.GameUid : item.Nickname;
@@ -324,7 +354,10 @@ public sealed partial class CloudGamePage : Page
 
     private async void OnOneClickLogin(object sender, RoutedEventArgs e)
     {
-        var game = CurrentGame;
+        if (!HasPlayableGame(out var game, out var targetUrl))
+        {
+            return;
+        }
         var account = CurrentAccount;
         if (account is null)
         {
@@ -332,8 +365,17 @@ public sealed partial class CloudGamePage : Page
                 InfoBarSeverity.Warning);
             return;
         }
+        if (!string.Equals(account.Game, game, StringComparison.Ordinal))
+        {
+            // 账号下拉里残留了上一个游戏的账号时，绝不拿它去上当前游戏。
+            RebuildAccountCombo();
+            ShowInfo("选择的账号不属于当前游戏，已重新选择该游戏的账号", InfoBarSeverity.Warning);
+            return;
+        }
 
         var uid = account.GameUid;
+        AppLog.Info($"云游戏上号：game={game}, name={CurrentGameName}, " +
+                    $"url={targetUrl ?? "(内置)"}, accountGame={account.Game}, uid={uid}");
         LoginButton.IsEnabled = false;
         try
         {
@@ -391,8 +433,8 @@ public sealed partial class CloudGamePage : Page
 
             SetLoginProgress("正在打开浏览器并注入 Cookie", 72, indeterminate: true);
             var (ok, body, error) = await _cloud.EngineLoginAsync(
-                game, CurrentBrowser, cookies, data.ComboToken ?? "", EngineTargetUrl, CurrentGameName,
-                driverPath, preferProfile: !account.Shared && CurrentGameUrl is not null);
+                game, CurrentBrowser, cookies, data.ComboToken ?? "", targetUrl, CurrentGameName,
+                driverPath, preferProfile: !account.Shared && targetUrl is not null);
             if (!ok)
             {
                 ShowInfo($"调用本地引擎失败：{error}（请确认引擎服务已启动）", InfoBarSeverity.Error);
@@ -558,6 +600,10 @@ public sealed partial class CloudGamePage : Page
 
     private async void OnOpenBrowser(object sender, RoutedEventArgs e)
     {
+        if (!HasPlayableGame(out var game, out var url))
+        {
+            return;
+        }
         // 更新 Cookie 也先把驱动准备好：否则这里走 Selenium Manager 下一份，
         // 随后「一键上号」在应用缓存里找不到，又会从镜像再下一份。
         var driverPath = BrowserDriverProvisioner.TryGetCachedPath(CurrentBrowser);
@@ -568,7 +614,7 @@ public sealed partial class CloudGamePage : Page
         }
 
         var (ok, _, error) = await _cloud.EngineOpenAsync(
-            CurrentGame, CurrentBrowser, EngineTargetUrl, CurrentGameName, driverPath);
+            game, CurrentBrowser, url, CurrentGameName, driverPath);
         ShowInfo(ok ? "已打开浏览器，请登录后点「抓取并上传」" : $"打开浏览器失败：{error}",
             ok ? InfoBarSeverity.Informational : InfoBarSeverity.Error);
     }
@@ -581,7 +627,10 @@ public sealed partial class CloudGamePage : Page
 
     private async void OnCaptureUpload(object sender, RoutedEventArgs e)
     {
-        var game = CurrentGame;
+        if (!HasPlayableGame(out var game, out _))
+        {
+            return;
+        }
         if (IsDouyinGame(game))
         {
             var mode = await ChooseDouyinLoginModeAsync();

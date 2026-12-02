@@ -26,9 +26,7 @@ func decodePayload(r *http.Request) enginePayload {
 	if r.Body != nil {
 		_ = json.NewDecoder(r.Body).Decode(&p)
 	}
-	if p.Game == "" {
-		p.Game = "genshin"
-	}
+	// 不再把缺失的 game 默认成 genshin：那会在客户端丢 key 时静默打开原神。
 	if p.Browser == "" {
 		p.Browser = "edge"
 	}
@@ -38,6 +36,14 @@ func decodePayload(r *http.Request) enginePayload {
 		p.Cookies = []map[string]any{}
 	}
 	return p
+}
+
+func requireGame(w http.ResponseWriter, p enginePayload) bool {
+	if strings.TrimSpace(p.Game) == "" {
+		writeJSON(w, jsonObj{"ok": false, "msg": "缺少游戏参数"})
+		return false
+	}
+	return true
 }
 
 func writeJSON(w http.ResponseWriter, v any) {
@@ -83,6 +89,14 @@ func (e *engine) handleStatus(w http.ResponseWriter, _ *http.Request) {
 
 func (e *engine) handleBrowserOpen(w http.ResponseWriter, r *http.Request) {
 	p := decodePayload(r)
+	if !requireGame(w, p) {
+		return
+	}
+	target := navigateTarget(p.Game, p.URL)
+	if target == "" {
+		writeJSON(w, jsonObj{"ok": false, "msg": "该游戏未配置打开地址"})
+		return
+	}
 
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -93,11 +107,11 @@ func (e *engine) handleBrowserOpen(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !reused {
-		if err := s.navigate(navigateTarget(p.Game, p.URL)); err != nil {
+		if err := s.navigate(target); err != nil {
 			writeJSON(w, jsonObj{"ok": false, "msg": err.Error()})
 			return
 		}
-	} else if err := s.ensurePage(navigateTarget(p.Game, p.URL)); err != nil {
+	} else if err := s.ensurePage(target); err != nil {
 		writeJSON(w, jsonObj{"ok": false, "msg": err.Error()})
 		return
 	}
@@ -120,6 +134,9 @@ func (e *engine) handleBrowserCleanup(w http.ResponseWriter, r *http.Request) {
 
 func (e *engine) handleCapture(w http.ResponseWriter, r *http.Request) {
 	p := decodePayload(r)
+	if !requireGame(w, p) {
+		return
+	}
 
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -155,8 +172,16 @@ func (e *engine) handleCapture(w http.ResponseWriter, r *http.Request) {
 
 func (e *engine) handleLogin(w http.ResponseWriter, r *http.Request) {
 	p := decodePayload(r)
+	if !requireGame(w, p) {
+		return
+	}
 	if len(p.Cookies) == 0 {
 		writeJSON(w, jsonObj{"ok": false, "msg": "缺少 Cookie"})
+		return
+	}
+	target := navigateTarget(p.Game, p.URL)
+	if target == "" {
+		writeJSON(w, jsonObj{"ok": false, "msg": "该游戏未配置打开地址"})
 		return
 	}
 
@@ -175,7 +200,6 @@ func (e *engine) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if p.PreferProfile {
 		if profileCookies, err := captureCookies(s, p.Game, p.URL); err == nil &&
 			len(profileCookies) > 0 && sameAccount(profileCookies, p.Cookies, p.Game, p.URL) {
-			target := navigateTarget(p.Game, p.URL)
 			if reused {
 				_ = s.ensurePage(target)
 			} else {
@@ -200,7 +224,7 @@ func (e *engine) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, jsonObj{"ok": false, "msg": err.Error()})
 		return
 	}
-	if err := s.navigate(navigateTarget(p.Game, p.URL)); err != nil {
+	if err := s.navigate(target); err != nil {
 		writeJSON(w, jsonObj{"ok": false, "msg": err.Error()})
 		return
 	}
@@ -222,6 +246,14 @@ func (e *engine) handleLogin(w http.ResponseWriter, r *http.Request) {
 // 不注入、不清理 Cookie，用于「检测有效性」和静默续期；profile 未登录时 logged_in=false。
 func (e *engine) handleCookies(w http.ResponseWriter, r *http.Request) {
 	p := decodePayload(r)
+	if !requireGame(w, p) {
+		return
+	}
+	target := navigateTarget(p.Game, p.URL)
+	if target == "" {
+		writeJSON(w, jsonObj{"ok": false, "msg": "该游戏未配置打开地址"})
+		return
+	}
 
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -232,7 +264,6 @@ func (e *engine) handleCookies(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	target := navigateTarget(p.Game, p.URL)
 	if reused {
 		_ = s.ensurePage(target)
 	} else {
@@ -264,6 +295,10 @@ func (e *engine) handleCookies(w http.ResponseWriter, r *http.Request) {
 
 func (e *engine) handleCheck(w http.ResponseWriter, r *http.Request) {
 	p := decodePayload(r)
+	if strings.TrimSpace(p.Game) == "" {
+		writeJSON(w, jsonObj{"ok": true, "valid": nil, "msg": "缺少游戏参数"})
+		return
+	}
 	result := checkCookieValid(p.Cookies, p.Game, p.ComboToken)
 	result["ok"] = true
 	writeJSON(w, result)
@@ -273,6 +308,14 @@ func (e *engine) handleCheck(w http.ResponseWriter, r *http.Request) {
 // 客户端把二维码直接显示在弹窗里，扫码后用 /engine/qr/status 轮询登录结果。
 func (e *engine) handleQr(w http.ResponseWriter, r *http.Request) {
 	p := decodePayload(r)
+	if !requireGame(w, p) {
+		return
+	}
+	target := navigateTarget(p.Game, p.URL)
+	if target == "" {
+		writeJSON(w, jsonObj{"ok": false, "msg": "该游戏未配置打开地址"})
+		return
+	}
 
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -283,7 +326,6 @@ func (e *engine) handleQr(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	target := navigateTarget(p.Game, p.URL)
 	if reused {
 		_ = s.ensurePage(target)
 	} else {
@@ -313,6 +355,9 @@ func (e *engine) handleQr(w http.ResponseWriter, r *http.Request) {
 // handleQrStatus 轮询扫码结果：抖音登录成功后一定会写入 sessionid Cookie。
 func (e *engine) handleQrStatus(w http.ResponseWriter, r *http.Request) {
 	p := decodePayload(r)
+	if !requireGame(w, p) {
+		return
+	}
 
 	e.mu.Lock()
 	defer e.mu.Unlock()

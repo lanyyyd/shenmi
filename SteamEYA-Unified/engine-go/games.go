@@ -160,13 +160,14 @@ func cookieDomain(domain, root string) string {
 }
 
 // navigateTarget is navigate_to_game's target selection.
+// 找不到配置且没有显式 URL 时返回空串，由调用方报错，不再兜底到原神。
 func navigateTarget(game, rawURL string) string {
-	cfg := cfgFor(game, rawURL)
 	if rawURL != "" {
 		return rawURL
 	}
+	cfg := cfgFor(game, rawURL)
 	if cfg.URL != "" {
 		return cfg.URL
 	}
-	return games["genshin"].URL
+	return ""
 }
