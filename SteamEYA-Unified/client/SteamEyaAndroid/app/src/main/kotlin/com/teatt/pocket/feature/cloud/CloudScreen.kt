@@ -100,9 +100,6 @@ fun CloudScreen(
     var failed by remember { mutableStateOf(false) }
     var busyKey by remember { mutableStateOf<String?>(null) }
     var captureTarget by remember { mutableStateOf<CloudGameDto?>(null) }
-    /** 抖音：先让用户选二维码登录还是打开登录页。 */
-    var douyinChoice by remember { mutableStateOf<CloudGameDto?>(null) }
-    var douyinQrTarget by remember { mutableStateOf<CloudGameDto?>(null) }
     var pasteTarget by remember { mutableStateOf<CloudGameDto?>(null) }
     var menuOpen by remember { mutableStateOf(false) }
     var dialog by remember { mutableStateOf<Pair<String, String>?>(null) }
@@ -305,52 +302,7 @@ fun CloudScreen(
         }
     }
 
-    // 抖音：抓取前先选登录方式。二维码直接在本窗口显示；普通登录走上面的 CaptureView。
-    douyinChoice?.let { target ->
-        AlertDialog(
-            onDismissRequest = { douyinChoice = null },
-            title = { Text("登录抖音") },
-            text = {
-                Text("二维码登录会直接显示二维码，用抖音 App 扫码；普通登录会打开抖音登录页。")
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    douyinChoice = null
-                    douyinQrTarget = target
-                }) { Text("二维码登录") }
-            },
-            dismissButton = {
-                Row {
-                    TextButton(onClick = {
-                        douyinChoice = null
-                        captureTarget = target
-                    }) { Text("普通登录") }
-                    TextButton(onClick = { douyinChoice = null }) { Text("取消") }
-                }
-            }
-        )
-    }
-
-    douyinQrTarget?.let { target ->
-        Dialog(
-            onDismissRequest = { douyinQrTarget = null },
-            properties = DialogProperties(
-                usePlatformDefaultWidth = false,
-                decorFitsSystemWindows = false,
-                dismissOnClickOutside = false
-            )
-        ) {
-            QrCaptureView(
-                game = target,
-                onCancel = { douyinQrTarget = null },
-                onHarvest = { cookies, combo ->
-                    douyinQrTarget = null
-                    upload(target, cookies, combo, validHint = true)
-                }
-            )
-        }
-    }
-
+    // 抖音等自定义游戏沿用统一流程：打开游戏登录页登录完成后，点底部按钮抓取并上传。
     val bottomInset = LocalBarInset.current + 24.dp
 
     Box(modifier.fillMaxSize()) {
@@ -426,11 +378,7 @@ fun CloudScreen(
                                     text = { Text(game.name) },
                                     onClick = {
                                         menuOpen = false
-                                        if (isDouyinGame(game)) {
-                                            douyinChoice = game
-                                        } else {
-                                            captureTarget = game
-                                        }
+                                        captureTarget = game
                                     }
                                 )
                             }

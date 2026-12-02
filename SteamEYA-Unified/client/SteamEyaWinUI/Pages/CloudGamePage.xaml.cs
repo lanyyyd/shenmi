@@ -619,34 +619,15 @@ public sealed partial class CloudGamePage : Page
             ok ? InfoBarSeverity.Informational : InfoBarSeverity.Error);
     }
 
-    private enum DouyinLoginMode
-    {
-        Qr,
-        Browser
-    }
-
     private async void OnCaptureUpload(object sender, RoutedEventArgs e)
     {
         if (!HasPlayableGame(out var game, out _))
         {
             return;
         }
-        if (IsDouyinGame(game))
-        {
-            var mode = await ChooseDouyinLoginModeAsync();
-            if (mode is null)
-            {
-                return;
-            }
-            var ready = mode == DouyinLoginMode.Qr
-                ? await RunDouyinQrLoginAsync()
-                : await RunDouyinBrowserLoginAsync();
-            if (!ready)
-            {
-                return;
-            }
-        }
 
+        // 抖音等自定义游戏沿用统一流程：先「更新 Cookie」打开登录页，
+        // 登录完成后点这里直接抓取并上传，不再区分二维码/普通登录。
         await CaptureAndUploadAsync(game);
     }
 
@@ -655,186 +636,6 @@ public sealed partial class CloudGamePage : Page
         => string.Equals(game, CurrentGame, StringComparison.Ordinal)
            && ((CurrentGameUrl?.Contains("douyin", StringComparison.OrdinalIgnoreCase) ?? false)
                || CurrentGameName.Contains("抖音", StringComparison.Ordinal));
-
-    private async Task<DouyinLoginMode?> ChooseDouyinLoginModeAsync()
-    {
-        var dialog = new ContentDialog
-        {
-            Title = "登录抖音",
-            Content = new TextBlock
-            {
-                Text = "二维码登录：直接在本窗口显示二维码，用抖音 App 扫码。\n" +
-                       "普通登录：打开抖音登录页，可扫码或账号密码登录。",
-                TextWrapping = TextWrapping.Wrap
-            },
-            PrimaryButtonText = "二维码登录",
-            SecondaryButtonText = "普通登录",
-            CloseButtonText = "取消",
-            DefaultButton = ContentDialogButton.Primary,
-            XamlRoot = XamlRoot
-        };
-
-        return await dialog.ShowAsync() switch
-        {
-            ContentDialogResult.Primary => DouyinLoginMode.Qr,
-            ContentDialogResult.Secondary => DouyinLoginMode.Browser,
-            _ => null
-        };
-    }
-
-    /// <summary>弹窗直接显示抖音二维码，扫码成功后自动抓取上传。</summary>
-    private async Task<bool> RunDouyinQrLoginAsync()
-    {
-        try
-        {
-            if (!await EngineLauncher.EnsureStartedAsync())
-            {
-                ShowInfo("云游戏引擎未启动，无法获取二维码", InfoBarSeverity.Error);
-                return false;
-            }
-
-            SetLoginProgress("正在获取抖音登录二维码", 30, indeterminate: true);
-            var (ok, body, error) = await _cloud.EngineQrAsync(
-                CurrentGame, CurrentBrowser, EngineTargetUrl, CurrentGameName);
-            LoginProgressPanel.Visibility = Visibility.Collapsed;
-            if (!ok)
-            {
-                ShowInfo($"获取二维码失败：{error}", InfoBarSeverity.Error);
-                return false;
-            }
-            if (TryGetBool(body, "logged_in"))
-            {
-                // profile 已经登录（之前扫码/普通登录过），直接进入抓取。
-                return true;
-            }
-
-            var qr = TryGetString(body, "qr");
-            if (string.IsNullOrWhiteSpace(qr))
-            {
-                ShowInfo("没有获取到二维码，请改用普通登录", InfoBarSeverity.Warning);
-                return false;
-            }
-
-            var qrImage = await CreateQrImageAsync(qr);
-            if (qrImage is null)
-            {
-                ShowInfo("二维码图片无法显示，请改用普通登录", InfoBarSeverity.Warning);
-                return false;
-            }
-
-            var dialog = new ContentDialog
-            {
-                Title = "扫码登录抖音",
-                Content = new StackPanel
-                {
-                    Spacing = 8,
-                    Children =
-                    {
-                        new Image
-                        {
-                            Width = 300,
-                            Height = 300,
-                            Source = qrImage,
-                            Stretch = Stretch.Uniform
-                        },
-                        new TextBlock
-                        {
-                            Text = "用抖音 App 扫码，登录成功后会自动抓取并上传 Cookie。",
-                            TextWrapping = TextWrapping.Wrap
-                        }
-                    }
-                },
-                CloseButtonText = "取消",
-                DefaultButton = ContentDialogButton.Close,
-                XamlRoot = XamlRoot
-            };
-
-            var loggedIn = false;
-            var cts = new CancellationTokenSource();
-            var poll = Task.Run(async () =>
-            {
-                try
-                {
-                    while (!cts.IsCancellationRequested)
-                    {
-                        await Task.Delay(2000, cts.Token);
-                        var (sok, sbody, _) = await _cloud.EngineQrStatusAsync(
-                            CurrentGame, CurrentBrowser, EngineTargetUrl, CurrentGameName, cts.Token);
-                        if (sok && TryGetBool(sbody, "logged_in"))
-                        {
-                            loggedIn = true;
-                            DispatcherQueue.TryEnqueue(() =>
-                            {
-                                try { dialog.Hide(); } catch { /* 弹窗可能已关闭 */ }
-                            });
-                            return;
-                        }
-                    }
-                }
-                catch (OperationCanceledException)
-                {
-                    // 用户关闭弹窗
-                }
-                catch (Exception ex)
-                {
-                    AppLog.Debug($"轮询抖音扫码状态失败：{ex.Message}");
-                }
-            });
-
-            await dialog.ShowAsync();
-            cts.Cancel();
-            _ = poll;
-            return loggedIn;
-        }
-        catch (Exception ex)
-        {
-            LoginProgressPanel.Visibility = Visibility.Collapsed;
-            ShowInfo($"二维码登录失败：{ex.Message}", InfoBarSeverity.Error);
-            return false;
-        }
-    }
-
-    /// <summary>普通登录：打开抖音登录页，检测到 sessionid 后自动抓取上传。</summary>
-    private async Task<bool> RunDouyinBrowserLoginAsync()
-    {
-        var driverPath = BrowserDriverProvisioner.TryGetCachedPath(CurrentBrowser);
-        if (driverPath is null)
-        {
-            driverPath = await BrowserDriverProvisioner.EnsureAsync(CurrentBrowser, null);
-        }
-
-        var (ok, _, error) = await _cloud.EngineOpenAsync(
-            CurrentGame, CurrentBrowser, EngineTargetUrl, CurrentGameName, driverPath);
-        if (!ok)
-        {
-            ShowInfo($"打开抖音登录页失败：{error}", InfoBarSeverity.Error);
-            return false;
-        }
-
-        SetLoginProgress("请在浏览器完成抖音登录，登录成功后会自动抓取", 60, indeterminate: true);
-        try
-        {
-            for (var i = 0; i < 90; i++)
-            {
-                await Task.Delay(2000);
-                var (sok, sbody, _) = await _cloud.EngineQrStatusAsync(
-                    CurrentGame, CurrentBrowser, EngineTargetUrl, CurrentGameName);
-                if (sok && TryGetBool(sbody, "logged_in"))
-                {
-                    LoginProgressPanel.Visibility = Visibility.Collapsed;
-                    return true;
-                }
-            }
-        }
-        catch (Exception ex)
-        {
-            AppLog.Debug($"等待抖音登录状态失败：{ex.Message}");
-        }
-
-        LoginProgressPanel.Visibility = Visibility.Collapsed;
-        ShowInfo("等待登录超时，请在浏览器登录后手动点「抓取并上传」", InfoBarSeverity.Warning);
-        return false;
-    }
 
     private async Task CaptureAndUploadAsync(string game)
     {
