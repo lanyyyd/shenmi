@@ -179,10 +179,16 @@ fun CaptureView(
                         setSupportMultipleWindows(false)
                         javaScriptCanOpenWindowsAutomatically = true
                         mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-                        // 桌面 UA：部分云游戏登录页对移动端 UA 会跳转到下载 App 页
-                        userAgentString = userAgentString
-                            .replace("Mobile", "")
-                            .replace("Android", "")
+                        // 桌面 UA：部分云游戏登录页对移动端 UA 会跳转到下载 App 页。
+                        // 抖音固定用桌面 Edge UA，否则可能不渲染扫码/登录弹窗。
+                        userAgentString = if (
+                            game.url.contains("douyin", ignoreCase = true) ||
+                            game.name.contains("抖音")
+                        ) {
+                            DouyinDesktopUserAgent
+                        } else {
+                            userAgentString.replace("Mobile", "").replace("Android", "")
+                        }
                     }
 
                     CookieManager.getInstance().apply {

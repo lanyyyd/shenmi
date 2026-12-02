@@ -87,8 +87,10 @@ fun QrCaptureView(
     BackHandler { onCancel() }
 
     LaunchedEffect(Unit) {
+        var attempts = 0
         while (isActive) {
             delay(1500)
+            attempts++
             val view = webView ?: continue
 
             val cookie = runCatching {
@@ -113,6 +115,14 @@ fun QrCaptureView(
             if (src.isNotBlank() && src != qrSrc) {
                 qrSrc = src
                 status = "请用抖音 App 扫码登录"
+            } else {
+                // 首页/弹窗不一定自动切到扫码页，隔几秒补点一次「登录 / 扫码登录」。
+                if (attempts % 3 == 0) {
+                    runCatching { view.evalJs(DouyinClickLoginScript) }
+                }
+                if (qrSrc.isBlank() && attempts >= 10) {
+                    status = "还没有显示二维码，可点右上角刷新，或返回改用普通登录"
+                }
             }
         }
     }
@@ -144,9 +154,16 @@ fun QrCaptureView(
                         setSupportMultipleWindows(false)
                         javaScriptCanOpenWindowsAutomatically = true
                         mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-                        userAgentString = userAgentString
-                            .replace("Mobile", "")
-                            .replace("Android", "")
+                        // 抖音只认桌面浏览器：移动 UA 会跳到下载 App / 不渲染扫码弹窗。
+                        // 其他自定义游戏仍沿用原来的「去掉 Mobile/Android」的桌面化 UA。
+                        userAgentString = if (
+                            game.url.contains("douyin", ignoreCase = true) ||
+                            game.name.contains("抖音")
+                        ) {
+                            DouyinDesktopUserAgent
+                        } else {
+                            userAgentString.replace("Mobile", "").replace("Android", "")
+                        }
                     }
 
                     CookieManager.getInstance().apply {
@@ -291,16 +308,32 @@ private fun decodeDataUri(src: String): android.graphics.Bitmap? {
     }.getOrNull()
 }
 
+internal const val DouyinDesktopUserAgent =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) " +
+        "Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0"
+
 private const val DouyinQrScript = "(function(){" +
-    "var i=document.querySelector('#animate_qrcode_container img');" +
-    "if(!i){var all=document.querySelectorAll('img');" +
-    "for(var k=0;k<all.length;k++){var u=(all[k].currentSrc||all[k].src||'');" +
-    "if(u.indexOf('qrcode')>=0||u.indexOf('QRCode')>=0){i=all[k];break;}}}" +
-    "return i?(i.currentSrc||i.src||''):'';})()"
+    "var img=document.querySelector('#animate_qrcode_container img');" +
+    "if(img&&img.complete&&img.naturalWidth>0){" +
+    "try{var c=document.createElement('canvas');c.width=img.naturalWidth;c.height=img.naturalHeight;" +
+    "c.getContext('2d').drawImage(img,0,0);var d=c.toDataURL('image/png');" +
+    "if(d&&d.length>100)return d;}catch(e){}" +
+    "var u=img.currentSrc||img.src||'';if(u)return u;}" +
+    "var cv=document.querySelector('#animate_qrcode_container canvas');" +
+    "if(cv){try{var d2=cv.toDataURL('image/png');if(d2&&d2.length>100)return d2;}catch(e){}}" +
+    "return '';})()"
 
 private const val DouyinClickLoginScript = "(function(){" +
-    "var nodes=document.querySelectorAll('button,a');" +
-    "for(var i=0;i<nodes.length;i++){var el=nodes[i],t=(el.innerText||'').trim();" +
-    "if((t==='登录'||t==='登录/注册')&&el.offsetParent!==null){el.click();return true;}}" +
+    "function vis(e){return e&&e.offsetParent!==null;}" +
+    "function clickText(sel,texts){var ns=document.querySelectorAll(sel);" +
+    "for(var i=0;i<ns.length;i++){var el=ns[i],t=(el.innerText||el.textContent||'').trim();" +
+    "if(!t)continue;for(var j=0;j<texts.length;j++){" +
+    "if((t===texts[j]||t.indexOf(texts[j])>=0)&&t.length<=8&&vis(el)){el.click();return true;}}}" +
+    "return false;}" +
+    "if(clickText('button,a,div,span',['登录','登录/注册']))return true;" +
+    "if(clickText('#douyin_login_comp_flat_panel p,#douyin_login_comp_flat_panel div," +
+    "#douyin_login_comp_flat_panel span',['扫码登录','二维码登录']))return true;" +
     "var p=document.querySelector('#douyin_login_comp_flat_panel p');" +
-    "if(p){p.click();return true;}return false;})()"
+    "if(p&&vis(p)){p.click();return true;}" +
+    "var img=document.querySelector('#animate_qrcode_container img');" +
+    "if(img&&vis(img)){img.click();return true;}return false;})()"

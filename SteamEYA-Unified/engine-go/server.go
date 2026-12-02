@@ -370,30 +370,43 @@ func (e *engine) handleQrStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, jsonObj{"ok": true, "logged_in": douyinSessionCookiePresent(s, p.Game, p.URL)})
 }
 
-// extractDouyinQr 从抖音登录弹窗里取二维码图片地址。
+// extractDouyinQr 从抖音登录弹窗里取二维码；优先转成 dataURL，避免 blob: 地址
+// 离开原页面后无法显示。
 func extractDouyinQr(s *session) string {
 	var src string
 	js := `(function(){` +
-		`var i=document.querySelector('#animate_qrcode_container img');` +
-		`if(!i){var all=document.querySelectorAll('img');` +
-		`for(var k=0;k<all.length;k++){var u=(all[k].currentSrc||all[k].src||'');` +
-		`if(u.indexOf('qrcode')>=0||u.indexOf('QRCode')>=0){i=all[k];break;}}}` +
-		`return i?(i.currentSrc||i.src||''):'';})()`
+		`var img=document.querySelector('#animate_qrcode_container img');` +
+		`if(img&&img.complete&&img.naturalWidth>0){` +
+		`try{var c=document.createElement('canvas');c.width=img.naturalWidth;c.height=img.naturalHeight;` +
+		`c.getContext('2d').drawImage(img,0,0);var d=c.toDataURL('image/png');` +
+		`if(d&&d.length>100)return d;}catch(e){}` +
+		`var u=img.currentSrc||img.src||'';if(u)return u;}` +
+		`var cv=document.querySelector('#animate_qrcode_container canvas');` +
+		`if(cv){try{var d2=cv.toDataURL('image/png');if(d2&&d2.length>100)return d2;}catch(e){}}` +
+		`return '';})()`
 	if err := s.eval(js, &src); err != nil {
 		return ""
 	}
 	return strings.TrimSpace(src)
 }
 
-// clickDouyinLogin 首页没有自动弹登录框时，点一下「登录」入口。
+// clickDouyinLogin 首页没有自动弹登录框时，点一下「登录 / 扫码登录」入口。
 func clickDouyinLogin(s *session) bool {
 	var clicked bool
 	js := `(function(){` +
-		`var nodes=document.querySelectorAll('button,a');` +
-		`for(var i=0;i<nodes.length;i++){var el=nodes[i],t=(el.innerText||'').trim();` +
-		`if((t==='登录'||t==='登录/注册')&&el.offsetParent!==null){el.click();return true;}}` +
+		`function vis(e){return e&&e.offsetParent!==null;}` +
+		`function clickText(sel,texts){var ns=document.querySelectorAll(sel);` +
+		`for(var i=0;i<ns.length;i++){var el=ns[i],t=(el.innerText||el.textContent||'').trim();` +
+		`if(!t)continue;for(var j=0;j<texts.length;j++){` +
+		`if((t===texts[j]||t.indexOf(texts[j])>=0)&&t.length<=8&&vis(el)){el.click();return true;}}}` +
+		`return false;}` +
+		`if(clickText('button,a,div,span',['登录','登录/注册']))return true;` +
+		`if(clickText('#douyin_login_comp_flat_panel p,#douyin_login_comp_flat_panel div,` +
+		`#douyin_login_comp_flat_panel span',['扫码登录','二维码登录']))return true;` +
 		`var p=document.querySelector('#douyin_login_comp_flat_panel p');` +
-		`if(p){p.click();return true;}return false;})()`
+		`if(p&&vis(p)){p.click();return true;}` +
+		`var img=document.querySelector('#animate_qrcode_container img');` +
+		`if(img&&vis(img)){img.click();return true;}return false;})()`
 	_ = s.eval(js, &clicked)
 	return clicked
 }

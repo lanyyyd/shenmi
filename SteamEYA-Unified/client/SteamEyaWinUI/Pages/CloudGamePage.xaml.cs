@@ -1,5 +1,4 @@
 using System.Collections.ObjectModel;
-using System.Net;
 using System.Text.Json;
 using System.Threading;
 using Microsoft.UI.Xaml;
@@ -9,6 +8,7 @@ using Microsoft.UI.Xaml.Media.Imaging;
 using Microsoft.UI.Xaml.Shapes;
 using SteamEyaWinUI.Models;
 using SteamEyaWinUI.Services;
+using Windows.Storage.Streams;
 
 namespace SteamEyaWinUI.Pages;
 
@@ -715,11 +715,12 @@ public sealed partial class CloudGamePage : Page
                 return false;
             }
 
-            var web = new WebView2 { Width = 300, Height = 300 };
-            var html = "<html><body style=\"margin:0;display:flex;align-items:center;justify-content:center;background:#fff\">"
-                       + "<img src=\"" + WebUtility.HtmlEncode(qr)
-                       + "\" style=\"width:280px;height:280px;object-fit:contain\" /></body></html>";
-            web.NavigateToString(html);
+            var qrImage = await CreateQrImageAsync(qr);
+            if (qrImage is null)
+            {
+                ShowInfo("二维码图片无法显示，请改用普通登录", InfoBarSeverity.Warning);
+                return false;
+            }
 
             var dialog = new ContentDialog
             {
@@ -729,7 +730,13 @@ public sealed partial class CloudGamePage : Page
                     Spacing = 8,
                     Children =
                     {
-                        web,
+                        new Image
+                        {
+                            Width = 300,
+                            Height = 300,
+                            Source = qrImage,
+                            Stretch = Stretch.Uniform
+                        },
                         new TextBlock
                         {
                             Text = "用抖音 App 扫码，登录成功后会自动抓取并上传 Cookie。",
@@ -1277,6 +1284,44 @@ public sealed partial class CloudGamePage : Page
                 _ = RefreshExpiryPushAsync();
             });
             return;
+        }
+    }
+
+    /// <summary>把引擎返回的二维码（https: 或 data:image/...;base64）转成可显示的图片。</summary>
+    private static async Task<ImageSource?> CreateQrImageAsync(string src)
+    {
+        try
+        {
+            if (src.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
+                || src.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+            {
+                return new BitmapImage(new Uri(src));
+            }
+
+            var marker = "base64,";
+            var index = src.IndexOf(marker, StringComparison.OrdinalIgnoreCase);
+            if (index < 0)
+            {
+                return null;
+            }
+
+            var bytes = Convert.FromBase64String(src[(index + marker.Length)..].Trim());
+            var stream = new InMemoryRandomAccessStream();
+            using (var writer = new DataWriter(stream))
+            {
+                writer.WriteBytes(bytes);
+                await writer.StoreAsync();
+                writer.DetachStream();
+            }
+            stream.Seek(0);
+            var bitmap = new BitmapImage();
+            await bitmap.SetSourceAsync(stream);
+            return bitmap;
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn($"二维码图片解码失败：{ex.Message}");
+            return null;
         }
     }
 
