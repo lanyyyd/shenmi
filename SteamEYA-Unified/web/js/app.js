@@ -938,9 +938,19 @@ function updateReadLabels() {
 /* 拉取全部用户（含离线） */
 async function loadUsers() {
   try {
-    const r = await fetch('/api/users'); const d = await r.json();
-    if (d.ok) { allUsers = d.users || []; renderUsers(); }
-  } catch (e) {}
+    const r = await fetch('/api/users', { cache: 'no-store' });
+    const d = await r.json();
+    if (d.ok) {
+      allUsers = d.users || [];
+      renderUsers();
+    } else {
+      // 刚通过 autologin 跳转时 cookie 可能还没就绪，3 秒后重试一次；
+      // 否则内嵌 WebView2 会一直显示「暂无离线用户」直到 60 秒轮询。
+      setTimeout(loadUsers, 3000);
+    }
+  } catch (e) {
+    setTimeout(loadUsers, 3000);
+  }
 }
 function fmtAgo(ts) {
   if (!ts) return '从未登录';

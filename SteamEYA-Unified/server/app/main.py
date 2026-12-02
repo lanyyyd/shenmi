@@ -53,10 +53,17 @@ async def _cache_uploads(request, call_next):
     支持分段，播放器可以边下边播，40MB 的视频不必整包拉完才出第一帧。
     """
     response = await call_next(request)
-    if request.url.path.startswith("/uploads/"):
+    path = request.url.path
+    if path.startswith("/uploads/"):
         response.headers["Cache-Control"] = "public, max-age=2592000, immutable"
         if response.status_code in (200, 206):
             response.headers.setdefault("Accept-Ranges", "bytes")
+    elif path == "/" or path.endswith((".html", ".js", ".css")):
+        # 网页聊天会被电脑客户端内嵌到 WebView2 里，WebView2 的磁盘缓存跨版本保留。
+        # 入口 HTML / JS / CSS 必须每次回源校验，否则客户端可能一直跑旧的 app.js
+        # （例如旧版没有「离线用户」分组），而普通浏览器看起来却是正常的。
+        response.headers["Cache-Control"] = "no-cache, must-revalidate"
+        response.headers["Pragma"] = "no-cache"
     return response
 
 

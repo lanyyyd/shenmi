@@ -569,8 +569,18 @@ public sealed partial class ChatPage : Page, INotifyPropertyChanged
         return _webChat;
     }
 
+    /// <summary>
+    /// 免登录网页版入口。redirect 带客户端版本号，让 WebView2 每次升级都重新拉入口 HTML，
+    /// 避免它跨版本复用旧的 app.js（旧版可能没有离线用户分组）。
+    /// </summary>
     private static string AutologinUrl()
-        => SessionState.BaseUrl.TrimEnd('/') + "/api/autologin?jwt=" + Uri.EscapeDataString(SessionState.Token ?? string.Empty);
+    {
+        var version = Uri.EscapeDataString(UpdateService.CurrentVersion);
+        var redirect = Uri.EscapeDataString("/?v=" + version);
+        return SessionState.BaseUrl.TrimEnd('/') + "/api/autologin?jwt="
+            + Uri.EscapeDataString(SessionState.Token ?? string.Empty)
+            + "&redirect=" + redirect;
+    }
 
     // ---------------- 会话切换与历史 ----------------
     private async Task OpenRoomAsync(string room, long anchorId = 0)
