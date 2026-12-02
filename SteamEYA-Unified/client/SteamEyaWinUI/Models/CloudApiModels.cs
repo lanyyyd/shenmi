@@ -277,6 +277,11 @@ internal sealed class SyncPendingDto
     public bool Ok { get; set; }
     public SyncMessage[]? Messages { get; set; }
     public int Count { get; set; }
+
+    /// <summary>本机已经同步过的离线消息数量（用于区分「没有消息」和「已自动同步」）。</summary>
+    [JsonPropertyName("synced_count")]
+    public int SyncedCount { get; set; }
+
     public string? Msg { get; set; }
 }
 

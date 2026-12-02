@@ -1662,7 +1662,10 @@ public sealed partial class ChatPage : Page, INotifyPropertyChanged
         EnsurePalette();
         _messages.Clear();
         DateTime? lastDay = null;
-        foreach (var dto in _rawMessages)
+        // 离线消息同步上来时会保留原始发送时间，但数据库 id 是后分配的。
+        // 历史接口按 id 排序，直接渲染会把 10 月 20 日的消息排到 11 月 1 日旁边，
+        // 所以显示顺序必须按 created_at 排（同一时间再按 id 稳定排序）。
+        foreach (var dto in _rawMessages.OrderBy(m => m.CreatedAt).ThenBy(m => m.Id))
         {
             var day = DayOf(dto.CreatedAt);
             if (lastDay is null || day != lastDay)
@@ -2043,7 +2046,9 @@ public sealed partial class ChatPage : Page, INotifyPropertyChanged
                 return;
             }
 
-            var lastDay = _rawMessages.Count > 0 ? DayOf(_rawMessages[^1].CreatedAt) : (DateTime?)null;
+            var lastDay = _rawMessages.Count > 0
+                ? DayOf(_rawMessages.Max(m => m.CreatedAt))
+                : (DateTime?)null;
             // 小火流式收尾：正式消息到达后移除临时气泡
             if (!string.IsNullOrEmpty(dto.StreamId) && _aiStreams.Remove(dto.StreamId, out var streamVm))
             {
@@ -2051,11 +2056,21 @@ public sealed partial class ChatPage : Page, INotifyPropertyChanged
             }
             var day = DayOf(dto.CreatedAt);
             var isFirst = _rawMessages.Count == 0;
+            var isOutOfOrder = !isFirst && dto.CreatedAt < _rawMessages.Max(m => m.CreatedAt);
+            _rawMessages.Add(dto);
+            if (isOutOfOrder)
+            {
+                // 同步上来的旧消息（发送时间早于当前最新消息）不能直接追加到列表底部，
+                // 否则会出现在错误的时间位置；整表按 created_at 重建一次。
+                RebuildMessages();
+                EmptyText.Visibility = Visibility.Collapsed;
+                _ = SafeMarkReadAsync(_room);
+                return;
+            }
             if (lastDay is null || lastDay != day)
             {
                 _messages.Add(ChatMessageVm.Divider(DayLabel(dto.CreatedAt)));
             }
-            _rawMessages.Add(dto);
             if (isFirst)
             {
                 EmptyText.Visibility = Visibility.Collapsed;

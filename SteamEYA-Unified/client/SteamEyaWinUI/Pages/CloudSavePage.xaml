@@ -84,11 +84,43 @@
             </Button>
         </StackPanel>
 
-        <InfoBar
-            x:Name="PageInfoBar"
-            Grid.Row="2"
-            IsClosable="True"
-            IsOpen="False" />
+        <StackPanel Grid.Row="2" Spacing="8">
+            <InfoBar
+                x:Name="PageInfoBar"
+                IsClosable="True"
+                IsOpen="False" />
+
+            <!-- 上传/下载/还原进度：速度 + 当前进度 + 预估剩余时间 -->
+            <Border
+                x:Name="TransferPanel"
+                Padding="12,10"
+                CornerRadius="8"
+                Visibility="Collapsed"
+                Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                BorderThickness="1"
+                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}">
+                <StackPanel Spacing="6">
+                    <Grid ColumnSpacing="12">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock
+                            x:Name="TransferText"
+                            Grid.Column="0"
+                            TextTrimming="CharacterEllipsis" />
+                        <TextBlock
+                            x:Name="TransferPercentText"
+                            Grid.Column="1"
+                            Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                    </Grid>
+                    <ProgressBar
+                        x:Name="TransferBar"
+                        Minimum="0"
+                        Maximum="100" />
+                </StackPanel>
+            </Border>
+        </StackPanel>
 
         <!-- 我的存档 -->
         <TextBlock

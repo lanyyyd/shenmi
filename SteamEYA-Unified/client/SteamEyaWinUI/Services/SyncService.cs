@@ -19,11 +19,16 @@ internal sealed class SyncService
     private static readonly HttpClient HttpClient = new() { Timeout = TimeSpan.FromMinutes(5) };
 
     /// <summary>尝试同步；仅在在线且有令牌时执行。</summary>
-    public async Task<(bool ok, int pushed, string? msg)> TrySyncAsync(CancellationToken ct = default)
+    /// <returns>
+    /// ok：本次同步流程是否正常完成；
+    /// pushed：服务端本次新接收的条数；
+    /// alreadySynced：本机此前已同步过（或服务端判定重复）的条数，用于向用户解释「为什么没有待同步」。
+    /// </returns>
+    public async Task<(bool ok, int pushed, int alreadySynced, string? msg)> TrySyncAsync(CancellationToken ct = default)
     {
         if (SessionState.Offline || string.IsNullOrWhiteSpace(SessionState.Token))
         {
-            return (false, 0, "未登录或不处于可同步状态");
+            return (false, 0, 0, "未登录或不处于可同步状态");
         }
 
         // 1) 从本地网关读取待同步消息
@@ -37,18 +42,20 @@ internal sealed class SyncService
         catch (Exception ex)
         {
             // 以前这里静默返回成功，导致「网关没起 / 接口报错」被显示成「没有待同步的消息」。
-            return (false, 0, "读取本地网关待同步消息失败：" + ex.Message);
+            return (false, 0, 0, "读取本地网关待同步消息失败：" + ex.Message);
         }
 
         if (pending is not { Ok: true })
         {
-            return (false, 0, pending?.Msg ?? "本地网关未返回待同步数据");
+            return (false, 0, 0, pending?.Msg ?? "本地网关未返回待同步数据");
         }
 
         var messages = pending.Messages ?? [];
         if (messages.Length == 0)
         {
-            return (true, 0, null);
+            // 没有待同步不一定是「从没同步过」：切到在线/启动时已经自动同步过一批。
+            // 把已同步数量带回去，界面才能给出符合事实的提示。
+            return (true, 0, pending.SyncedCount, null);
         }
 
         // 1.5) 转存媒体文件：仅当消息无文件、或文件已成功传到远端时才参与本次推送；
@@ -64,7 +71,7 @@ internal sealed class SyncService
         if (ready.Count == 0)
         {
             // 有待同步消息，但文件全部转存失败：不能报「没有待同步」，否则用户永远不知道该重试。
-            return (false, 0, $"本地有 {messages.Length} 条待同步消息，但附件转存失败（本地网关或网络异常），请稍后重试");
+            return (false, 0, 0, $"本地有 {messages.Length} 条待同步消息，但附件转存失败（本地网关或网络异常），请稍后重试");
         }
 
         // 2) 推送到远端（幂等：服务端按 install_id + client_msg_id 去重）
@@ -83,18 +90,18 @@ internal sealed class SyncService
             var body = await resp.Content.ReadAsStringAsync(ct);
             if (!resp.IsSuccessStatusCode)
             {
-                return (false, 0, $"同步失败：HTTP {(int)resp.StatusCode}");
+                return (false, 0, 0, $"同步失败：HTTP {(int)resp.StatusCode}");
             }
             pushResult = JsonSerializer.Deserialize(body, CloudApiJsonContext.Default.SyncPushResultDto)!;
         }
         catch (Exception ex)
         {
-            return (false, 0, ex.Message);
+            return (false, 0, 0, ex.Message);
         }
 
         if (pushResult.Ok != true)
         {
-            return (false, 0, pushResult.Msg ?? "同步失败");
+            return (false, 0, 0, pushResult.Msg ?? "同步失败");
         }
 
         // 3) 标记本地已同步（关键：避免第二次打开重复上传）
@@ -114,7 +121,9 @@ internal sealed class SyncService
             // 标记失败下次会重试；服务端幂等，不会产生重复消息
         }
 
-        return (true, ready.Count, null);
+        // 服务端按 install_id + client_msg_id 幂等去重：accepted 才是真正新增的，
+        // skipped 表示之前已经同步过（例如上次标记本地已同步失败后重试）。
+        return (true, pushResult.Accepted, pushResult.Skipped, null);
     }
 
     /// <summary>

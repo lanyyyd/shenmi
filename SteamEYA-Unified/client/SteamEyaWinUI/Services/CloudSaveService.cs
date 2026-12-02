@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Text;
@@ -5,6 +7,72 @@ using System.Text.Json;
 using SteamEyaWinUI.Models;
 
 namespace SteamEyaWinUI.Services;
+
+/// <summary>云存档传输进度（阶段、已传字节、总字节、瞬时/平均速度）。</summary>
+internal sealed record CloudTransferProgress(string Stage, long Bytes, long Total, double BytesPerSecond);
+
+/// <summary>
+/// 上传用的文件内容：边读文件边写入请求流，并上报进度。
+/// 避免 <c>File.ReadAllBytes</c> 把大存档整个读进内存（2G 机器容易 OOM）。
+/// </summary>
+internal sealed class ProgressFileContent : HttpContent
+{
+    private const int BufferSize = 128 * 1024;
+    private readonly string _path;
+    private readonly long _length;
+    private readonly IProgress<CloudTransferProgress>? _progress;
+
+    public ProgressFileContent(string path, IProgress<CloudTransferProgress>? progress)
+    {
+        _path = path;
+        _length = new FileInfo(path).Length;
+        _progress = progress;
+        Headers.ContentType = new MediaTypeHeaderValue("application/zip");
+    }
+
+    protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+        => CopyAsync(stream, CancellationToken.None);
+
+    protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context, CancellationToken ct)
+        => CopyAsync(stream, ct);
+
+    protected override bool TryComputeLength(out long length)
+    {
+        // 返回真实长度，multipart 才能用 Content-Length 而不是 chunked，进度也才有分母。
+        length = _length;
+        return true;
+    }
+
+    private async Task CopyAsync(Stream target, CancellationToken ct)
+    {
+        await using var source = new FileStream(
+            _path, FileMode.Open, FileAccess.Read, FileShare.Read, BufferSize,
+            FileOptions.Asynchronous | FileOptions.SequentialScan);
+        var buffer = new byte[BufferSize];
+        long sent = 0;
+        var started = Stopwatch.StartNew();
+        var lastReportAt = TimeSpan.Zero;
+        _progress?.Report(new CloudTransferProgress("正在上传", 0, _length, 0));
+
+        int read;
+        while ((read = await source.ReadAsync(buffer, ct)) > 0)
+        {
+            await target.WriteAsync(buffer.AsMemory(0, read), ct);
+            sent += read;
+            var elapsed = started.Elapsed;
+            if (elapsed - lastReportAt >= TimeSpan.FromMilliseconds(300))
+            {
+                lastReportAt = elapsed;
+                _progress?.Report(new CloudTransferProgress(
+                    "正在上传", sent, _length, elapsed.TotalSeconds > 0 ? sent / elapsed.TotalSeconds : 0));
+            }
+        }
+
+        var totalSeconds = started.Elapsed.TotalSeconds;
+        _progress?.Report(new CloudTransferProgress(
+            "正在上传", sent, _length, totalSeconds > 0 ? sent / totalSeconds : 0));
+    }
+}
 
 /// <summary>统一网关的连接信息（登录成功后由登录流程写入 Token）。</summary>
 internal static class CloudApi
@@ -85,7 +153,8 @@ internal sealed class CloudSaveService
     /// </param>
     public async Task<CloudSaveUploadDto> UploadAsync(
         string game, string zipPath, string? name, string? remark, string source,
-        string? saveDir = null, CancellationToken ct = default)
+        string? saveDir = null, IProgress<CloudTransferProgress>? progress = null,
+        CancellationToken ct = default)
     {
         using var req = NewRequest(HttpMethod.Post, "/api/save/upload");
         using var form = new MultipartFormDataContent();
@@ -98,10 +167,7 @@ internal sealed class CloudSaveService
             form.Add(new StringContent(saveDir), "save_dir");
         }
 
-        var bytes = await File.ReadAllBytesAsync(zipPath, ct);
-        var fileContent = new ByteArrayContent(bytes);
-        fileContent.Headers.ContentType = new MediaTypeHeaderValue("application/zip");
-        form.Add(fileContent, "file", Path.GetFileName(zipPath));
+        form.Add(new ProgressFileContent(zipPath, progress), "file", Path.GetFileName(zipPath));
         req.Content = form;
 
         return await SendJsonAsync(req, CloudSaveJsonContext.Default.CloudSaveUploadDto, ct);
@@ -138,7 +204,8 @@ internal sealed class CloudSaveService
     /// 存档 zip 通常较大，走 DownloadEngine 的 8 线程分段 + 断点续传。
     /// </summary>
     public async Task<(bool ok, string? path, string? msg)> DownloadFastAsync(
-        int id, string directory, CancellationToken ct = default)
+        int id, string directory, IProgress<CloudTransferProgress>? progress = null,
+        CancellationToken ct = default)
     {
         try
         {
@@ -152,7 +219,17 @@ internal sealed class CloudSaveService
                 ? dto.Url
                 : Url(dto.Url);
             var engine = new DownloadEngine(absolute, directory, 8);
-            await engine.RunAsync();
+            var run = engine.RunAsync();
+            // 多线程下载器只暴露进度快照，这里按节拍回报给界面（速度/进度/剩余时间）。
+            while (!run.IsCompleted)
+            {
+                progress?.Report(new CloudTransferProgress(
+                    "正在下载", engine.ReceivedBytes, engine.TotalBytes, engine.Speed));
+                await Task.Delay(300, ct);
+            }
+            await run;
+            progress?.Report(new CloudTransferProgress(
+                "正在下载", engine.ReceivedBytes, engine.TotalBytes, engine.Speed));
             if (engine.Status == DownloadStatus.Completed && !string.IsNullOrWhiteSpace(engine.TargetPath))
             {
                 return (true, engine.TargetPath, null);

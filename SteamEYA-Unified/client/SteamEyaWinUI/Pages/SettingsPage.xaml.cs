@@ -981,12 +981,18 @@ public sealed partial class SettingsPage : Page, INotifyPropertyChanged
                 AppState.ShowStatus(Loc.T("Settings_ChatSync_GatewayFail"), InfoBarSeverity.Error);
                 return;
             }
-            var (ok, pushed, msg) = await new SyncService().TrySyncAsync();
+            var (ok, pushed, alreadySynced, msg) = await new SyncService().TrySyncAsync();
             if (ok && pushed > 0)
             {
                 AppState.ShowStatus(Loc.Tf("Settings_ChatSync_Success_Format", pushed), InfoBarSeverity.Success);
             }
-            else if (ok && pushed == 0)
+            else if (ok && alreadySynced > 0)
+            {
+                // 没有任何待同步，但本机确实有同步记录：多半是启动/切在线时已经自动同步过了。
+                AppState.ShowStatus(Loc.Tf("Settings_ChatSync_Already_Format", alreadySynced),
+                    InfoBarSeverity.Informational);
+            }
+            else if (ok)
             {
                 AppState.ShowStatus(Loc.T("Settings_ChatSync_Nothing"), InfoBarSeverity.Informational);
             }

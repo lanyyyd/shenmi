@@ -993,8 +993,12 @@ public sealed partial class CloudSavePage : Page
         var tempZip = Path.Combine(Path.GetTempPath(), $"eya_pvz_{Guid.NewGuid():N}.zip");
         try
         {
-            ZipFile.CreateFromDirectory(saveDir, tempZip, CompressionLevel.Optimal, includeBaseDirectory: false);
-            var result = await _service.UploadAsync(_game, tempZip, null, null, "auto", FixedSaveDir(_game));
+            ShowTransferStage("正在打包存档…");
+            await Task.Run(() =>
+                ZipFile.CreateFromDirectory(saveDir, tempZip, CompressionLevel.Optimal, includeBaseDirectory: false));
+            var result = await _service.UploadAsync(
+                _game, tempZip, null, null, "auto", FixedSaveDir(_game),
+                new Progress<CloudTransferProgress>(OnTransferProgress));
             if (result.Ok)
             {
                 ShowInfo("自动备份成功", InfoBarSeverity.Success);
@@ -1012,6 +1016,7 @@ public sealed partial class CloudSavePage : Page
         finally
         {
             TryDelete(tempZip);
+            HideTransfer();
         }
     }
 
@@ -1282,12 +1287,14 @@ public sealed partial class CloudSavePage : Page
         Directory.CreateDirectory(tempDir);
         try
         {
-            var (ok, zipPath, msg) = await _service.DownloadFastAsync(item.Id, tempDir);
+            var (ok, zipPath, msg) = await _service.DownloadFastAsync(
+                item.Id, tempDir, new Progress<CloudTransferProgress>(OnTransferProgress));
             if (!ok || string.IsNullOrWhiteSpace(zipPath))
             {
                 ShowInfo(msg ?? "下载失败", InfoBarSeverity.Error);
                 return;
             }
+            ShowTransferStage("正在解压存档…");
             Directory.CreateDirectory(destDir);
             ClearDirectoryContents(destDir);
             ZipFile.ExtractToDirectory(zipPath, destDir, overwriteFiles: true);
@@ -1300,6 +1307,7 @@ public sealed partial class CloudSavePage : Page
         finally
         {
             TryDeleteDirectory(tempDir);
+            HideTransfer();
         }
     }
 
@@ -1343,13 +1351,15 @@ public sealed partial class CloudSavePage : Page
         Directory.CreateDirectory(tempDir);
         try
         {
-            var (ok, zipPath, msg) = await _service.DownloadFastAsync(item.Id, tempDir);
+            var (ok, zipPath, msg) = await _service.DownloadFastAsync(
+                item.Id, tempDir, new Progress<CloudTransferProgress>(OnTransferProgress));
             if (!ok || string.IsNullOrWhiteSpace(zipPath))
             {
                 ShowInfo(msg ?? "下载失败", InfoBarSeverity.Error);
                 return;
             }
 
+            ShowTransferStage("正在解压存档…");
             var extractDir = Path.Combine(tempDir, "extract");
             Directory.CreateDirectory(extractDir);
             ZipFile.ExtractToDirectory(zipPath, extractDir);
@@ -1393,6 +1403,7 @@ public sealed partial class CloudSavePage : Page
         finally
         {
             TryDeleteDirectory(tempDir);
+            HideTransfer();
         }
     }
 
@@ -1780,7 +1791,8 @@ public sealed partial class CloudSavePage : Page
         Directory.CreateDirectory(tempDir);
         try
         {
-            var (ok, zipPath, msg) = await _service.DownloadFastAsync(item.Id, tempDir);
+            var (ok, zipPath, msg) = await _service.DownloadFastAsync(
+                item.Id, tempDir, new Progress<CloudTransferProgress>(OnTransferProgress));
             if (!ok || string.IsNullOrWhiteSpace(zipPath))
             {
                 ShowInfo(msg ?? "下载失败", InfoBarSeverity.Error);
@@ -1824,6 +1836,7 @@ public sealed partial class CloudSavePage : Page
         finally
         {
             TryDeleteDirectory(tempDir);
+            HideTransfer();
         }
     }
 
@@ -1943,7 +1956,9 @@ public sealed partial class CloudSavePage : Page
 
         try
         {
-            var result = await _service.UploadAsync(_game, file.Path, null, null, "drag", FixedSaveDir(_game));
+            var result = await _service.UploadAsync(
+                _game, file.Path, null, null, "drag", FixedSaveDir(_game),
+                new Progress<CloudTransferProgress>(OnTransferProgress));
             if (result.Ok)
             {
                 ShowInfo($"上传成功（{GameName(_game)}）", InfoBarSeverity.Success);
@@ -1957,6 +1972,10 @@ public sealed partial class CloudSavePage : Page
         catch (Exception ex)
         {
             ShowInfo($"上传失败：{ex.Message}", InfoBarSeverity.Error);
+        }
+        finally
+        {
+            HideTransfer();
         }
     }
 
@@ -1983,6 +2002,74 @@ public sealed partial class CloudSavePage : Page
         {
             // 忽略临时文件清理失败
         }
+    }
+
+    // ---------------- 传输进度 ----------------
+    /// <summary>刷新上传/下载进度卡片：阶段、已传/总量、速度、预估剩余时间。</summary>
+    private void OnTransferProgress(CloudTransferProgress p)
+    {
+        TransferPanel.Visibility = Visibility.Visible;
+        var total = p.Total;
+        var percent = total > 0 ? Math.Clamp(p.Bytes * 100.0 / total, 0, 100) : 0;
+        TransferBar.IsIndeterminate = total <= 0;
+        TransferBar.Value = percent;
+
+        var text = $"{p.Stage} · {FormatBytes(p.Bytes)}";
+        if (total > 0)
+        {
+            text += $" / {FormatBytes(total)}";
+        }
+        if (p.BytesPerSecond > 0)
+        {
+            text += " · " + FormatSpeed(p.BytesPerSecond);
+            if (total > p.Bytes)
+            {
+                text += " · 剩余 " + FormatEta(TimeSpan.FromSeconds((total - p.Bytes) / p.BytesPerSecond));
+            }
+        }
+
+        TransferText.Text = text;
+        TransferPercentText.Text = total > 0 ? $"{percent:0}%" : "···";
+    }
+
+    /// <summary>无法计算进度的阶段（打包、解压）显示为不确定进度。</summary>
+    private void ShowTransferStage(string stage)
+    {
+        TransferPanel.Visibility = Visibility.Visible;
+        TransferBar.IsIndeterminate = true;
+        TransferText.Text = stage;
+        TransferPercentText.Text = "···";
+    }
+
+    private void HideTransfer() => TransferPanel.Visibility = Visibility.Collapsed;
+
+    private static string FormatBytes(long value) => value switch
+    {
+        >= 1024L * 1024 * 1024 => $"{value / 1024.0 / 1024 / 1024:0.00} GB",
+        >= 1024L * 1024 => $"{value / 1024.0 / 1024:0.0} MB",
+        >= 1024 => $"{value / 1024.0:0} KB",
+        _ => $"{value} B"
+    };
+
+    private static string FormatSpeed(double bytesPerSecond) => bytesPerSecond >= 1024 * 1024
+        ? $"{bytesPerSecond / 1024 / 1024:0.0} MB/s"
+        : $"{bytesPerSecond / 1024:0} KB/s";
+
+    private static string FormatEta(TimeSpan eta)
+    {
+        if (eta.TotalSeconds is <= 0 or > 359999)
+        {
+            return "计算中";
+        }
+        if (eta.TotalHours >= 1)
+        {
+            return $"{(int)eta.TotalHours}小时{eta.Minutes}分";
+        }
+        if (eta.TotalMinutes >= 1)
+        {
+            return $"{eta.Minutes}分{eta.Seconds}秒";
+        }
+        return $"{Math.Max(1, eta.Seconds)}秒";
     }
 
     private void ShowInfo(string message, InfoBarSeverity severity)

@@ -36,12 +36,21 @@ def push(payload: dict = Body(...), user: dict = Depends(get_current_user)):
         if query_one("SELECT id FROM messages WHERE install_id=? AND client_msg_id=?", (install_id, cid)):
             skipped += 1
             continue
-        # 归属账号：优先 from_username（离线昵称映射），否则用当前登录账号
+        # 归属账号：优先 from_username（离线昵称映射），否则用当前登录账号。
+        # 离线/局域网里的「用户名」往往是显示昵称：本机账号的 username 就是昵称，
+        # 局域网对端更是影子账号（pt_xxx）。所以用户名匹配不到时，再按昵称匹配一次，
+        # 不能直接回落到触发同步的账号——否则整批消息都会算到同步操作者头上。
         sender = user
         frm = str(m.get("from_username") or "").strip()
-        if frm and frm != user["username"]:
+        if frm:
             row = query_one("SELECT * FROM users WHERE username = ?", (frm,))
-            if row:
+            if not row:
+                row = query_one(
+                    "SELECT * FROM users WHERE COALESCE(NULLIF(nickname, ''), username) = ? "
+                    "ORDER BY id LIMIT 1",
+                    (frm,),
+                )
+            if row and row["id"] != user["id"]:
                 sender = dict(row)
         # 目标
         to_id = None
@@ -49,6 +58,13 @@ def push(payload: dict = Body(...), user: dict = Depends(get_current_user)):
         if room != "group":
             tname = m.get("to_username") or ""
             trow = query_one("SELECT * FROM users WHERE username = ?", (str(tname),)) if tname else None
+            if not trow and tname:
+                # 离线私聊里的对端标识同样可能只是昵称。
+                trow = query_one(
+                    "SELECT * FROM users WHERE COALESCE(NULLIF(nickname, ''), username) = ? "
+                    "ORDER BY id LIMIT 1",
+                    (str(tname),),
+                )
             to_id = trow["id"] if trow else None
         msg_type = m.get("type") if m.get("type") in ("text", "image", "file", "video", "sticker") else "text"
         file = m.get("file") if isinstance(m.get("file"), dict) else None
@@ -103,6 +119,8 @@ def pending(install_id: str = ""):
             "FROM messages m JOIN users w ON w.id = m.from_id "
             "WHERE m.synced = 0 ORDER BY m.created_at ASC",
         )
+        # 已同步数量：客户端据此区分「本来就没有离线消息」和「启动/切在线时已经自动同步过」。
+        synced_row = query_one("SELECT COUNT(*) AS c FROM messages WHERE synced = 1")
     else:
         # 在线网关是共享库，必须按 install_id 隔离，避免把别人的消息返回出去。
         if not install_id:
@@ -113,12 +131,19 @@ def pending(install_id: str = ""):
             "WHERE m.install_id = ? AND m.synced = 0 ORDER BY m.created_at ASC",
             (install_id,),
         )
+        synced_row = query_one(
+            "SELECT COUNT(*) AS c FROM messages WHERE install_id = ? AND synced = 1", (install_id,))
     out = []
     for r in rows:
         to_username = ""
         if r["to_id"]:
-            tu = query_one("SELECT username FROM users WHERE id = ?", (r["to_id"],))
-            to_username = tu["username"] if tu else ""
+            # 与 from_username 同理：离线私聊对端可能只是昵称（局域网影子账号还是 pt_xxx），
+            # 用显示名回传，远端再按 username → nickname 依次匹配。
+            tu = query_one(
+                "SELECT COALESCE(NULLIF(nickname, ''), username) AS name FROM users WHERE id = ?",
+                (r["to_id"],),
+            )
+            to_username = tu["name"] if tu else ""
         out.append({
             "client_msg_id": r["client_msg_id"],
             "room": r["room"],
@@ -131,7 +156,8 @@ def pending(install_id: str = ""):
                      if r["file_path"] else None),
             "created_at": r["created_at"],
         })
-    return {"ok": True, "messages": out, "count": len(out)}
+    return {"ok": True, "messages": out, "count": len(out),
+            "synced_count": int(synced_row["c"] or 0)}
 
 
 @router.post("/mark_synced")

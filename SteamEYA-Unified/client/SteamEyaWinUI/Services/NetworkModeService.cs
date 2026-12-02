@@ -297,7 +297,7 @@ internal static class NetworkModeService
         try
         {
             await GatewayLauncher.EnsureStartedAsync(SessionState.Nickname);
-            var (ok, pushed, msg) = await new SyncService().TrySyncAsync();
+            var (ok, pushed, _, msg) = await new SyncService().TrySyncAsync();
             if (ok && pushed > 0)
             {
                 AppState.ShowStatus(Loc.Tf("Mode_Sync_Pushed_Format", pushed),

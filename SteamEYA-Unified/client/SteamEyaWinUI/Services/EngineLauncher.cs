@@ -16,6 +16,12 @@ internal static class EngineLauncher
     private static readonly HttpClient CleanupClient = new() { Timeout = TimeSpan.FromSeconds(60) };
     private static Process? _process;
 
+    /// <summary>引擎监听端口。</summary>
+    private const int EnginePort = 6971;
+
+    /// <summary>云游戏引擎可能使用过的进程名（Python 版 / Go 版）。</summary>
+    private static readonly string[] EngineProcessNames = ["steameya-engine", "steameya-engine-go", "engine-go"];
+
     public static string DataDirectory { get; } = ResolveDataDirectory();
 
     private static string ResolveDataDirectory()
@@ -62,7 +68,23 @@ internal static class EngineLauncher
                 // 已自行退出
             }
         }
-        KillExternalEngines(exe);
+        KillExternalEngines();
+        // 旧版（尤其是 PyInstaller onefile）被结束后，派生的子进程可能还占着 6971 端口。
+        // 必须等端口真正释放：否则 Health 会命中旧引擎并直接返回 true，新版引擎根本没起来，
+        // 表现为「旧版更新后必须重启电脑才能上号」。
+        for (var i = 0; i < 12 && await HealthAsync(ct); i++)
+        {
+            await Task.Delay(250, ct);
+        }
+        if (await HealthAsync(ct))
+        {
+            var killed = await KillPortOwnersAsync(EnginePort);
+            AppLog.Warn($"云游戏引擎端口 {EnginePort} 仍被占用，已尝试结束 {killed} 个占用进程");
+            for (var i = 0; i < 12 && await HealthAsync(ct); i++)
+            {
+                await Task.Delay(250, ct);
+            }
+        }
         if (await HealthAsync(ct))
         {
             // 端口仍被占用（通常是没权限结束的进程），交给系统报错，不再重复启动。
@@ -124,13 +146,29 @@ internal static class EngineLauncher
         return false;
     }
 
-    /// <summary>结束同名且路径相同的旧引擎进程（例如手动测试或上一版残留）。</summary>
-    private static void KillExternalEngines(string exePath)
+    /// <summary>
+    /// 结束残留的云游戏引擎进程。
+    ///
+    /// 不能只按 exe 路径判断：PyInstaller onefile 会派生一个运行在 %TEMP%\_MEIxxxx 下的同名子进程，
+    /// 它的 MainModule 路径和安装目录对不上，但正是它占着 6971 端口。旧版本（换 Go 引擎之前）
+    /// 在软件内更新后残留的就是这种进程，导致新版引擎起不来、必须重启电脑。
+    /// 这里按进程名统一清理（这些名字都属于本软件，不会误伤其他程序）。
+    /// </summary>
+    private static void KillExternalEngines()
     {
-        try
+        foreach (var name in EngineProcessNames)
         {
-            var target = Path.GetFullPath(exePath);
-            foreach (var process in Process.GetProcessesByName("steameya-engine"))
+            Process[] list;
+            try
+            {
+                list = Process.GetProcessesByName(name);
+            }
+            catch
+            {
+                continue;
+            }
+
+            foreach (var process in list)
             {
                 try
                 {
@@ -138,14 +176,8 @@ internal static class EngineLauncher
                     {
                         continue;
                     }
-                    var fileName = process.MainModule?.FileName;
-                    if (fileName is null
-                        || !string.Equals(Path.GetFullPath(fileName), target,
-                            StringComparison.OrdinalIgnoreCase))
-                    {
-                        continue;
-                    }
-                    AppLog.Info($"结束旧云游戏引擎进程：pid={process.Id}");
+                    var fileName = TryGetFileName(process);
+                    AppLog.Info($"结束残留的云游戏引擎进程：name={name} pid={process.Id} path={fileName}");
                     process.Kill(entireProcessTree: true);
                     process.WaitForExit(2000);
                 }
@@ -153,11 +185,85 @@ internal static class EngineLauncher
                 {
                     // 单个进程没权限就算了，继续处理下一个
                 }
+                finally
+                {
+                    process.Dispose();
+                }
             }
+        }
+    }
+
+    private static string TryGetFileName(Process process)
+    {
+        try
+        {
+            return process.MainModule?.FileName ?? "";
         }
         catch
         {
-            // 枚举失败不阻断启动
+            return "";
+        }
+    }
+
+    /// <summary>结束监听指定端口的进程（兜底：旧引擎可能不是上面对应的进程名）。</summary>
+    private static async Task<int> KillPortOwnersAsync(int port)
+    {
+        try
+        {
+            var psi = new ProcessStartInfo("netstat", "-ano")
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+            };
+            using var netstat = Process.Start(psi);
+            if (netstat is null)
+            {
+                return 0;
+            }
+
+            var output = await netstat.StandardOutput.ReadToEndAsync();
+            await netstat.WaitForExitAsync();
+
+            var marker = $":{port}";
+            var self = Environment.ProcessId;
+            var pids = new HashSet<int>();
+            foreach (var raw in output.Split('\n'))
+            {
+                var line = raw.Trim();
+                if (!line.Contains(marker) || !line.Contains("LISTENING", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+                var parts = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                if (parts.Length < 5 || !int.TryParse(parts[^1], out var pid) || pid <= 0 || pid == self)
+                {
+                    continue;
+                }
+                pids.Add(pid);
+            }
+
+            var killed = 0;
+            foreach (var pid in pids)
+            {
+                try
+                {
+                    using var target = Process.GetProcessById(pid);
+                    AppLog.Warn($"结束占用云游戏引擎端口 {port} 的进程：pid={pid} path={TryGetFileName(target)}");
+                    target.Kill(entireProcessTree: true);
+                    target.WaitForExit(2000);
+                    killed++;
+                }
+                catch
+                {
+                    // 没权限/已退出，忽略
+                }
+            }
+            return killed;
+        }
+        catch
+        {
+            return 0;
         }
     }
 

@@ -1172,10 +1172,15 @@ async function loadHistory(room, anchorId) {
     const r = await fetch(url);
     const d = await r.json();
     if (!d.ok) { $('msgs').innerHTML = `<div class="empty-tip">${esc(d.error || '加载失败')}</div>`; return; }
+    // 离线消息同步上来会保留原始发送时间，但 id 是后分配的；按 id 渲染会把 10 月的消息
+    // 排到 11 月旁边。显示必须按 createdAt 排序（同一时间按 id 稳定排序）。
+    const list = (d.messages || []).slice().sort((a, b) =>
+      (Number(a.createdAt) || 0) - (Number(b.createdAt) || 0) || (a.id - b.id));
     const box = $('msgs'); box.innerHTML = '';
-    if (!d.messages.length) box.innerHTML = `<div class="empty-tip">${room === 'group' ? '还没有消息，来说第一句吧 👋' : '还没有私聊记录'}</div>`;
-    else d.messages.forEach(m => box.appendChild(buildMsgEl(m)));
-    oldestId = d.messages[0]?.id || null;
+    if (!list.length) box.innerHTML = `<div class="empty-tip">${room === 'group' ? '还没有消息，来说第一句吧 👋' : '还没有私聊记录'}</div>`;
+    else list.forEach(m => box.appendChild(buildMsgEl(m)));
+    // 分页锚点仍按消息 id（最小 id），不能取排序后的第一条。
+    oldestId = list.reduce((min, m) => (min == null || m.id < min ? m.id : min), null);
     hasMore = !!d.hasMore;
     if (anchor) {
       autoStick = false;
@@ -1240,13 +1245,16 @@ async function loadMore() {
     tip.remove();
     if (d.ok && d.messages.length) {
       const frag = document.createDocumentFragment();
-      d.messages.forEach(m => {
+      // 同一页内也按发送时间排序；分页游标仍用最小 id。
+      d.messages.slice().sort((a, b) =>
+        (Number(a.createdAt) || 0) - (Number(b.createdAt) || 0) || (a.id - b.id)
+      ).forEach(m => {
         const el = buildMsgEl(m);
         el.classList.add('msg-in');
         frag.appendChild(el);
       });
       box.insertBefore(frag, box.firstChild);
-      oldestId = d.messages[0].id;
+      oldestId = Math.min(...d.messages.map(m => m.id));
       hasMore = !!d.hasMore;
       if (anchor) holdAnchor(box, anchor, frag);
     } else { hasMore = false; }
@@ -1448,8 +1456,21 @@ function onIncoming(m) {
   if (inThisRoom) {
     const box = $('msgs');
     const empty = box.querySelector('.empty-tip'); if (empty) empty.remove();
-    box.appendChild(buildMsgEl(m));
-    scrollBottom();
+    const el = buildMsgEl(m);
+    const ts = Number(m.createdAt) || 0;
+    const nodes = box.querySelectorAll('.msg');
+    const lastTs = nodes.length ? (Number(nodes[nodes.length - 1].dataset.createdAt) || 0) : 0;
+    if (ts && nodes.length && ts < lastTs) {
+      // 同步上来的旧消息不能追加到末尾，按 createdAt 插到正确位置。
+      let ref = null;
+      nodes.forEach(n => {
+        if (!ref && (Number(n.dataset.createdAt) || 0) > ts) ref = n;
+      });
+      if (ref) box.insertBefore(el, ref); else box.appendChild(el);
+    } else {
+      box.appendChild(el);
+      scrollBottom();
+    }
     if (!mine) markRead(currentRoom);          // 正在看这个房间 → 自动已读
     return;
   }
