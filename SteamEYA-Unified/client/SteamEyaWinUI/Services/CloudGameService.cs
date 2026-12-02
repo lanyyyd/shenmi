@@ -425,27 +425,6 @@ internal sealed class CloudGameService
     }
 
     /// <summary>
-    /// 用本地固定登录 profile 检测登录态并取最新 Cookie（不注入、不清理）。
-    /// cookies 传入服务端已保存的账号 Cookie，用于确认 profile 里是不是同一个账号。
-    /// </summary>
-    public async Task<(bool ok, string body, string? error)> EngineCookiesAsync(
-        string game, string browser, JsonElement? cookies = null,
-        string? url = null, string? name = null, CancellationToken ct = default)
-    {
-        var body = WithTarget(new JsonObject
-        {
-            ["game"] = game,
-            ["browser"] = browser
-        }, url, name);
-        if (cookies is { ValueKind: JsonValueKind.Array } expected)
-        {
-            body["cookies"] = JsonNode.Parse(expected.GetRawText());
-        }
-
-        return await EnginePostAsync("/engine/cookies", body, ct);
-    }
-
-    /// <summary>
     /// 自定义游戏才带 url；name 用来让引擎的提示文案显示「抖音」而不是 custom_xxxxxxxx。
     /// 内置游戏两者都不传，引擎查表更可靠。
     /// </summary>
