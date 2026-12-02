@@ -109,10 +109,18 @@ object CloudApi {
     }
 
     /** 上传 Cookie。服务端会先跑一次有效性检测，用 game_uid 区分同游戏多账号。 */
-    suspend fun upload(token: String, game: String, cookies: List<CookieDto>, comboToken: String = ""): CloudCheckDto {
+    suspend fun upload(
+        token: String,
+        game: String,
+        cookies: List<CookieDto>,
+        comboToken: String = "",
+        validHint: Boolean? = null
+    ): CloudCheckDto {
         val body = buildJsonObject {
             put("game", JsonPrimitive(game))
             put("combo_token", JsonPrimitive(comboToken))
+            // 已在 WebView 里确认登录时带上 true，避免服务端签名探测失败把账号标失效。
+            if (validHint != null) put("valid", JsonPrimitive(validHint))
             put("cookies", buildJsonArray {
                 cookies.forEach { c ->
                     add(buildJsonObject {

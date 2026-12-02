@@ -100,6 +100,9 @@ fun CloudScreen(
     var failed by remember { mutableStateOf(false) }
     var busyKey by remember { mutableStateOf<String?>(null) }
     var captureTarget by remember { mutableStateOf<CloudGameDto?>(null) }
+    /** 抖音：先让用户选二维码登录还是打开登录页。 */
+    var douyinChoice by remember { mutableStateOf<CloudGameDto?>(null) }
+    var douyinQrTarget by remember { mutableStateOf<CloudGameDto?>(null) }
     var pasteTarget by remember { mutableStateOf<CloudGameDto?>(null) }
     var menuOpen by remember { mutableStateOf(false) }
     var dialog by remember { mutableStateOf<Pair<String, String>?>(null) }
@@ -238,7 +241,12 @@ fun CloudScreen(
 
     LaunchedEffect(token, AutoRefreshCenter.revision) { reload() }
 
-    fun upload(game: CloudGameDto, cookies: List<CookieDto>, comboToken: String = "") {
+    fun upload(
+        game: CloudGameDto,
+        cookies: List<CookieDto>,
+        comboToken: String = "",
+        validHint: Boolean? = null
+    ) {
         if (cookies.isEmpty()) {
             dialog = "没抓到 Cookie" to "可能还没登录完成，返回页面确认登录后再试一次。"
             return
@@ -246,7 +254,7 @@ fun CloudScreen(
         busyKey = game.key
         scope.launch {
             try {
-                val result = CloudApi.upload(token, game.key, cookies, comboToken)
+                val result = CloudApi.upload(token, game.key, cookies, comboToken, validHint)
                 val detail = buildString {
                     append("已保存 ")
                     append(cookies.size)
@@ -286,7 +294,58 @@ fun CloudScreen(
                 onCancel = { captureTarget = null },
                 onHarvest = { cookies, combo ->
                     captureTarget = null
-                    upload(target, cookies, combo)
+                    upload(
+                        target,
+                        cookies,
+                        combo,
+                        validHint = if (isDouyinGame(target)) true else null
+                    )
+                }
+            )
+        }
+    }
+
+    // 抖音：抓取前先选登录方式。二维码直接在本窗口显示；普通登录走上面的 CaptureView。
+    douyinChoice?.let { target ->
+        AlertDialog(
+            onDismissRequest = { douyinChoice = null },
+            title = { Text("登录抖音") },
+            text = {
+                Text("二维码登录会直接显示二维码，用抖音 App 扫码；普通登录会打开抖音登录页。")
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    douyinChoice = null
+                    douyinQrTarget = target
+                }) { Text("二维码登录") }
+            },
+            dismissButton = {
+                Row {
+                    TextButton(onClick = {
+                        douyinChoice = null
+                        captureTarget = target
+                    }) { Text("普通登录") }
+                    TextButton(onClick = { douyinChoice = null }) { Text("取消") }
+                }
+            }
+        )
+    }
+
+    douyinQrTarget?.let { target ->
+        Dialog(
+            onDismissRequest = { douyinQrTarget = null },
+            properties = DialogProperties(
+                usePlatformDefaultWidth = false,
+                decorFitsSystemWindows = false,
+                dismissOnClickOutside = false
+            )
+        ) {
+            QrCaptureView(
+                game = target,
+                onCancel = { douyinQrTarget = null },
+                onHarvest = { cookies, combo ->
+                    douyinQrTarget = null
+                    upload(target, cookies, combo, validHint = true)
                 }
             )
         }
@@ -367,7 +426,11 @@ fun CloudScreen(
                                     text = { Text(game.name) },
                                     onClick = {
                                         menuOpen = false
-                                        captureTarget = game
+                                        if (isDouyinGame(game)) {
+                                            douyinChoice = game
+                                        } else {
+                                            captureTarget = game
+                                        }
                                     }
                                 )
                             }
@@ -1350,3 +1413,7 @@ private fun ShareDialog(
         }
     )
 }
+
+/** 自定义游戏 key 是 custom_xxx，用名称/地址判断是不是抖音。 */
+private fun isDouyinGame(game: CloudGameDto): Boolean =
+    game.name.contains("抖音") || game.url.contains("douyin", ignoreCase = true)

@@ -33,14 +33,24 @@ object CookieHarvester {
         "https://api.bilibili.com"
     )
 
+    /** 抖音登录票据分散在 www / passport / 裸域，逐个问一遍才不会漏 sessionid。 */
+    private val DOUYIN = listOf(
+        "https://www.douyin.com",
+        "https://douyin.com",
+        "https://passport.douyin.com",
+        "https://www.douyin.com/passport"
+    )
+
     /** 按游戏挑要遍历的域名；自定义游戏用它自己的地址推父域。 */
     fun domainsFor(game: String, url: String): List<String> = when (game) {
         "genshin", "starrail" -> MI_HOYO
         "yihuan" -> WANMEI
         "bilibili" -> BILI
         else -> {
-            val host = runCatching { Uri.parse(url).host }.getOrNull()
-            if (host.isNullOrBlank()) {
+            val host = runCatching { Uri.parse(url).host }.getOrNull().orEmpty()
+            if (host.contains("douyin", ignoreCase = true)) {
+                DOUYIN
+            } else if (host.isBlank()) {
                 emptyList()
             } else {
                 val parts = host.split(".")

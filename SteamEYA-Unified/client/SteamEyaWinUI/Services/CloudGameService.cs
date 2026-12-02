@@ -389,6 +389,41 @@ internal sealed class CloudGameService
         return await EnginePostAsync("/engine/login", body, ct);
     }
 
+    /// <summary>打开抖音登录页并返回二维码（data:/https:），用于客户端直接显示扫码。</summary>
+    public async Task<(bool ok, string body, string? error)> EngineQrAsync(
+        string game, string browser, string? url = null, string? name = null,
+        CancellationToken ct = default)
+        => await EnginePostAsync("/engine/qr",
+            WithTarget(new JsonObject { ["game"] = game, ["browser"] = browser }, url, name), ct);
+
+    /// <summary>轮询扫码登录结果（抖音登录成功会写入 sessionid）。</summary>
+    public async Task<(bool ok, string body, string? error)> EngineQrStatusAsync(
+        string game, string browser, string? url = null, string? name = null,
+        CancellationToken ct = default)
+        => await EnginePostAsync("/engine/qr/status",
+            WithTarget(new JsonObject { ["game"] = game, ["browser"] = browser }, url, name), ct);
+
+    /// <summary>
+    /// 用本地固定登录 profile 检测登录态并取最新 Cookie（不注入、不清理）。
+    /// cookies 传入服务端已保存的账号 Cookie，用于确认 profile 里是不是同一个账号。
+    /// </summary>
+    public async Task<(bool ok, string body, string? error)> EngineCookiesAsync(
+        string game, string browser, JsonElement? cookies = null,
+        string? url = null, string? name = null, CancellationToken ct = default)
+    {
+        var body = WithTarget(new JsonObject
+        {
+            ["game"] = game,
+            ["browser"] = browser
+        }, url, name);
+        if (cookies is { ValueKind: JsonValueKind.Array } expected)
+        {
+            body["cookies"] = JsonNode.Parse(expected.GetRawText());
+        }
+
+        return await EnginePostAsync("/engine/cookies", body, ct);
+    }
+
     /// <summary>
     /// 用本地固定登录 profile 检测登录态并取最新 Cookie（不注入、不清理）。
     /// cookies 传入服务端已保存的账号 Cookie，用于确认 profile 里是不是同一个账号。

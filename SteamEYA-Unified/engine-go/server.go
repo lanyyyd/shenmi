@@ -269,6 +269,104 @@ func (e *engine) handleCheck(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, result)
 }
 
+// handleQr 打开抖音登录页并返回二维码图片地址（data: 或 https:）。
+// 客户端把二维码直接显示在弹窗里，扫码后用 /engine/qr/status 轮询登录结果。
+func (e *engine) handleQr(w http.ResponseWriter, r *http.Request) {
+	p := decodePayload(r)
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	s, reused, err := e.getCapture(p.Game, p.Browser)
+	if err != nil {
+		writeJSON(w, jsonObj{"ok": false, "msg": err.Error()})
+		return
+	}
+
+	target := navigateTarget(p.Game, p.URL)
+	if reused {
+		_ = s.ensurePage(target)
+	} else {
+		_ = s.navigate(target)
+	}
+	time.Sleep(2500 * time.Millisecond)
+
+	// 已经登录（例如刚才用普通登录/之前抓过）就不用再出二维码。
+	if douyinSessionCookiePresent(s, p.Game, p.URL) {
+		writeJSON(w, jsonObj{"ok": true, "logged_in": true, "reused": reused})
+		return
+	}
+
+	qr := extractDouyinQr(s)
+	if qr == "" {
+		clickDouyinLogin(s)
+		time.Sleep(1500 * time.Millisecond)
+		qr = extractDouyinQr(s)
+	}
+	if qr == "" {
+		writeJSON(w, jsonObj{"ok": false, "msg": "没有找到抖音二维码，请改用普通登录"})
+		return
+	}
+	writeJSON(w, jsonObj{"ok": true, "logged_in": false, "qr": qr, "reused": reused})
+}
+
+// handleQrStatus 轮询扫码结果：抖音登录成功后一定会写入 sessionid Cookie。
+func (e *engine) handleQrStatus(w http.ResponseWriter, r *http.Request) {
+	p := decodePayload(r)
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	s := e.capture[p.Game]
+	if s == nil || !s.alive() {
+		writeJSON(w, jsonObj{"ok": true, "logged_in": false, "msg": "登录页未打开"})
+		return
+	}
+	writeJSON(w, jsonObj{"ok": true, "logged_in": douyinSessionCookiePresent(s, p.Game, p.URL)})
+}
+
+// extractDouyinQr 从抖音登录弹窗里取二维码图片地址。
+func extractDouyinQr(s *session) string {
+	var src string
+	js := `(function(){` +
+		`var i=document.querySelector('#animate_qrcode_container img');` +
+		`if(!i){var all=document.querySelectorAll('img');` +
+		`for(var k=0;k<all.length;k++){var u=(all[k].currentSrc||all[k].src||'');` +
+		`if(u.indexOf('qrcode')>=0||u.indexOf('QRCode')>=0){i=all[k];break;}}}` +
+		`return i?(i.currentSrc||i.src||''):'';})()`
+	if err := s.eval(js, &src); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(src)
+}
+
+// clickDouyinLogin 首页没有自动弹登录框时，点一下「登录」入口。
+func clickDouyinLogin(s *session) bool {
+	var clicked bool
+	js := `(function(){` +
+		`var nodes=document.querySelectorAll('button,a');` +
+		`for(var i=0;i<nodes.length;i++){var el=nodes[i],t=(el.innerText||'').trim();` +
+		`if((t==='登录'||t==='登录/注册')&&el.offsetParent!==null){el.click();return true;}}` +
+		`var p=document.querySelector('#douyin_login_comp_flat_panel p');` +
+		`if(p){p.click();return true;}return false;})()`
+	_ = s.eval(js, &clicked)
+	return clicked
+}
+
+// douyinSessionCookiePresent 判断当前 profile 是否已经登录抖音。
+func douyinSessionCookiePresent(s *session, game, rawURL string) bool {
+	cs, err := captureCookies(s, game, rawURL)
+	if err != nil {
+		return false
+	}
+	for _, c := range cs {
+		if strings.EqualFold(c.Name, "sessionid") && strings.TrimSpace(c.Value) != "" {
+			return true
+		}
+	}
+	return false
+}
+
 func registerRoutes(mux *http.ServeMux, e *engine) {
 	mux.HandleFunc("/engine/health", e.handleHealth)
 	mux.HandleFunc("/engine/status", e.handleStatus)
@@ -276,6 +374,8 @@ func registerRoutes(mux *http.ServeMux, e *engine) {
 	mux.HandleFunc("/engine/browser/cleanup", e.handleBrowserCleanup)
 	mux.HandleFunc("/engine/capture", e.handleCapture)
 	mux.HandleFunc("/engine/cookies", e.handleCookies)
+	mux.HandleFunc("/engine/qr", e.handleQr)
+	mux.HandleFunc("/engine/qr/status", e.handleQrStatus)
 	mux.HandleFunc("/engine/login", e.handleLogin)
 	mux.HandleFunc("/engine/check", e.handleCheck)
 }

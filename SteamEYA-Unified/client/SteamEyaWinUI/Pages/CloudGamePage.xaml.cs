@@ -1,4 +1,5 @@
 using System.Collections.ObjectModel;
+using System.Net;
 using System.Text.Json;
 using System.Threading;
 using Microsoft.UI.Xaml;
@@ -222,6 +223,9 @@ public sealed partial class CloudGamePage : Page
     /// <summary>当前游戏的显示名，传给引擎做提示文案，避免出现 custom_xxxxxxxx。</summary>
     private string CurrentGameName => CloudGameService.DisplayName(CurrentGame);
 
+    /// <summary>引擎/登录页地址：抖音统一用 www.douyin.com，避免 apex 域的 Cookie 带不到 www。</summary>
+    private string? EngineTargetUrl => IsDouyinGame(CurrentGame) ? "https://www.douyin.com/" : CurrentGameUrl;
+
     /// <summary>当前游戏下选中的账号；同一游戏可以有多个，靠 UID 区分。</summary>
     private CloudGameItem? CurrentAccount => (AccountCombo.SelectedItem as ComboBoxItem)?.Tag as CloudGameItem;
 
@@ -387,7 +391,7 @@ public sealed partial class CloudGamePage : Page
 
             SetLoginProgress("正在打开浏览器并注入 Cookie", 72, indeterminate: true);
             var (ok, body, error) = await _cloud.EngineLoginAsync(
-                game, CurrentBrowser, cookies, data.ComboToken ?? "", CurrentGameUrl, CurrentGameName,
+                game, CurrentBrowser, cookies, data.ComboToken ?? "", EngineTargetUrl, CurrentGameName,
                 driverPath, preferProfile: !account.Shared && CurrentGameUrl is not null);
             if (!ok)
             {
@@ -564,15 +568,221 @@ public sealed partial class CloudGamePage : Page
         }
 
         var (ok, _, error) = await _cloud.EngineOpenAsync(
-            CurrentGame, CurrentBrowser, CurrentGameUrl, CurrentGameName, driverPath);
+            CurrentGame, CurrentBrowser, EngineTargetUrl, CurrentGameName, driverPath);
         ShowInfo(ok ? "已打开浏览器，请登录后点「抓取并上传」" : $"打开浏览器失败：{error}",
             ok ? InfoBarSeverity.Informational : InfoBarSeverity.Error);
+    }
+
+    private enum DouyinLoginMode
+    {
+        Qr,
+        Browser
     }
 
     private async void OnCaptureUpload(object sender, RoutedEventArgs e)
     {
         var game = CurrentGame;
-        var (ok, body, error) = await _cloud.EngineCaptureAsync(game, CurrentGameUrl, CurrentGameName);
+        if (IsDouyinGame(game))
+        {
+            var mode = await ChooseDouyinLoginModeAsync();
+            if (mode is null)
+            {
+                return;
+            }
+            var ready = mode == DouyinLoginMode.Qr
+                ? await RunDouyinQrLoginAsync()
+                : await RunDouyinBrowserLoginAsync();
+            if (!ready)
+            {
+                return;
+            }
+        }
+
+        await CaptureAndUploadAsync(game);
+    }
+
+    /// <summary>当前选中的是不是抖音（自定义游戏 key 是 custom_xxx，只能从名称/地址判断）。</summary>
+    private bool IsDouyinGame(string game)
+        => string.Equals(game, CurrentGame, StringComparison.Ordinal)
+           && ((CurrentGameUrl?.Contains("douyin", StringComparison.OrdinalIgnoreCase) ?? false)
+               || CurrentGameName.Contains("抖音", StringComparison.Ordinal));
+
+    private async Task<DouyinLoginMode?> ChooseDouyinLoginModeAsync()
+    {
+        var dialog = new ContentDialog
+        {
+            Title = "登录抖音",
+            Content = new TextBlock
+            {
+                Text = "二维码登录：直接在本窗口显示二维码，用抖音 App 扫码。\n" +
+                       "普通登录：打开抖音登录页，可扫码或账号密码登录。",
+                TextWrapping = TextWrapping.Wrap
+            },
+            PrimaryButtonText = "二维码登录",
+            SecondaryButtonText = "普通登录",
+            CloseButtonText = "取消",
+            DefaultButton = ContentDialogButton.Primary,
+            XamlRoot = XamlRoot
+        };
+
+        return await dialog.ShowAsync() switch
+        {
+            ContentDialogResult.Primary => DouyinLoginMode.Qr,
+            ContentDialogResult.Secondary => DouyinLoginMode.Browser,
+            _ => null
+        };
+    }
+
+    /// <summary>弹窗直接显示抖音二维码，扫码成功后自动抓取上传。</summary>
+    private async Task<bool> RunDouyinQrLoginAsync()
+    {
+        try
+        {
+            if (!await EngineLauncher.EnsureStartedAsync())
+            {
+                ShowInfo("云游戏引擎未启动，无法获取二维码", InfoBarSeverity.Error);
+                return false;
+            }
+
+            SetLoginProgress("正在获取抖音登录二维码", 30, indeterminate: true);
+            var (ok, body, error) = await _cloud.EngineQrAsync(
+                CurrentGame, CurrentBrowser, EngineTargetUrl, CurrentGameName);
+            LoginProgressPanel.Visibility = Visibility.Collapsed;
+            if (!ok)
+            {
+                ShowInfo($"获取二维码失败：{error}", InfoBarSeverity.Error);
+                return false;
+            }
+            if (TryGetBool(body, "logged_in"))
+            {
+                // profile 已经登录（之前扫码/普通登录过），直接进入抓取。
+                return true;
+            }
+
+            var qr = TryGetString(body, "qr");
+            if (string.IsNullOrWhiteSpace(qr))
+            {
+                ShowInfo("没有获取到二维码，请改用普通登录", InfoBarSeverity.Warning);
+                return false;
+            }
+
+            var web = new WebView2 { Width = 300, Height = 300 };
+            var html = "<html><body style=\"margin:0;display:flex;align-items:center;justify-content:center;background:#fff\">"
+                       + "<img src=\"" + WebUtility.HtmlEncode(qr)
+                       + "\" style=\"width:280px;height:280px;object-fit:contain\" /></body></html>";
+            web.NavigateToString(html);
+
+            var dialog = new ContentDialog
+            {
+                Title = "扫码登录抖音",
+                Content = new StackPanel
+                {
+                    Spacing = 8,
+                    Children =
+                    {
+                        web,
+                        new TextBlock
+                        {
+                            Text = "用抖音 App 扫码，登录成功后会自动抓取并上传 Cookie。",
+                            TextWrapping = TextWrapping.Wrap
+                        }
+                    }
+                },
+                CloseButtonText = "取消",
+                DefaultButton = ContentDialogButton.Close,
+                XamlRoot = XamlRoot
+            };
+
+            var loggedIn = false;
+            var cts = new CancellationTokenSource();
+            var poll = Task.Run(async () =>
+            {
+                try
+                {
+                    while (!cts.IsCancellationRequested)
+                    {
+                        await Task.Delay(2000, cts.Token);
+                        var (sok, sbody, _) = await _cloud.EngineQrStatusAsync(
+                            CurrentGame, CurrentBrowser, EngineTargetUrl, CurrentGameName, cts.Token);
+                        if (sok && TryGetBool(sbody, "logged_in"))
+                        {
+                            loggedIn = true;
+                            DispatcherQueue.TryEnqueue(() =>
+                            {
+                                try { dialog.Hide(); } catch { /* 弹窗可能已关闭 */ }
+                            });
+                            return;
+                        }
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    // 用户关闭弹窗
+                }
+                catch (Exception ex)
+                {
+                    AppLog.Debug($"轮询抖音扫码状态失败：{ex.Message}");
+                }
+            });
+
+            await dialog.ShowAsync();
+            cts.Cancel();
+            _ = poll;
+            return loggedIn;
+        }
+        catch (Exception ex)
+        {
+            LoginProgressPanel.Visibility = Visibility.Collapsed;
+            ShowInfo($"二维码登录失败：{ex.Message}", InfoBarSeverity.Error);
+            return false;
+        }
+    }
+
+    /// <summary>普通登录：打开抖音登录页，检测到 sessionid 后自动抓取上传。</summary>
+    private async Task<bool> RunDouyinBrowserLoginAsync()
+    {
+        var driverPath = BrowserDriverProvisioner.TryGetCachedPath(CurrentBrowser);
+        if (driverPath is null)
+        {
+            driverPath = await BrowserDriverProvisioner.EnsureAsync(CurrentBrowser, null);
+        }
+
+        var (ok, _, error) = await _cloud.EngineOpenAsync(
+            CurrentGame, CurrentBrowser, EngineTargetUrl, CurrentGameName, driverPath);
+        if (!ok)
+        {
+            ShowInfo($"打开抖音登录页失败：{error}", InfoBarSeverity.Error);
+            return false;
+        }
+
+        SetLoginProgress("请在浏览器完成抖音登录，登录成功后会自动抓取", 60, indeterminate: true);
+        try
+        {
+            for (var i = 0; i < 90; i++)
+            {
+                await Task.Delay(2000);
+                var (sok, sbody, _) = await _cloud.EngineQrStatusAsync(
+                    CurrentGame, CurrentBrowser, EngineTargetUrl, CurrentGameName);
+                if (sok && TryGetBool(sbody, "logged_in"))
+                {
+                    LoginProgressPanel.Visibility = Visibility.Collapsed;
+                    return true;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            AppLog.Debug($"等待抖音登录状态失败：{ex.Message}");
+        }
+
+        LoginProgressPanel.Visibility = Visibility.Collapsed;
+        ShowInfo("等待登录超时，请在浏览器登录后手动点「抓取并上传」", InfoBarSeverity.Warning);
+        return false;
+    }
+
+    private async Task CaptureAndUploadAsync(string game)
+    {
+        var (ok, body, error) = await _cloud.EngineCaptureAsync(game, EngineTargetUrl, CurrentGameName);
         if (!ok)
         {
             ShowInfo($"抓取失败：{error}", InfoBarSeverity.Error);
@@ -586,7 +796,9 @@ public sealed partial class CloudGamePage : Page
         }
 
         var combo = TryGetString(body, "combo_token") ?? string.Empty;
-        var result = await _cloud.UploadAsync(game, cookies, combo);
+        // 抖音刚完成扫码/登录，直接采信「已登录」，避免服务端探测失败把账号标失效。
+        var result = await _cloud.UploadAsync(
+            game, cookies, combo, valid: IsDouyinGame(game) ? true : null);
         ShowInfo(result.Ok ? $"已上传（检测：{result.Detail}）" : (result.Msg ?? "上传失败"),
             result.Ok ? InfoBarSeverity.Success : InfoBarSeverity.Warning);
         // 上传成功后选中刚上传的那个账号（同一个游戏可能已经有好几个号）
@@ -622,7 +834,7 @@ public sealed partial class CloudGamePage : Page
                     if (local.Ok && local.Cookies is { } expected)
                     {
                         var (engineOk, engineBody, _) = await _cloud.EngineCookiesAsync(
-                            CurrentGame, CurrentBrowser, expected, CurrentGameUrl, CurrentGameName);
+                            CurrentGame, CurrentBrowser, expected, EngineTargetUrl, CurrentGameName);
                         if (engineOk && TryGetBool(engineBody, "logged_in") == true)
                         {
                             // profile 还登着：顺手把最新 Cookie 回传服务端，完成自动续期。
