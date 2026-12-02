@@ -529,6 +529,12 @@ def upload(payload: dict = Body(...), user: dict = Depends(get_current_user)):
         raise HTTPException(400, "Cookie 数据为空")
     # 先检测：用 game_uid 区分同一用户下的多个游戏账号（同游戏可存多条）
     result = check_cookie_valid(cookies, game, combo_token)
+    # 自定义游戏（抖音等）由客户端本地浏览器确认登录后回传时，采信其结果：
+    # 服务端 HTTP 探测会被浏览器签名挡住，不能因此把刚续期成功的账号标成失效。
+    if payload.get("valid") is True and game not in GAMES:
+        result = dict(result)
+        result["valid"] = True
+        result["msg"] = "本地浏览器确认已登录"
     game_uid = str(result.get("game_uid") or "").strip()[:64]
     blob = security.encrypt_blob(cookies)
     now = security.now_s()

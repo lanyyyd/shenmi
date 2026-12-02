@@ -64,7 +64,9 @@ public sealed partial class CloudGamePage : Page
     private async Task AutoCheckAsync()
     {
         // 失效的账号也检测：钱包时长（剩余付费/免费）照样能查出来，右侧列表才能显示完整信息。
-        var accounts = _status.Where(g => !g.Shared).ToArray();
+        // 自定义游戏（抖音等）不在这里自动检测：服务端 HTTP 探测会被浏览器签名挡住，
+        // 容易把已登录账号标成失效；它们的登录态改由「检测」按钮走本地持久 profile 判断。
+        var accounts = _status.Where(g => !g.Shared && !_gameUrls.ContainsKey(g.Game)).ToArray();
         if (accounts.Length == 0)
         {
             return;
@@ -385,7 +387,8 @@ public sealed partial class CloudGamePage : Page
 
             SetLoginProgress("正在打开浏览器并注入 Cookie", 72, indeterminate: true);
             var (ok, body, error) = await _cloud.EngineLoginAsync(
-                game, CurrentBrowser, cookies, data.ComboToken ?? "", CurrentGameUrl, CurrentGameName, driverPath);
+                game, CurrentBrowser, cookies, data.ComboToken ?? "", CurrentGameUrl, CurrentGameName,
+                driverPath, preferProfile: !account.Shared && CurrentGameUrl is not null);
             if (!ok)
             {
                 ShowInfo($"调用本地引擎失败：{error}（请确认引擎服务已启动）", InfoBarSeverity.Error);
@@ -394,6 +397,27 @@ public sealed partial class CloudGamePage : Page
             }
 
             var loggedIn = TryGetBool(body, "logged_in");
+            // 自定义游戏（抖音等）：profile 已登录时引擎会直接复用并回传最新 Cookie，
+            // 这里静默回传服务端，实现「不扫码也把账号有效期往后顺延」。
+            if (loggedIn == true && !account.Shared && CurrentGameUrl is not null
+                && TryGetSub(body, "cookies", out var refreshed)
+                && refreshed.ValueKind == JsonValueKind.Array
+                && refreshed.GetArrayLength() > 0)
+            {
+                try
+                {
+                    var renewed = await _cloud.UploadAsync(
+                        game, refreshed, TryGetString(body, "combo_token") ?? string.Empty, valid: true);
+                    if (renewed.Ok)
+                    {
+                        AppLog.Info($"已用本地 profile 自动续期 {game} 的 Cookie");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    AppLog.Warn($"自动续期 Cookie 失败：{ex.Message}");
+                }
+            }
             SetLoginProgress(loggedIn ? "上号完成" : "已注入 Cookie，请在浏览器确认登录", 100);
             HideLoginProgressSoon();
             ShowInfo(loggedIn ? "登录成功，浏览器已打开" : "已注入 Cookie，请在浏览器确认登录状态",
@@ -587,6 +611,51 @@ public sealed partial class CloudGamePage : Page
         CheckButton.IsEnabled = false;
         try
         {
+            // 自定义游戏（抖音等）优先用本地固定 profile 判断登录态：
+            // 抖音接口需要浏览器签名，服务端 HTTP 探测经常只能返回「无法判断」。
+            if (CurrentGameUrl is not null)
+            {
+                try
+                {
+                    SetLoginProgress("正在用本地浏览器检测登录状态", 40, indeterminate: true);
+                    var local = await _cloud.DownloadAsync(CurrentGame, uid, account.OwnerId);
+                    if (local.Ok && local.Cookies is { } expected)
+                    {
+                        var (engineOk, engineBody, _) = await _cloud.EngineCookiesAsync(
+                            CurrentGame, CurrentBrowser, expected, CurrentGameUrl, CurrentGameName);
+                        if (engineOk && TryGetBool(engineBody, "logged_in") == true)
+                        {
+                            // profile 还登着：顺手把最新 Cookie 回传服务端，完成自动续期。
+                            if (TryGetSub(engineBody, "cookies", out var fresh)
+                                && fresh.ValueKind == JsonValueKind.Array
+                                && fresh.GetArrayLength() > 0)
+                            {
+                                try
+                                {
+                                    await _cloud.UploadAsync(
+                                        CurrentGame, fresh, TryGetString(engineBody, "combo_token") ?? string.Empty,
+                                        valid: true);
+                                }
+                                catch (Exception ex)
+                                {
+                                    AppLog.Warn($"检测时自动续期 Cookie 失败：{ex.Message}");
+                                }
+                            }
+                            HideLoginProgressSoon();
+                            ShowInfo("Cookie有效（本地浏览器已登录，已自动续期）", InfoBarSeverity.Success);
+                            await RefreshStatusAsync(uid);
+                            return;
+                        }
+                    }
+                    LoginProgressPanel.Visibility = Visibility.Collapsed;
+                }
+                catch (Exception ex)
+                {
+                    LoginProgressPanel.Visibility = Visibility.Collapsed;
+                    AppLog.Debug($"本地登录态检测失败，回退服务端：{ex.Message}");
+                }
+            }
+
             var result = await _cloud.CheckAsync(CurrentGame, uid);
             // 检测提示只显示结论；剩余时长在右侧账号列表里。
             var text = result.Ok

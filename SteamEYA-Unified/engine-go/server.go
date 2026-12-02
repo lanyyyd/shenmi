@@ -16,6 +16,9 @@ type enginePayload struct {
 	ComboToken string           `json:"combo_token"`
 	DriverPath string           `json:"driver_path"`
 	All        bool             `json:"all"`
+	// PreferProfile=true 时先检查固定 profile 是否已登录同一个账号；
+	// 已登录就直接复用（并回传最新 Cookie 供客户端续期），不再清 Cookie 重注入。
+	PreferProfile bool `json:"prefer_profile"`
 }
 
 func decodePayload(r *http.Request) enginePayload {
@@ -166,6 +169,32 @@ func (e *engine) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// profile 优先：浏览器 profile 自己会落盘登录态，只要还是同一个账号，
+	// 直接复用并回传最新 Cookie 就算「自动续期」，不需要重新扫码。
+	// 账号不同（例如上别人的共享号）才清掉旧 Cookie 注入本次账号，避免串号。
+	if p.PreferProfile {
+		if profileCookies, err := captureCookies(s, p.Game, p.URL); err == nil &&
+			len(profileCookies) > 0 && sameAccount(profileCookies, p.Cookies, p.Game, p.URL) {
+			target := navigateTarget(p.Game, p.URL)
+			if reused {
+				_ = s.ensurePage(target)
+			} else {
+				_ = s.navigate(target)
+			}
+			if checkLoginStatus(s, 10, p.Game, p.URL, p.Name) {
+				writeJSON(w, jsonObj{
+					"ok":        true,
+					"logged_in": true,
+					"reused":    true,
+					"refreshed": true,
+					"cookies":   profileCookies,
+					"count":     len(profileCookies),
+				})
+				return
+			}
+		}
+	}
+
 	// Clear the profile's previous account before injecting the new cookies.
 	if err := injectCookies(s, p.Cookies, p.Game, p.URL, true); err != nil {
 		writeJSON(w, jsonObj{"ok": false, "msg": err.Error()})
@@ -177,8 +206,60 @@ func (e *engine) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	time.Sleep(3 * time.Second)
 
-	loggedIn := checkLoginStatus(s, 15, p.Game)
-	writeJSON(w, jsonObj{"ok": true, "logged_in": loggedIn, "reused": reused})
+	loggedIn := checkLoginStatus(s, 15, p.Game, p.URL, p.Name)
+	fresh, _ := captureCookies(s, p.Game, p.URL)
+	writeJSON(w, jsonObj{
+		"ok":        true,
+		"logged_in": loggedIn,
+		"reused":    reused,
+		"refreshed": loggedIn,
+		"cookies":   fresh,
+		"count":     len(fresh),
+	})
+}
+
+// handleCookies 用固定的登录 profile 打开一次页面，检测登录态并返回最新 Cookie。
+// 不注入、不清理 Cookie，用于「检测有效性」和静默续期；profile 未登录时 logged_in=false。
+func (e *engine) handleCookies(w http.ResponseWriter, r *http.Request) {
+	p := decodePayload(r)
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	s, reused, err := e.getLogin(p.Game, p.Browser)
+	if err != nil {
+		writeJSON(w, jsonObj{"ok": false, "msg": err.Error()})
+		return
+	}
+
+	target := navigateTarget(p.Game, p.URL)
+	if reused {
+		_ = s.ensurePage(target)
+	} else {
+		_ = s.navigate(target)
+	}
+	time.Sleep(2 * time.Second)
+
+	cookies, err := captureCookies(s, p.Game, p.URL)
+	if err != nil {
+		writeJSON(w, jsonObj{"ok": false, "msg": err.Error()})
+		return
+	}
+	loggedIn := checkLoginStatus(s, 15, p.Game, p.URL, p.Name)
+	mismatch := false
+	if loggedIn && len(p.Cookies) > 0 && !sameAccount(cookies, p.Cookies, p.Game, p.URL) {
+		// 本地 profile 登录的是另一个账号（常见于刚上过共享号），不能拿它代表当前账号。
+		loggedIn = false
+		mismatch = true
+	}
+	writeJSON(w, jsonObj{
+		"ok":               true,
+		"logged_in":        loggedIn,
+		"profile_mismatch": mismatch,
+		"reused":           reused,
+		"cookies":          cookies,
+		"count":            len(cookies),
+	})
 }
 
 func (e *engine) handleCheck(w http.ResponseWriter, r *http.Request) {
@@ -194,6 +275,7 @@ func registerRoutes(mux *http.ServeMux, e *engine) {
 	mux.HandleFunc("/engine/browser/open", e.handleBrowserOpen)
 	mux.HandleFunc("/engine/browser/cleanup", e.handleBrowserCleanup)
 	mux.HandleFunc("/engine/capture", e.handleCapture)
+	mux.HandleFunc("/engine/cookies", e.handleCookies)
 	mux.HandleFunc("/engine/login", e.handleLogin)
 	mux.HandleFunc("/engine/check", e.handleCheck)
 }

@@ -185,7 +185,9 @@ internal sealed class CloudGameService
                ?? new CloudShareSaveDto();
     }
 
-    public async Task<CloudActionResultDto> UploadAsync(string game, JsonElement cookies, string comboToken, CancellationToken ct = default)
+    public async Task<CloudActionResultDto> UploadAsync(
+        string game, JsonElement cookies, string comboToken, bool? valid = null,
+        CancellationToken ct = default)
     {
         var obj = new JsonObject
         {
@@ -193,6 +195,11 @@ internal sealed class CloudGameService
             ["combo_token"] = comboToken,
             ["cookies"] = JsonNode.Parse(cookies.GetRawText())
         };
+        // 本地浏览器已确认登录时带上 valid=true，避免服务端 HTTP 探测失败把账号标成失效。
+        if (valid is { } hint)
+        {
+            obj["valid"] = hint;
+        }
         using var req = Auth(HttpMethod.Post, "/api/cloud/upload");
         req.Content = new StringContent(obj.ToJsonString(), Encoding.UTF8, "application/json");
         return await SendAsync(req, CloudApiJsonContext.Default.CloudActionResultDto, ct) ?? new CloudActionResultDto();
@@ -360,14 +367,17 @@ internal sealed class CloudGameService
 
     public async Task<(bool ok, string body, string? error)> EngineLoginAsync(
         string game, string browser, JsonElement cookies, string comboToken,
-        string? url = null, string? name = null, string? driverPath = null, CancellationToken ct = default)
+        string? url = null, string? name = null, string? driverPath = null,
+        bool preferProfile = false, CancellationToken ct = default)
     {
         var body = WithTarget(new JsonObject
         {
             ["game"] = game,
             ["browser"] = browser,
             ["combo_token"] = comboToken,
-            ["cookies"] = JsonNode.Parse(cookies.GetRawText())
+            ["cookies"] = JsonNode.Parse(cookies.GetRawText()),
+            // 自己的账号优先复用持久 profile（免扫码 + 自动续期）；共享账号仍强制注入。
+            ["prefer_profile"] = preferProfile
         }, url, name);
 
         // 客户端已经准备好的驱动路径：让引擎跳过 Selenium Manager 的联网解析。
@@ -377,6 +387,27 @@ internal sealed class CloudGameService
         }
 
         return await EnginePostAsync("/engine/login", body, ct);
+    }
+
+    /// <summary>
+    /// 用本地固定登录 profile 检测登录态并取最新 Cookie（不注入、不清理）。
+    /// cookies 传入服务端已保存的账号 Cookie，用于确认 profile 里是不是同一个账号。
+    /// </summary>
+    public async Task<(bool ok, string body, string? error)> EngineCookiesAsync(
+        string game, string browser, JsonElement? cookies = null,
+        string? url = null, string? name = null, CancellationToken ct = default)
+    {
+        var body = WithTarget(new JsonObject
+        {
+            ["game"] = game,
+            ["browser"] = browser
+        }, url, name);
+        if (cookies is { ValueKind: JsonValueKind.Array } expected)
+        {
+            body["cookies"] = JsonNode.Parse(expected.GetRawText());
+        }
+
+        return await EnginePostAsync("/engine/cookies", body, ct);
     }
 
     /// <summary>

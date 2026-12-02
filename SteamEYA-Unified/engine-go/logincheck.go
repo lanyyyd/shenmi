@@ -8,16 +8,20 @@ import (
 )
 
 // checkLoginStatus is check_login_status (vendor branches included).
-func checkLoginStatus(s *session, timeout int, game string) bool {
-	cfg, ok := games[game]
-	if !ok {
-		cfg = games["genshin"]
-	}
+// rawURL/name identify custom games (Douyin has no built-in config entry).
+func checkLoginStatus(s *session, timeout int, game, rawURL, name string) bool {
+	cfg := cfgFor(game, rawURL)
 	if cfg.Vendor == "wanmei" {
 		return checkWanmeiLoginStatus(s, timeout)
 	}
 	if cfg.Vendor == "bilibili" {
 		return checkBilibiliLoginStatus(s, timeout)
+	}
+	// 自定义游戏里的抖音：登录态以页面 DOM 为准。抖音接口需要 a_bogus/msToken
+	// 等浏览器签名，服务端 HTTP 探测不可靠；页面出现可见登录弹窗/二维码即未登录。
+	// 判定方式参考 Kounva/TikTokcn-AutoSpark 的 #douyin_login_comp_flat_panel 检测。
+	if cfg.Vendor == "custom" && isDouyinTarget(game, rawURL, name) {
+		return checkDouyinLoginStatus(s, timeout)
 	}
 
 	if !waitForBody(s, timeout) {
@@ -64,6 +68,90 @@ func checkLoginStatus(s *session, timeout int, game string) bool {
 	}
 
 	return !hasLoginPrompt
+}
+
+// isDouyinTarget 判断自定义游戏是不是抖音（key 可能是 custom_xxx，名字/地址里才有线索）。
+func isDouyinTarget(game, rawURL, name string) bool {
+	text := strings.ToLower(game + " " + rawURL + " " + name)
+	return strings.Contains(text, "douyin") || strings.Contains(text, "抖音")
+}
+
+// checkDouyinLoginStatus 参考 TikTokcn-AutoSpark：可见登录面板/二维码即未登录，
+// 否则认为 profile 里的登录态仍然有效。仅靠接口探测无法得到这个结论。
+func checkDouyinLoginStatus(s *session, timeout int) bool {
+	if !waitForBody(s, timeout) {
+		return false
+	}
+	time.Sleep(2 * time.Second)
+
+	var hasLoginPanel bool
+	js := `(function(){` +
+		`var ids=['douyin_login_comp_flat_panel','animate_qrcode_container'];` +
+		`for(var i=0;i<ids.length;i++){var e=document.getElementById(ids[i]);if(!e)continue;` +
+		`var s=getComputedStyle(e),r=e.getBoundingClientRect();` +
+		`if(s.display!=='none'&&s.visibility!=='hidden'&&r.width>0&&r.height>0)return true;}return false;})()`
+	if err := s.eval(js, &hasLoginPanel); err != nil {
+		return false
+	}
+	if hasLoginPanel {
+		return false
+	}
+
+	var host string
+	if err := s.eval("location.hostname", &host); err != nil {
+		return false
+	}
+	// 还在抖音站点且页面有内容，才按「无登录弹窗 = 已登录」处理；
+	// 避免 about:blank / 跳转到错误页时误判为已登录。
+	if !strings.Contains(strings.ToLower(host), "douyin.com") {
+		return false
+	}
+	var text string
+	if err := s.eval("document.body ? document.body.innerText : ''", &text); err != nil {
+		return false
+	}
+	return len([]rune(strings.TrimSpace(text))) > 30
+}
+
+// sameAccount 判断本地 profile 里登录的是不是同一批 Cookie 对应的账号。
+// 没有可比对的身份字段时返回 true（优先复用 profile，避免误清已登录会话）。
+func sameAccount(profile []outCookie, incoming []map[string]any, game, rawURL string) bool {
+	keys := identityCookieKeys(game, rawURL)
+	prof := make(map[string]string, len(profile))
+	for _, c := range profile {
+		prof[strings.ToLower(c.Name)] = c.Value
+	}
+	inc := make(map[string]string, len(incoming))
+	for _, c := range incoming {
+		name, _ := c["name"].(string)
+		value, _ := c["value"].(string)
+		if name != "" {
+			inc[strings.ToLower(name)] = value
+		}
+	}
+	for _, key := range keys {
+		k := strings.ToLower(key)
+		pv, pok := prof[k]
+		iv, iok := inc[k]
+		if pok && iok && pv != "" && iv != "" && pv != iv {
+			return false
+		}
+	}
+	return true
+}
+
+func identityCookieKeys(game, rawURL string) []string {
+	text := strings.ToLower(game + " " + rawURL)
+	switch {
+	case strings.Contains(text, "douyin"):
+		return []string{"sessionid", "sessionid_ss", "uid_tt", "sid_tt"}
+	case strings.Contains(text, "bilibili"):
+		return []string{"SESSDATA", "DedeUserID"}
+	case strings.Contains(text, "mihoyo"), strings.Contains(text, "genshin"), strings.Contains(text, "starrail"):
+		return []string{"ltoken_v2", "ltuid_v2", "account_id", "cookie_token_v2"}
+	default:
+		return []string{"sessionid", "SESSDATA", "ltoken_v2", "token", "access_token"}
+	}
 }
 
 func waitForBody(s *session, timeout int) bool {

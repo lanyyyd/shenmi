@@ -780,3 +780,72 @@ html[data-theme="light"] .rp-seg button{background:#F7F8FA}
 .msg.streaming .msg-time{opacity:.55}
 .stream-thinking{color:var(--muted,#94a3b8)}
 @keyframes streamBlink{0%,49%{opacity:1}50%,100%{opacity:0}}
+
+/* ==========================================================================
+   Liquid Glass 主题层
+   核心视觉参考：https://github.com/likeyun/liKeYun-Liquid-Glass-UI （MIT）
+   纯 CSS：低透明白底 + backdrop-filter 高斯模糊 + 对角双向内阴影高光；
+   不引入 SVG/Canvas，保留现有配色与可读性，仅增强玻璃边缘和曲面受光质感。
+   ========================================================================== */
+html[data-theme="light"]{
+  --lg-rim-a:rgba(255,255,255,.95);
+  --lg-rim-b:rgba(15,23,42,.06);
+  --lg-gloss:linear-gradient(135deg,rgba(255,255,255,.62) 0%,rgba(255,255,255,0) 46%);
+  --lg-tint:rgba(255,255,255,.16);
+}
+html[data-theme="dark"]{
+  --lg-rim-a:rgba(255,255,255,.46);
+  --lg-rim-b:rgba(255,255,255,.06);
+  --lg-gloss:linear-gradient(135deg,rgba(255,255,255,.16) 0%,rgba(255,255,255,0) 48%);
+  --lg-tint:rgba(255,255,255,.02);
+}
+/* 浅色主题补一层很淡的环境色，否则纯白面板上的玻璃折射看不出来 */
+html[data-theme="light"] body::before{
+  background:
+    radial-gradient(720px 520px at 8% 0%,rgba(16,185,129,.10),transparent 62%),
+    radial-gradient(680px 520px at 96% 100%,rgba(99,102,241,.10),transparent 62%),
+    radial-gradient(560px 420px at 72% 12%,rgba(6,182,212,.07),transparent 60%);
+}
+.sidebar,.chat,.login-card,.profile-card,.search-card,.note-card,.ctx-menu,.na{
+  background-image:var(--lg-gloss),linear-gradient(var(--lg-tint),var(--lg-tint));
+  transition:box-shadow .3s ease,background-color .3s ease;
+}
+.sidebar,.chat{
+  box-shadow:
+    inset 2px 2px 2px var(--lg-rim-a),
+    inset -2px -2px 2px var(--lg-rim-b),
+    var(--shadow);
+}
+.login-card,.profile-card,.search-card,.note-card,.ctx-menu,.na{
+  box-shadow:
+    inset 2px 2px 2px var(--lg-rim-a),
+    inset -2px -2px 2px var(--lg-rim-b),
+    var(--shadow-lg);
+}
+.chat-head,.composer,.sb-head{
+  background-image:linear-gradient(180deg,rgba(255,255,255,.12),rgba(255,255,255,0) 72%);
+}
+.chat-head{box-shadow:inset 0 1px 0 var(--lg-rim-a),inset 0 -1px 0 var(--lg-rim-b)}
+.composer{box-shadow:inset 0 1px 0 var(--lg-rim-a)}
+.sb-head{box-shadow:inset 0 1px 0 var(--lg-rim-a),inset 0 -1px 0 var(--lg-rim-b)}
+.login-card{
+  backdrop-filter:blur(22px) saturate(160%);
+  -webkit-backdrop-filter:blur(22px) saturate(160%);
+}
+html[data-theme="light"] .login-card{background-color:rgba(255,255,255,.68)}
+.msg.other .bubble{
+  background-image:var(--lg-gloss);
+  box-shadow:
+    inset 1px 1px 1px var(--lg-rim-a),
+    inset -1px -1px 1px var(--lg-rim-b);
+}
+.msg.self .bubble{
+  box-shadow:
+    inset 1px 1px 1px rgba(255,255,255,.36),
+    inset -1px -1px 1px rgba(255,255,255,.08),
+    var(--self-glow);
+}
+.field input,.field textarea,.composer textarea,.search-input{
+  box-shadow:inset 1px 1px 2px var(--lg-rim-b),inset -1px -1px 1px var(--lg-rim-a);
+}
+
