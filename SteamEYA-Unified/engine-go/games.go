@@ -69,7 +69,9 @@ func cfgFor(game, rawURL string) *gameConfig {
 	host := hostOf(rawURL)
 	domains := []string{}
 	if host != "" {
-		domains = append(domains, host)
+		// 自定义游戏按根域过滤：抖音用 www.douyin.com 打开，而 sessionid 等
+		// 登录票据写在 .douyin.com 上，按完整 host 过滤会把它们全部漏掉。
+		domains = append(domains, baseDomain(host))
 	}
 	return &gameConfig{
 		Key:           game,
@@ -79,6 +81,23 @@ func cfgFor(game, rawURL string) *gameConfig {
 		Home:          rawURL,
 		CookieDomains: domains,
 	}
+}
+
+// baseDomain reduces a host to its root domain: www.douyin.com → douyin.com.
+func baseDomain(host string) string {
+	if name, _, ok := strings.Cut(host, ":"); ok {
+		host = name
+	}
+	parts := []string{}
+	for _, p := range strings.Split(strings.ToLower(host), ".") {
+		if p != "" {
+			parts = append(parts, p)
+		}
+	}
+	if len(parts) >= 2 {
+		return strings.Join(parts[len(parts)-2:], ".")
+	}
+	return host
 }
 
 // displayName is display_name: explicit name → built-in table → URL host → key.
@@ -131,16 +150,7 @@ func rootDomain(game, rawURL string) string {
 	if host == "" && rawURL != "" {
 		host = hostOf(rawURL)
 	}
-	parts := []string{}
-	for _, p := range strings.Split(host, ".") {
-		if p != "" {
-			parts = append(parts, p)
-		}
-	}
-	if len(parts) >= 2 {
-		return strings.Join(parts[len(parts)-2:], ".")
-	}
-	return host
+	return baseDomain(host)
 }
 
 // cookieDomain is _cookie_domain: hoyoverse credentials must not land on
