@@ -5,6 +5,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"image"
+	"image/color"
+	_ "image/gif"
+	"image/jpeg"
+	_ "image/png"
 	"io"
 	"mime"
 	"net/http"
@@ -15,7 +20,12 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode/utf8"
+
+	_ "golang.org/x/image/bmp"
+	"golang.org/x/image/draw"
+	_ "golang.org/x/image/webp"
 )
 
 const (
@@ -189,16 +199,124 @@ func chatMentionFor(userID int64) bool {
 	return row != nil && asInt(row["c"]) > 0
 }
 
+const (
+	thumbMaxEdge     = 320
+	thumbJPEGQuality = 82
+)
+
+// chatThumbLookupCache 缓存「原图路径 -> 缩略图 URL」，空串表示确认没有缩略图。
+var chatThumbLookupCache sync.Map
+
+// thumbGenerate 为本地原图生成 JPEG 缩略图（最长边 320px），返回相对 URL。
+// 缩略图按原图内容的 SHA-256 命名（thumbs/<sha256>.jpg），同一 hash 已存在则直接复用。
+// 解码失败（svg/avif/损坏文件等）时返回空串，不影响原文件上传。
+func thumbGenerate(a *App, srcPath, digest string) string {
+	digest = strings.ToLower(strings.TrimSpace(digest))
+	if digest == "" {
+		return ""
+	}
+	dir := filepath.Join(a.cfg.UploadDir, "thumbs")
+	dst := filepath.Join(dir, digest+".jpg")
+	url := "/uploads/thumbs/" + digest + ".jpg"
+	if fileExists(dst) {
+		return url
+	}
+
+	f, err := os.Open(srcPath)
+	if err != nil {
+		return ""
+	}
+	img, _, err := image.Decode(f)
+	_ = f.Close()
+	if err != nil {
+		return ""
+	}
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w <= 0 || h <= 0 {
+		return ""
+	}
+	nw, nh := w, h
+	if w > thumbMaxEdge || h > thumbMaxEdge {
+		if w >= h {
+			nw = thumbMaxEdge
+			nh = h * thumbMaxEdge / w
+		} else {
+			nh = thumbMaxEdge
+			nw = w * thumbMaxEdge / h
+		}
+		if nw < 1 {
+			nw = 1
+		}
+		if nh < 1 {
+			nh = 1
+		}
+	}
+
+	canvas := image.NewRGBA(image.Rect(0, 0, nw, nh))
+	// 先铺白底，避免透明 PNG 转 JPEG 后透明区域发黑。
+	draw.Draw(canvas, canvas.Bounds(), image.NewUniform(color.White), image.Point{}, draw.Src)
+	draw.CatmullRom.Scale(canvas, canvas.Bounds(), img, b, draw.Over, nil)
+
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return ""
+	}
+	tmp, err := os.CreateTemp(dir, ".thumb-")
+	if err != nil {
+		return ""
+	}
+	tmpPath := tmp.Name()
+	encErr := jpeg.Encode(tmp, canvas, &jpeg.Options{Quality: thumbJPEGQuality})
+	closeErr := tmp.Close()
+	if encErr != nil || closeErr != nil {
+		_ = os.Remove(tmpPath)
+		return ""
+	}
+	if err := os.Rename(tmpPath, dst); err != nil {
+		_ = os.Remove(tmpPath)
+		return ""
+	}
+	return url
+}
+
+// chatThumbURL 返回消息气泡用的缩略图地址：
+// - 优先兼容旧版 Python 生成的 thumbs/<原文件名 stem>.webp；
+// - 新版缩略图以原图内容 SHA-256 命名，按需哈希原图后查找（结果会缓存）。
 func chatThumbURL(a *App, p string) any {
 	if p == "" || !strings.HasPrefix(p, "/uploads/images/") {
 		return nil
 	}
 	base := path.Base(p)
 	stem := strings.TrimSuffix(base, path.Ext(base))
-	if fileExists(filepath.Join(a.cfg.UploadDir, "thumbs", stem+".webp")) {
-		return "/uploads/thumbs/" + stem + ".webp"
+	for _, ext := range []string{".webp", ".jpg"} {
+		if fileExists(filepath.Join(a.cfg.UploadDir, "thumbs", stem+ext)) {
+			return "/uploads/thumbs/" + stem + ext
+		}
 	}
-	return nil
+	if v, ok := chatThumbLookupCache.Load(p); ok {
+		if s := v.(string); s != "" {
+			return s
+		}
+		return nil
+	}
+
+	url := ""
+	src := filepath.Join(a.cfg.UploadDir, filepath.FromSlash(strings.TrimPrefix(p, "/uploads/")))
+	if f, err := os.Open(src); err == nil {
+		h := sha256.New()
+		if _, err := io.Copy(h, f); err == nil {
+			name := hex.EncodeToString(h.Sum(nil))
+			if fileExists(filepath.Join(a.cfg.UploadDir, "thumbs", name+".jpg")) {
+				url = "/uploads/thumbs/" + name + ".jpg"
+			}
+		}
+		_ = f.Close()
+	}
+	chatThumbLookupCache.Store(p, url)
+	if url == "" {
+		return nil
+	}
+	return url
 }
 
 // chatShapeMsg 与 Python chat_logic.shape_msg 对齐。
@@ -1136,8 +1254,16 @@ func registerChatRoutes(a *App) {
 		if displayName == "" {
 			displayName = name
 		}
+		// 只给图片生成气泡预览用的小图；原图保持原样，点开看的还是原文件。视频暂不生成。
+		var thumbURL any
+		if isImg {
+			if t := thumbGenerate(a, dst, digest); t != "" {
+				thumbURL = t
+				chatThumbLookupCache.Store("/uploads/"+sub+"/"+name, t)
+			}
+		}
 		chatOKJSON(w, map[string]any{
-			"url": "/uploads/" + sub + "/" + name, "thumbUrl": nil, "name": displayName,
+			"url": "/uploads/" + sub + "/" + name, "thumbUrl": thumbURL, "name": displayName,
 			"size": size, "isImage": isImg, "isVideo": isVid, "dedup": dedup,
 		})
 	})

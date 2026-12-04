@@ -3069,37 +3069,6 @@ func registerMihoyoRoutes(a *App) {
 	})
 }
 
-// ============================================================ 局域网：发现（无发现服务时降级）
-
-func registerLANRoutes(a *App) {
-	a.mux.HandleFunc("GET /api/lan/info", func(w http.ResponseWriter, r *http.Request) {
-		okJSON(w, map[string]any{
-			"ok": true, "enabled": false, "lan_mode": a.cfg.LANMode, "port": nil, "name": "",
-		})
-	})
-	a.mux.HandleFunc("GET /api/lan/identity", func(w http.ResponseWriter, r *http.Request) {
-		okJSON(w, map[string]any{"ok": true, "enabled": false})
-	})
-	a.mux.HandleFunc("GET /api/lan/peers", func(w http.ResponseWriter, r *http.Request) {
-		okJSON(w, map[string]any{"ok": true, "enabled": false, "peers": []any{}})
-	})
-	a.mux.HandleFunc("POST /api/lan/peers/add", func(w http.ResponseWriter, r *http.Request) {
-		okJSON(w, map[string]any{"ok": false, "msg": "当前未启用局域网模式"})
-	})
-	a.mux.HandleFunc("GET /api/lan/history", func(w http.ResponseWriter, r *http.Request) {
-		okJSON(w, map[string]any{"ok": false, "msg": "当前未启用局域网模式", "messages": []any{}})
-	})
-	a.mux.HandleFunc("POST /api/lan/control", func(w http.ResponseWriter, r *http.Request) {
-		okJSON(w, map[string]any{"ok": false, "msg": "当前未启用局域网模式"})
-	})
-	a.mux.HandleFunc("POST /api/lan/relay", func(w http.ResponseWriter, r *http.Request) {
-		okJSON(w, map[string]any{"ok": false, "msg": "当前未启用局域网互传"})
-	})
-	a.mux.HandleFunc("POST /api/lan/relay/file", func(w http.ResponseWriter, r *http.Request) {
-		okJSON(w, map[string]any{"ok": false, "msg": "当前未启用局域网互传"})
-	})
-}
-
 // ============================================================ 局域网点对点直传
 
 type miscTransfer struct {

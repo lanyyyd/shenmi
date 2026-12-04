@@ -195,8 +195,26 @@ func aiImageGetConfig() map[string]any {
 
 func aiImageSaveConfig(patch map[string]any) map[string]any {
 	cfg := aiImageGetConfig()
+	// 兼容通用别名 base_url / api_key / model；显式的 image_* 优先。
+	for alias, target := range map[string]string{
+		"base_url": "image_base_url",
+		"api_key":  "image_api_key",
+		"model":    "image_model",
+	} {
+		v, ok := patch[alias]
+		if !ok {
+			continue
+		}
+		delete(patch, alias)
+		if _, exists := patch[target]; !exists {
+			patch[target] = v
+		}
+	}
 	for k, v := range patch {
 		if _, ok := aiImageConfigDefaults[k]; ok {
+			cfg[k] = v
+		} else if k == "size" {
+			// 通用尺寸，作为 store_size / dish_size 都为空时的兜底。
 			cfg[k] = v
 		}
 	}
@@ -219,10 +237,22 @@ func aiImageMaskedConfig() map[string]any {
 	return cfg
 }
 
+// aiCfgStr 按候选键顺序取第一个非空字符串，兼容旧的 image_* 与通用的 base_url/api_key/model。
+func aiCfgStr(cfg map[string]any, keys ...string) string {
+	for _, k := range keys {
+		if v := strings.TrimSpace(asStr(cfg[k])); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
 func aiImageReady() bool {
 	cfg := aiImageGetConfig()
-	return aiBool(cfg["enabled"]) && asStr(cfg["image_base_url"]) != "" &&
-		asStr(cfg["image_api_key"]) != "" && asStr(cfg["image_model"]) != ""
+	return aiBool(cfg["enabled"]) &&
+		aiCfgStr(cfg, "image_base_url", "base_url") != "" &&
+		aiCfgStr(cfg, "image_api_key", "api_key") != "" &&
+		aiCfgStr(cfg, "image_model", "model") != ""
 }
 
 func aiNow() int64 { return nowMs() }
@@ -417,6 +447,11 @@ func aiPreviewPrompt(kind, name, store, location, siblings string) map[string]an
 // ---------- 模型请求 ----------
 
 func aiPostJSON(url, key string, body any) ([]byte, error) {
+	return aiPostJSONTimeout(url, key, body, 60*time.Second)
+}
+
+// aiPostJSONTimeout 同 aiPostJSON，但允许按生图配置指定更长的超时。
+func aiPostJSONTimeout(url, key string, body any, timeout time.Duration) ([]byte, error) {
 	payload, err := json.Marshal(body)
 	if err != nil {
 		return nil, err
@@ -427,7 +462,11 @@ func aiPostJSON(url, key string, body any) ([]byte, error) {
 	}
 	req.Header.Set("Authorization", "Bearer "+key)
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := aiHTTPClient.Do(req)
+	client := aiHTTPClient
+	if timeout > 0 {
+		client = &http.Client{Timeout: timeout}
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -489,12 +528,20 @@ func aiDownloadImage(url string) ([]byte, error) {
 
 func aiGenerateImage(prompt, size string) ([]byte, error) {
 	cfg := aiImageGetConfig()
-	key := strings.TrimSpace(asStr(cfg["image_api_key"]))
+	base := aiCfgStr(cfg, "image_base_url", "base_url")
+	key := aiCfgStr(cfg, "image_api_key", "api_key")
+	model := aiCfgStr(cfg, "image_model", "model")
 	if key == "" {
 		return nil, fmt.Errorf("未配置生图 API Key")
 	}
+	if base == "" {
+		return nil, fmt.Errorf("未配置生图接口地址")
+	}
+	if strings.TrimSpace(size) == "" {
+		size = strings.TrimSpace(asStr(cfg["size"]))
+	}
 	body := map[string]any{
-		"model":           asStr(cfg["image_model"]),
+		"model":           model,
 		"prompt":          prompt,
 		"n":               1,
 		"size":            size,
@@ -506,7 +553,14 @@ func aiGenerateImage(prompt, size string) ([]byte, error) {
 	if body["size"] == "" {
 		body["size"] = "1024x1024"
 	}
-	raw, err := aiPostJSON(aiImageEndpoint(asStr(cfg["image_base_url"]), "/images/generations"), key, body)
+	timeout := time.Duration(asInt(cfg["image_timeout_sec"])) * time.Second
+	if timeout <= 0 {
+		timeout = 90 * time.Second
+	}
+	if jobTimeout := time.Duration(asInt(cfg["job_timeout_sec"])) * time.Second; jobTimeout > 0 && timeout > jobTimeout {
+		timeout = jobTimeout
+	}
+	raw, err := aiPostJSONTimeout(aiImageEndpoint(base, "/images/generations"), key, body, timeout)
 	if err != nil {
 		return nil, fmt.Errorf("生图失败：%v", err)
 	}
@@ -665,6 +719,9 @@ func aiImageScan(scope string, limit int64, dryRun bool) map[string]any {
 // ============================================================ 注册
 
 func registerAIRoutes(a *App) {
+	// AI 配图后台 worker（全局只启动一次）
+	startAIImageWorker(a)
+
 	a.mux.HandleFunc("GET /api/ai/config", func(w http.ResponseWriter, r *http.Request) {
 		cfg := aiGetConfig()
 		u := aiUser()
