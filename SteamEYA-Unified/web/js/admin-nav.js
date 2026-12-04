@@ -1,62 +1,59 @@
-/* 管理后台统一顶部导航（原生 JS，无依赖） */
+/* 茶π管理后台 · 统一侧边栏 / 主题 / 退出（原生 JS，无依赖） */
 (function () {
   'use strict';
 
-  var NAV_ITEMS = [
-    { label: '首页', href: '/admin.html', title: '管理首页 · 用户与聊天' },
-    { label: 'Steam', href: '/admin-steam.html', title: 'Steam 账号管理' },
-    { label: '云游戏', href: '/admin-cloud.html', title: '云游戏账号管理' },
-    { label: '壁纸', href: '/admin-wallpapers.html', title: '客户端壁纸库' },
-    { label: '更新', href: '/admin-update.html', title: '客户端更新管理' },
-    { label: '云存档', href: '/admin-saves.html', title: '云存档管理' },
-    { label: '积分', href: '/admin-points.html', title: '积分管理' },
-    { label: '等级', href: '/admin-level.html', title: '等级管理' },
-    { label: '抽卡', href: '/admin-gacha.html', title: '抽卡管理' },
-    { label: '题库', href: '/admin-qa.html', title: '搜题题库' },
-    { label: 'AI', href: '/admin-ai.html', title: 'AI 设置 · 小火人' },
-    { label: '生图', href: '/admin-ai-image.html', title: 'AI 生图设置' },
-    { label: 'Tips', href: '/admin-tips.html', title: '导航 tips' },
-    { label: '聊天室', href: '/', title: '返回聊天室' }
+  var NAV = [
+    { group: '概览', items: [
+      { label: '运行总览', href: '/admin.html', icon: 'grid', title: '今日运行状态与数据总览' }
+    ]},
+    { group: '运营', items: [
+      { label: '用户管理', href: '/admin-users.html', icon: 'users', title: '用户、封禁、邀请码、推送配置' },
+      { label: '云游戏', href: '/admin-cloud.html', icon: 'game', title: '云游戏账号与检测' },
+      { label: '云存档', href: '/admin-saves.html', icon: 'save', title: '云存档管理' },
+      { label: 'Steam', href: '/admin-steam.html', icon: 'steam', title: 'Steam 账号分发' }
+    ]},
+    { group: '内容', items: [
+      { label: '壁纸库', href: '/admin-wallpapers.html', icon: 'image', title: '客户端壁纸库' },
+      { label: '客户端更新', href: '/admin-update.html', icon: 'download', title: '版本与安装包' },
+      { label: '题库', href: '/admin-qa.html', icon: 'book', title: '搜题题库' },
+      { label: '导航 Tips', href: '/admin-tips.html', icon: 'sparkles', title: '导航气泡文案' }
+    ]},
+    { group: '社区', items: [
+      { label: '积分', href: '/admin-points.html', icon: 'star', title: '积分、商品与订单' },
+      { label: '等级', href: '/admin-level.html', icon: 'award', title: '经验与等级' },
+      { label: '抽卡', href: '/admin-gacha.html', icon: 'gift', title: '卡池与奖品' },
+      { label: 'AI 助手', href: '/admin-ai.html', icon: 'bot', title: '小火人设置' },
+      { label: 'AI 生图', href: '/admin-ai-image.html', icon: 'sparkles', title: 'AI 配图设置' }
+    ]}
   ];
 
-  var THEME_ICONS = { auto: '🌗 自动', light: '☀️ 浅色', dark: '🌙 深色' };
-  var THEME_ORDER = ['auto', 'light', 'dark'];
+  var ICONS = {
+    grid: '<rect x="3" y="3" width="7" height="7" rx="2"/><rect x="14" y="3" width="7" height="7" rx="2"/><rect x="3" y="14" width="7" height="7" rx="2"/><rect x="14" y="14" width="7" height="7" rx="2"/>',
+    users: '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>',
+    game: '<path d="M6 12h4M8 10v4"/><circle cx="16" cy="11" r="1"/><circle cx="18.5" cy="13.5" r="1"/><path d="M17.32 5H6.68a4 4 0 0 0-3.95 3.36L1.6 17.1a2.4 2.4 0 0 0 4.1 2.06L8 17h8l2.3 2.16a2.4 2.4 0 0 0 4.1-2.06L21.27 8.36A4 4 0 0 0 17.32 5Z"/>',
+    save: '<path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2Z"/><path d="M17 21v-8H7v8M7 3v5h8"/>',
+    steam: '<path d="M12 2a10 10 0 0 0-9.9 8.6l5.2 2.2a3 3 0 0 1 1.7-.5h.3l2.3-3.3v-.1a4 4 0 1 1 4 4h-.1l-3.3 2.3v.3a3 3 0 0 1-5.9.7L2.5 14.3A10 10 0 1 0 12 2Z"/><circle cx="15.5" cy="8.5" r="2.5"/>',
+    image: '<rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/>',
+    download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/><path d="M12 15V3"/>',
+    book: '<path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2Z"/>',
+    star: '<path d="m12 2 3.1 6.3 6.9 1-5 4.9 1.2 6.8L12 17.8 5.8 21l1.2-6.8-5-4.9 6.9-1L12 2Z"/>',
+    award: '<circle cx="12" cy="8" r="6"/><path d="M15.5 13 17 22l-5-3-5 3 1.5-9"/>',
+    gift: '<rect x="3" y="8" width="18" height="4" rx="1"/><path d="M12 8v13M5 12v9h14v-9"/><path d="M12 8a3 3 0 1 0-3-3c0 2 3 3 3 3ZM12 8a3 3 0 1 1 3-3c0 2-3 3-3 3Z"/>',
+    bot: '<rect x="4" y="8" width="16" height="12" rx="3"/><path d="M12 8V4M8 12h.01M16 12h.01M9 16h6"/>',
+    sparkles: '<path d="m12 3 1.9 4.6L18.5 9.5 13.9 11.4 12 16l-1.9-4.6L5.5 9.5l4.6-1.9L12 3Z"/><path d="M19 15l.9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9L19 15Z"/>',
+    message: '<path d="M21 15a2 2 0 0 1-2 2H8l-5 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v10Z"/>',
+    logout: '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="m16 17 5-5-5-5M21 12H9"/>',
+    sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>',
+    moon: '<path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/>',
+    auto: '<circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 1 0 18Z"/>'
+  };
+
+  function svg(name) {
+    return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">' + (ICONS[name] || '') + '</svg>';
+  }
+
   var THEME_KEY = 'chat_theme_mode';
-
-  function injectStyle() {
-    if (document.getElementById('admin-nav-style')) return;
-    var style = document.createElement('style');
-    style.id = 'admin-nav-style';
-    style.textContent = [
-      '.admin-nav{display:flex;align-items:center;justify-content:flex-end;gap:6px;flex-wrap:wrap;flex:1 1 auto;min-width:0}',
-      '.admin-nav-link{display:inline-flex;align-items:center;gap:4px;padding:5px 9px;border-radius:8px;',
-      'font-size:12px;font-weight:600;line-height:1.2;cursor:pointer;text-decoration:none;white-space:nowrap;',
-      'background:var(--panel);border:1px solid var(--line);color:var(--text);transition:.15s;font-family:inherit}',
-      '.admin-nav-link:hover{border-color:var(--primary);color:var(--primary)}',
-      '.admin-nav-link.on{background:var(--primary-l);border-color:var(--primary);color:var(--primary);font-weight:700}',
-      '.admin-nav-link.danger{color:#EF4444}',
-      '.admin-nav-link.danger:hover{border-color:#EF4444;color:#EF4444}',
-      '.admin-nav-link:disabled{opacity:.6;cursor:default}',
-      '@media(max-width:900px){',
-      '.top{flex-wrap:nowrap;overflow-x:auto;-webkit-overflow-scrolling:touch;padding-bottom:4px}',
-      '.top>h1,.top>#whoami{flex-shrink:0}',
-      '.admin-nav{flex-wrap:nowrap;justify-content:flex-start;margin-left:12px;flex-shrink:0}',
-      '}'
-    ].join('');
-    document.head.appendChild(style);
-  }
-
-  function normalizePath(path) {
-    var p = String(path || '/').split('?')[0].split('#')[0];
-    p = p.replace(/\/+$/, '');
-    return p || '/';
-  }
-
-  function isCurrentPage(href) {
-    var here = normalizePath(location.pathname).replace(/\.html$/, '');
-    var target = normalizePath(href).replace(/\.html$/, '');
-    return here === target;
-  }
+  var MODES = ['auto', 'light', 'dark'];
 
   function resolveTheme(mode) {
     if (mode === 'light') return 'light';
@@ -66,108 +63,115 @@
   }
 
   function readMode() {
-    var mode = 'auto';
-    try { mode = localStorage.getItem(THEME_KEY) || 'auto'; } catch (e) {}
-    return THEME_ORDER.indexOf(mode) >= 0 ? mode : 'auto';
+    var m = 'auto';
+    try { m = localStorage.getItem(THEME_KEY) || 'auto'; } catch (e) {}
+    return MODES.indexOf(m) >= 0 ? m : 'auto';
   }
 
-  function applyFallbackTheme(mode) {
+  function applyTheme(mode) {
     document.documentElement.dataset.mode = mode;
     document.documentElement.dataset.theme = resolveTheme(mode);
     try { localStorage.setItem(THEME_KEY, mode); } catch (e) {}
+    var btn = document.getElementById('admThemeBtn');
+    if (btn) btn.innerHTML = svg(mode === 'light' ? 'sun' : mode === 'dark' ? 'moon' : 'auto') +
+      '<span>主题：' + (mode === 'light' ? '浅色' : mode === 'dark' ? '深色' : '自动') + '</span>';
   }
 
-  function fallbackCycle() {
+  function cycleTheme() {
     var cur = document.documentElement.dataset.mode || readMode();
-    var idx = THEME_ORDER.indexOf(cur);
+    var idx = MODES.indexOf(cur);
     if (idx < 0) idx = 0;
-    applyFallbackTheme(THEME_ORDER[(idx + 1) % THEME_ORDER.length]);
+    applyTheme(MODES[(idx + 1) % MODES.length]);
   }
 
-  function currentMode() {
-    var mode = document.documentElement.dataset.mode || readMode();
-    return THEME_ORDER.indexOf(mode) >= 0 ? mode : 'auto';
+  function norm(p) {
+    p = String(p || '/').split('?')[0].split('#')[0].replace(/\/+$/, '');
+    return p || '/';
   }
 
-  function buildNav() {
-    var top = document.querySelector('.top');
-    if (!top) return;
+  function isOn(href) {
+    var here = norm(location.pathname).replace(/\.html$/, '');
+    var target = norm(href).replace(/\.html$/, '');
+    return here === target;
+  }
 
-    // 初始化主题 dataset（按 localStorage 设置一次）
-    var initMode = readMode();
-    document.documentElement.dataset.mode = initMode;
-    document.documentElement.dataset.theme = resolveTheme(initMode);
+  function injectCSS() {
+    if (document.getElementById('admin-ui-css')) return;
+    var link = document.createElement('link');
+    link.id = 'admin-ui-css';
+    link.rel = 'stylesheet';
+    link.href = '/css/admin.css';
+    document.head.appendChild(link);
+  }
 
-    var h1 = top.querySelector('h1');
-    if (!h1) {
-      h1 = document.createElement('h1');
-      top.insertBefore(h1, top.firstChild);
-    }
+  function buildSidebar() {
+    if (document.querySelector('.admin-sidebar')) return;
 
-    var who = top.querySelector('#whoami');
-    if (who && who.parentNode) who.parentNode.removeChild(who);
+    var side = document.createElement('aside');
+    side.className = 'admin-sidebar';
+    side.id = 'adminSidebar';
 
-    // 清掉除 h1 外的所有子元素（按钮 / spacer / 旧导航）
-    Array.prototype.slice.call(top.children).forEach(function (el) {
-      if (el !== h1) top.removeChild(el);
-    });
-    top.insertBefore(h1, top.firstChild);
-    if (who) top.insertBefore(who, h1.nextSibling);
+    var html = '<div class="admin-brand">' +
+      '<div class="admin-brand-mark">茶</div>' +
+      '<div class="admin-brand-txt"><b>茶π · 管理后台</b><span>STEAMEYA CONSOLE</span></div>' +
+      '</div><div class="admin-nav-scroll">';
 
-    var nav = document.createElement('nav');
-    nav.className = 'admin-nav';
-
-    NAV_ITEMS.forEach(function (item) {
-      var a = document.createElement('a');
-      a.className = 'admin-nav-link';
-      a.href = item.href;
-      a.textContent = item.label;
-      if (item.title) a.title = item.title;
-      if (isCurrentPage(item.href)) {
-        a.className += ' on';
-        a.setAttribute('aria-current', 'page');
-      }
-      nav.appendChild(a);
+    NAV.forEach(function (group) {
+      html += '<div class="admin-nav-group">' + group.group + '</div>';
+      group.items.forEach(function (item) {
+        html += '<a class="admin-nav-item' + (isOn(item.href) ? ' on' : '') + '" href="' + item.href + '"' +
+          (item.title ? ' title="' + item.title + '"' : '') + '>' + svg(item.icon) +
+          '<span>' + item.label + '</span></a>';
+      });
     });
 
-    var themeBtn = document.createElement('button');
-    themeBtn.type = 'button';
-    themeBtn.className = 'admin-nav-link';
-    themeBtn.id = 'themeBtn';
-    themeBtn.textContent = THEME_ICONS[currentMode()];
-    themeBtn.addEventListener('click', function () {
-      if (typeof window.cycleTheme === 'function') {
-        window.cycleTheme();
-      } else {
-        fallbackCycle();
-      }
-      themeBtn.textContent = THEME_ICONS[currentMode()];
-    });
-    nav.appendChild(themeBtn);
+    html += '</div><div class="admin-side-foot">' +
+      '<button class="admin-side-btn" id="admThemeBtn" type="button"></button>' +
+      '<a class="admin-nav-item" href="/" style="margin-top:2px">' + svg('message') + '<span>返回聊天室</span></a>' +
+      '<button class="admin-side-btn danger" id="admLogoutBtn" type="button">' + svg('logout') + '<span>退出登录</span></button>' +
+      '</div>';
 
-    var logoutBtn = document.createElement('button');
-    logoutBtn.type = 'button';
-    logoutBtn.className = 'admin-nav-link danger';
-    logoutBtn.textContent = '退出登录';
-    logoutBtn.addEventListener('click', function () {
-      if (typeof window.logout === 'function') {
-        window.logout();
-      } else {
-        fetch('/api/logout', { method: 'POST' }).then(function () {
-          location.href = '/';
-        }, function () {
-          location.href = '/';
-        });
-      }
-    });
-    nav.appendChild(logoutBtn);
+    side.innerHTML = html;
+    document.body.appendChild(side);
 
-    top.appendChild(nav);
+    var toggle = document.createElement('button');
+    toggle.className = 'admin-side-toggle';
+    toggle.id = 'admSideToggle';
+    toggle.type = 'button';
+    toggle.setAttribute('aria-label', '打开导航');
+    toggle.innerHTML = svg('grid');
+    document.body.appendChild(toggle);
+
+    var mask = document.createElement('div');
+    mask.className = 'admin-side-mask';
+    document.body.appendChild(mask);
+
+    toggle.addEventListener('click', function () {
+      side.classList.toggle('open');
+      document.body.classList.toggle('side-open', side.classList.contains('open'));
+    });
+    mask.addEventListener('click', function () {
+      side.classList.remove('open');
+      document.body.classList.remove('side-open');
+    });
+
+    document.getElementById('admThemeBtn').addEventListener('click', cycleTheme);
+    document.getElementById('admLogoutBtn').addEventListener('click', function () {
+      if (typeof window.logout === 'function') { window.logout(); return; }
+      fetch('/api/logout', { method: 'POST' }).then(function () {
+        location.href = '/';
+      }, function () {
+        location.href = '/';
+      });
+    });
+
+    applyTheme(readMode());
   }
 
   function init() {
-    injectStyle();
-    buildNav();
+    document.body.classList.add('admin-body');
+    injectCSS();
+    buildSidebar();
   }
 
   if (document.readyState === 'loading') {
