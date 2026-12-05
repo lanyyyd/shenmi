@@ -55,6 +55,12 @@ func initDB(cfg *Config) error {
 	ensureColumn("point_redemptions", "source", "TEXT DEFAULT 'mall'")
 	ensureColumn("users", "is_ai", "INTEGER DEFAULT 0")
 	ensureColumn("users", "last_ip", "TEXT DEFAULT ''")
+	ensureColumn("users", "token_version", "INTEGER DEFAULT 0")
+	// read_state.last_read_at：已读游标改按发送时间比较，老数据用 last_read_id 对应消息回填
+	if ensureColumn("read_state", "last_read_at", "INTEGER DEFAULT 0") {
+		execUpdate(`UPDATE read_state SET last_read_at = COALESCE(
+			(SELECT created_at FROM messages WHERE messages.id = read_state.last_read_id), 0)`)
+	}
 	ensureColumn("eat_reviews", "images", "TEXT DEFAULT ''")
 	ensureColumn("app_releases", "platform", "TEXT DEFAULT 'windows'")
 	ensureColumn("app_releases", "edition", "TEXT DEFAULT 'standard'")
@@ -101,10 +107,11 @@ func initDB(cfg *Config) error {
 	return nil
 }
 
-func ensureColumn(table, column, ddl string) {
+// ensureColumn 确保表存在指定列；返回是否本次新增。
+func ensureColumn(table, column, ddl string) bool {
 	rows, err := db.Query("PRAGMA table_info(" + table + ")")
 	if err != nil {
-		return
+		return false
 	}
 	defer rows.Close()
 	found := false
@@ -130,8 +137,11 @@ func ensureColumn(table, column, ddl string) {
 	if !found {
 		if _, err := db.Exec(fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", table, column, ddl)); err != nil {
 			log.Printf("补列 %s.%s 失败: %v", table, column, err)
+			return false
 		}
+		return true
 	}
+	return false
 }
 
 // ---------- 时间 ----------

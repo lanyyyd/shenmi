@@ -126,6 +126,15 @@ html[data-theme="light"] .card{background:#fff;box-shadow:var(--shadow)}
             <input id="active_daily_limit" type="number" min="0" step="1" placeholder="20">
           </div>
         </div>
+        <div class="grid2">
+          <div class="fld"><label>免打扰开始</label>
+            <input id="quiet_start" type="time">
+          </div>
+          <div class="fld"><label>免打扰结束</label>
+            <input id="quiet_end" type="time">
+          </div>
+        </div>
+        <div class="hint">免打扰时段内不会主动发言，支持跨零点（如 23:00–08:00）；两项留空表示不启用。另外必须至少有一人在线才会触发。</div>
       </div>
     </div>
 
@@ -177,7 +186,7 @@ function cycleTheme(){ const o=['auto','light','dark']; const cur=document.docum
 (function(){ let s='auto'; try{s=localStorage.getItem('chat_theme_mode')||'auto'}catch(e){} applyTheme(s); })();
 
 /* 表单字段（字符串/数字/布尔） */
-const TEXT_FIELDS = ['name','base_url','model','persona_private','persona_group'];
+const TEXT_FIELDS = ['name','base_url','model','persona_private','persona_group','quiet_start','quiet_end'];
 const NUM_FIELDS  = ['active_gap_sec','active_daily_limit','max_context','max_tokens','temperature','cooldown_sec','group_daily_limit'];
 const BOOL_FIELDS = ['enabled','active_speak'];
 

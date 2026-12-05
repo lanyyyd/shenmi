@@ -173,9 +173,10 @@ func chatNormMentions(arr any) string {
 }
 
 func chatUnreadFor(userID int64) map[string]int64 {
+	// 未读按发送时间比较：离线补传的消息 id 更小但时间更新，按 id 会永远算已读。
 	rows := queryMaps(`SELECT m.room AS room, COUNT(*) AS c FROM messages m
 		LEFT JOIN read_state r ON r.user_id = ? AND r.room = m.room
-		WHERE m.from_id != ? AND m.id > COALESCE(r.last_read_id, 0) GROUP BY m.room`, userID, userID)
+		WHERE m.from_id != ? AND m.created_at > COALESCE(r.last_read_at, 0) GROUP BY m.room`, userID, userID)
 	out := map[string]int64{}
 	for _, r := range rows {
 		c := asInt(r["c"])
@@ -193,7 +194,7 @@ func chatUnreadFor(userID int64) map[string]int64 {
 func chatMentionFor(userID int64) bool {
 	row := queryMap(`SELECT COUNT(*) AS c FROM messages m
 		LEFT JOIN read_state r ON r.user_id = ? AND r.room = m.room
-		WHERE m.room = 'group' AND m.from_id != ? AND m.id > COALESCE(r.last_read_id, 0)
+		WHERE m.room = 'group' AND m.from_id != ? AND m.created_at > COALESCE(r.last_read_at, 0)
 		AND (m.mentions LIKE ? OR m.mentions LIKE '%,all,%')`,
 		userID, userID, fmt.Sprintf("%%,%d,%%", userID))
 	return row != nil && asInt(row["c"]) > 0
@@ -828,7 +829,9 @@ func registerChatRoutes(a *App) {
 					chatErr(w, "新密码至少 6 位", 400)
 					return
 				}
-				execUpdate("UPDATE users SET password_hash = ? WHERE id = ?", hashPassword(asStr(np)), asInt(u["id"]))
+				// 改密码 → token_version +1：所有旧 JWT 立即失效，再清会话踢下线
+				execUpdate("UPDATE users SET password_hash = ?, token_version = COALESCE(token_version, 0) + 1 WHERE id = ?",
+					hashPassword(asStr(np)), asInt(u["id"]))
 				execUpdate("DELETE FROM sessions WHERE user_id = ?", asInt(u["id"]))
 				chatOKJSON(w, map[string]any{"msg": "密码已修改，请重新登录"})
 				return
@@ -958,18 +961,32 @@ func registerChatRoutes(a *App) {
 			limit = 500
 		}
 		before := parseIntSafe(r.URL.Query().Get("before"))
+		beforeTS := parseIntSafe(r.URL.Query().Get("before_ts"))
 
 		base := `SELECT m.*, COALESCE(NULLIF(w.nickname,''), w.username, '已注销用户') AS from_name,
 			COALESCE(w.avatar,'') AS from_avatar, COALESCE(e.exp, 0) AS from_exp
 			FROM messages m LEFT JOIN users w ON w.id = m.from_id
 			LEFT JOIN user_exp e ON e.user_id = m.from_id `
+		// 按真实发送时间排序：离线补传的消息入库晚、id 大，但发送时间可能更早。
+		// 分页游标用 (created_at, id) 组合，老客户端只传 before=id 时仍按 id 兜底。
+		const order = " ORDER BY m.created_at DESC, m.id DESC LIMIT ?"
+		cursor := func(cond string, args []any) (string, []any) {
+			if beforeTS != 0 {
+				if before == 0 {
+					before = 9223372036854775807
+				}
+				cond += " AND (m.created_at < ? OR (m.created_at = ? AND m.id < ?))"
+				args = append(args, beforeTS, beforeTS, before)
+			} else if before != 0 {
+				cond += " AND m.id < ?"
+				args = append(args, before)
+			}
+			return cond, args
+		}
 		var rows []map[string]any
 		if room == "group" {
-			if before != 0 {
-				rows = queryMaps(base+"WHERE m.room='group' AND m.id < ? ORDER BY m.id DESC LIMIT ?", before, limit)
-			} else {
-				rows = queryMaps(base+"WHERE m.room='group' ORDER BY m.id DESC LIMIT ?", limit)
-			}
+			cond, args := cursor("WHERE m.room='group'", []any{})
+			rows = queryMaps(base+cond+order, append(args, limit)...)
 		} else {
 			m := chatPMRe.FindStringSubmatch(room)
 			if m == nil {
@@ -983,11 +1000,8 @@ func registerChatRoutes(a *App) {
 				chatErr(w, "无权查看该会话", 403)
 				return
 			}
-			if before != 0 {
-				rows = queryMaps(base+"WHERE m.room=? AND m.id < ? ORDER BY m.id DESC LIMIT ?", room, before, limit)
-			} else {
-				rows = queryMaps(base+"WHERE m.room=? ORDER BY m.id DESC LIMIT ?", room, limit)
-			}
+			cond, args := cursor("WHERE m.room=?", []any{room})
+			rows = queryMaps(base+cond+order, append(args, limit)...)
 		}
 		msgs := make([]map[string]any, 0, len(rows))
 		for i := len(rows) - 1; i >= 0; i-- {
@@ -1021,17 +1035,20 @@ func registerChatRoutes(a *App) {
 			chatErr(w, "缺少房间", 400)
 			return
 		}
-		maxRow := queryMap("SELECT COALESCE(MAX(id),0) AS m FROM messages WHERE room = ?", room)
+		maxRow := queryMap("SELECT COALESCE(MAX(id),0) AS m, COALESCE(MAX(created_at),0) AS ts FROM messages WHERE room = ?", room)
 		maxID := int64(0)
+		maxTS := int64(0)
 		if maxRow != nil {
 			maxID = asInt(maxRow["m"])
+			maxTS = asInt(maxRow["ts"])
 		}
-		execSQL(`INSERT INTO read_state (user_id, room, last_read_id, updated_at) VALUES (?,?,?,?)
-			ON CONFLICT(user_id, room) DO UPDATE SET last_read_id=excluded.last_read_id, updated_at=excluded.updated_at`,
-			asInt(u["id"]), room, maxID, nowMs())
-		a.hub.broadcastRead(u, room, maxID)
+		execSQL(`INSERT INTO read_state (user_id, room, last_read_id, last_read_at, updated_at) VALUES (?,?,?,?,?)
+			ON CONFLICT(user_id, room) DO UPDATE SET last_read_id=excluded.last_read_id,
+			last_read_at=excluded.last_read_at, updated_at=excluded.updated_at`,
+			asInt(u["id"]), room, maxID, maxTS, nowMs())
+		a.hub.broadcastRead(u, room, maxID, maxTS)
 		uid := asInt(u["id"])
-		chatOKJSON(w, map[string]any{"lastReadId": maxID, "unread": chatUnreadFor(uid), "mentionGroup": chatMentionFor(uid)})
+		chatOKJSON(w, map[string]any{"lastReadId": maxID, "lastReadAt": maxTS, "unread": chatUnreadFor(uid), "mentionGroup": chatMentionFor(uid)})
 	})
 
 	// 已读状态
@@ -1042,14 +1059,15 @@ func registerChatRoutes(a *App) {
 			return
 		}
 		room := r.URL.Query().Get("room")
-		rows := queryMaps(`SELECT r.user_id, r.last_read_id, r.updated_at,
+		rows := queryMaps(`SELECT r.user_id, r.last_read_id, r.last_read_at, r.updated_at,
 			COALESCE(NULLIF(w.nickname,''), w.username) AS username
 			FROM read_state r JOIN users w ON w.id = r.user_id WHERE r.room = ?`, room)
 		states := make([]map[string]any, 0, len(rows))
 		for _, row := range rows {
 			states = append(states, map[string]any{
 				"userId": asInt(row["user_id"]), "username": asStr(row["username"]),
-				"lastReadId": asInt(row["last_read_id"]), "updatedAt": asInt(row["updated_at"]),
+				"lastReadId": asInt(row["last_read_id"]), "lastReadAt": asInt(row["last_read_at"]),
+				"updatedAt": asInt(row["updated_at"]),
 			})
 		}
 		chatOKJSON(w, map[string]any{"states": states})

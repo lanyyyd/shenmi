@@ -40,15 +40,33 @@ def _load_user(user_id: int):
     return query_one("SELECT * FROM users WHERE id = ?", (user_id,))
 
 
+def user_from_jwt(payload: Optional[dict]) -> Optional[dict]:
+    """JWT 载荷 → 用户字典；令牌版本对不上（改过密码）时视为失效。"""
+    if not payload:
+        return None
+    try:
+        uid = int(payload.get("sub") or 0)
+    except Exception:
+        return None
+    u = _load_user(uid) if uid else None
+    if not u or not u["is_active"]:
+        return None
+    try:
+        current = int(u["token_version"] or 0)
+    except Exception:
+        current = 0
+    if int(payload.get("ver") or 0) != current:
+        return None
+    return dict(u)
+
+
 def resolve_user(request: Request, authorization: Optional[str]) -> Optional[dict]:
     """按优先级解析：Authorization: Bearer <JWT> → cookie token → x-token 会话。"""
     # 1) JWT
     if authorization and authorization.lower().startswith("bearer "):
-        payload = security.decode_access_token(authorization[7:].strip())
-        if payload:
-            u = _load_user(int(payload["sub"]))
-            if u and u["is_active"]:
-                return dict(u)
+        u = user_from_jwt(security.decode_access_token(authorization[7:].strip()))
+        if u:
+            return u
     # 2) 会话 token（cookie / header）
     token = request.cookies.get("token") or request.headers.get("x-token")
     if token:

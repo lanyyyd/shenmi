@@ -10,14 +10,19 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import io
+import json
 import pathlib
 import time
 import uuid
+import zipfile
+import zlib
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from fastapi import APIRouter, Body, Depends, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse
+from starlette.background import BackgroundTask
 
 from .. import security
 from ..config import DATA_DIR, SECRET_KEY
@@ -28,6 +33,9 @@ router = APIRouter(prefix="/api/save", tags=["save"])
 
 SAVE_DIR = DATA_DIR / "saves"
 SAVE_DIR.mkdir(parents=True, exist_ok=True)
+# 增量备份的数据块目录；临时 zip 放在 cas-tmp，下载完立即删除。
+CAS_DIR = SAVE_DIR / "cas"
+CAS_TMP = SAVE_DIR / "cas-tmp"
 
 # 我的世界模组专用上传口令：只能上传 minecraft 存档，不能读/删别人的数据。
 MOD_UPLOAD_TOKEN = "wdsjycd"
@@ -124,10 +132,196 @@ def _mod_user(username: str):
     return query_one("SELECT * FROM users WHERE username=? AND is_active=1", (name,))
 
 
+# ---------------------------------------------------------------- 增量备份
+
+def _rget(row, key: str, default=None):
+    try:
+        return row[key]
+    except Exception:
+        return default
+
+
+def _world_key(version_name: str, save_folder: str, save_name: str = "") -> str:
+    version = (version_name or "").strip()
+    folder = (save_folder or "").strip() or (save_name or "").strip() or "world"
+    return f"{version}::{folder}"[:200]
+
+
+def _cas_dir(user_id: int, world_key: str) -> pathlib.Path:
+    digest = hashlib.sha256(world_key.encode("utf-8")).hexdigest()[:24]
+    return CAS_DIR / str(user_id) / digest
+
+
+def _blob_raw(data: bytes) -> bytes:
+    """客户端 blob 格式：1 字节标记（0 原样 / 1 zlib）+ 内容。"""
+    if not data:
+        return b""
+    if data[0] == 1:
+        return zlib.decompress(data[1:])
+    return data[1:]
+
+
+def _manifest_hashes(manifest: dict) -> set:
+    out = set()
+    for entry in manifest.get("files") or []:
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("t") == "region":
+            ts = entry.get("ts")
+            if ts:
+                out.add(ts)
+            for chunk in entry.get("chunks") or []:
+                if chunk:
+                    out.add(chunk)
+        else:
+            blob = entry.get("b")
+            if blob:
+                out.add(blob)
+    return out
+
+
+def _valid_manifest(manifest) -> bool:
+    return (isinstance(manifest, dict)
+            and int(manifest.get("v") or 0) == 2
+            and isinstance(manifest.get("files"), list))
+
+
+def _safe_rel(path: str) -> str:
+    path = (path or "").replace("\\", "/").lstrip("/")
+    parts = [p for p in path.split("/") if p not in ("", ".", "..")]
+    return "/".join(parts)
+
+
+def _read_blob(dest: pathlib.Path, sha: str):
+    if not sha:
+        return None
+    p = dest / sha
+    if not p.exists():
+        return None
+    try:
+        return _blob_raw(p.read_bytes())
+    except Exception:
+        return None
+
+
+SECTOR = 4096
+
+
+def _rebuild_region(dest: pathlib.Path, entry: dict):
+    """按 manifest 的区块清单重建 .mca，与客户端 RegionIndex.rebuild 保持一致。"""
+    timestamps = _read_blob(dest, entry.get("ts") or "")
+    if timestamps is None or len(timestamps) < SECTOR:
+        return None
+    chunks = entry.get("chunks") or []
+    records = []
+    total_sectors = 2
+    for i in range(1024):
+        sha = chunks[i] if i < len(chunks) else ""
+        if not sha:
+            records.append(None)
+            continue
+        record = _read_blob(dest, sha)
+        if record is None or len(record) < 5:
+            return None
+        sectors = (len(record) + SECTOR - 1) // SECTOR
+        if sectors > 255:
+            return None
+        total_sectors += sectors
+        records.append(record)
+    out = bytearray(total_sectors * SECTOR)
+    out[SECTOR:SECTOR * 2] = timestamps[:SECTOR]
+    sector = 2
+    for i, record in enumerate(records):
+        if record is None:
+            continue
+        sectors = (len(record) + SECTOR - 1) // SECTOR
+        value = (sector << 8) | sectors
+        out[i * 4:i * 4 + 4] = value.to_bytes(4, "big")
+        start = sector * SECTOR
+        out[start:start + len(record)] = record
+        sector += sectors
+    return bytes(out)
+
+
+def _build_zip_from_snapshot(snapshot) -> pathlib.Path:
+    """把一份快照合成为兼容旧客户端的 zip。"""
+    manifest = json.loads(snapshot["manifest"])
+    dest = _cas_dir(snapshot["user_id"], snapshot["world_key"])
+    CAS_TMP.mkdir(parents=True, exist_ok=True)
+    target = CAS_TMP / f"snap-{snapshot['id']}-{uuid.uuid4().hex[:8]}.zip"
+    world = _safe_rel(manifest.get("world") or "world") or "world"
+    with zipfile.ZipFile(target, "w") as zf:
+        for entry in manifest.get("files") or []:
+            if not isinstance(entry, dict):
+                continue
+            rel = _safe_rel(entry.get("p") or "")
+            if not rel:
+                continue
+            arc = f"{world}/{rel}"
+            if entry.get("t") == "region":
+                data = _rebuild_region(dest, entry)
+                if data is None:
+                    continue
+                # region 区块本身已压缩，直接存储避免二次压缩。
+                zf.writestr(zipfile.ZipInfo(arc), data, compress_type=zipfile.ZIP_STORED)
+            else:
+                data = _read_blob(dest, entry.get("b") or "")
+                if data is None:
+                    continue
+                zf.writestr(arc, data, compress_type=zipfile.ZIP_DEFLATED)
+    return target
+
+
+def _gc_blobs(user_id: int, world_key: str) -> None:
+    """删除该用户该世界里已不被任何快照引用的数据块。"""
+    live = set()
+    for snap in query_all(
+        "SELECT manifest FROM cloud_save_snapshots WHERE user_id=? AND world_key=?",
+        (user_id, world_key),
+    ):
+        try:
+            live |= _manifest_hashes(json.loads(snap["manifest"]))
+        except Exception:
+            pass
+    for blob in query_all(
+        "SELECT sha256, path FROM cloud_save_blobs WHERE user_id=? AND world_key=?",
+        (user_id, world_key),
+    ):
+        if blob["sha256"] in live:
+            continue
+        try:
+            pathlib.Path(blob["path"]).unlink(missing_ok=True)
+        except Exception:
+            pass
+        execute(
+            "DELETE FROM cloud_save_blobs WHERE user_id=? AND world_key=? AND sha256=?",
+            (user_id, world_key, blob["sha256"]),
+        )
+
+
+def _delete_save_row(row) -> None:
+    """删除一条 cloud_saves：zip 直接删文件，cas 删除快照并回收无引用的 blob。"""
+    if not row:
+        return
+    if (_rget(row, "storage", "zip") or "zip") == "cas":
+        snapshot_id = int(_rget(row, "snapshot_id", 0) or 0)
+        if snapshot_id:
+            snap = query_one("SELECT * FROM cloud_save_snapshots WHERE id=?", (snapshot_id,))
+            execute("DELETE FROM cloud_save_snapshots WHERE id=?", (snapshot_id,))
+            if snap:
+                _gc_blobs(snap["user_id"], snap["world_key"])
+    else:
+        try:
+            pathlib.Path(row["file_path"]).unlink(missing_ok=True)
+        except Exception:
+            pass
+    execute("DELETE FROM cloud_saves WHERE id=?", (row["id"],))
+
+
 def _prune_mod_saves(user_id: int, version_name: str, save_name: str) -> None:
     """模组存档保留：最新 3 份 + 昨天最新 1 份 + 三天前最新 1 份（去重）。"""
     rows = query_all(
-        "SELECT id, file_path, COALESCE(saved_at, created_at) AS ts "
+        "SELECT id, COALESCE(saved_at, created_at) AS ts "
         "FROM cloud_saves WHERE user_id=? AND game='minecraft' AND source='mod' "
         "AND version_name=? AND save_name=? ORDER BY ts DESC, id DESC",
         (user_id, version_name, save_name),
@@ -149,11 +343,8 @@ def _prune_mod_saves(user_id: int, version_name: str, save_name: str) -> None:
     for r in rows:
         if r["id"] in keep:
             continue
-        try:
-            pathlib.Path(r["file_path"]).unlink(missing_ok=True)
-        except Exception:
-            pass
-        execute("DELETE FROM cloud_saves WHERE id = ?", (r["id"],))
+        full = query_one("SELECT * FROM cloud_saves WHERE id=?", (r["id"],))
+        _delete_save_row(full)
 
 
 def _mod_token_ok(authorization: Optional[str]) -> bool:
@@ -338,6 +529,154 @@ async def mod_upload(
     return {"ok": True, "save": _item(row, user["nickname"] or user["username"])}
 
 
+@router.post("/mod/v2/prepare")
+def mod_prepare(payload: dict = Body(...), authorization: Optional[str] = Header(default=None)):
+    """增量上传预检：返回服务端缺少的数据块，客户端只上传这些块。"""
+    if not _mod_token_ok(authorization):
+        return {"ok": False, "msg": "上传口令无效"}
+    user = _mod_user(payload.get("username") or "")
+    if not user:
+        return {"ok": False, "msg": f"用户不存在：{payload.get('username') or ''}"}
+    manifest = payload.get("manifest")
+    if not _valid_manifest(manifest):
+        return {"ok": False, "msg": "manifest 格式不支持"}
+
+    version = (payload.get("version_name") or "").strip()[:120]
+    world = (payload.get("save_name") or "").strip()[:120]
+    folder = (payload.get("save_folder") or "").strip()[:120]
+    world_key = _world_key(version, folder, world)
+    hashes = _manifest_hashes(manifest)
+    dest = _cas_dir(user["id"], world_key)
+    rows = query_all(
+        "SELECT sha256 FROM cloud_save_blobs WHERE user_id=? AND world_key=?",
+        (user["id"], world_key),
+    )
+    # 数据库有记录但磁盘文件被清掉时也要算缺失，避免生成不完整快照。
+    present = {r["sha256"] for r in rows if (dest / r["sha256"]).exists()}
+    missing = sorted(h for h in hashes if h not in present)
+    return {"ok": True, "world_key": world_key, "missing": missing,
+            "present": len(hashes) - len(missing), "total": len(hashes)}
+
+
+@router.post("/mod/v2/upload")
+async def mod_upload_v2(
+    file: UploadFile = File(...),
+    username: str = Form(""),
+    version_name: str = Form(""),
+    game_version: str = Form(""),
+    save_name: str = Form(""),
+    save_folder: str = Form(""),
+    save_path: str = Form(""),
+    saved_at: int = Form(0),
+    authorization: Optional[str] = Header(default=None),
+):
+    """我的世界增量上传：接收 manifest + 缺失数据块，落库为 cas 快照。"""
+    if not _mod_token_ok(authorization):
+        return {"ok": False, "msg": "上传口令无效"}
+    user = _mod_user(username)
+    if not user:
+        return {"ok": False, "msg": f"用户不存在：{username}"}
+    fname = file.filename or ""
+    if pathlib.Path(fname).suffix.lower() != ".zip":
+        return {"ok": False, "msg": "仅支持 .zip 增量包"}
+    data = await file.read()
+    if not data:
+        return {"ok": False, "msg": "文件为空"}
+    return _store_incremental(user, data, fname, version_name, game_version,
+                              save_name, save_folder, save_path, saved_at)
+
+
+def _store_incremental(user, pack: bytes, fname: str, version_name: str, game_version: str,
+                       save_name: str, save_folder: str, save_path: str, saved_at: int):
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(pack))
+    except zipfile.BadZipFile:
+        return {"ok": False, "msg": "增量包不是有效 zip"}
+
+    with zf:
+        try:
+            manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+        except Exception:
+            return {"ok": False, "msg": "增量包缺少 manifest.json"}
+        if not _valid_manifest(manifest):
+            return {"ok": False, "msg": "manifest 版本不支持"}
+
+        version = (version_name or "").strip()[:120]
+        world = (save_name or "").strip()[:120]
+        folder = (save_folder or "").strip()[:120]
+        world_key = _world_key(version, folder, world)
+        dest = _cas_dir(user["id"], world_key)
+        dest.mkdir(parents=True, exist_ok=True)
+        now = security.now_s()
+        stored = {}
+
+        for name in zf.namelist():
+            if not name.startswith("blobs/"):
+                continue
+            sha = name[len("blobs/"):].strip()
+            if not sha or "/" in sha:
+                continue
+            data = zf.read(name)
+            try:
+                raw = _blob_raw(data)
+            except Exception:
+                return {"ok": False, "msg": f"数据块解压失败：{sha[:12]}"}
+            if hashlib.sha256(raw).hexdigest() != sha:
+                return {"ok": False, "msg": f"数据块校验失败：{sha[:12]}"}
+            target = dest / sha
+            if not target.exists():
+                target.write_bytes(data)
+            stored[sha] = (len(data), len(raw))
+
+        # manifest 引用的数据块必须全部就位，否则快照不完整。
+        hashes = _manifest_hashes(manifest)
+        rows = query_all(
+            "SELECT sha256 FROM cloud_save_blobs WHERE user_id=? AND world_key=?",
+            (user["id"], world_key),
+        )
+        present = {r["sha256"] for r in rows} | set(stored.keys())
+        missing = [h for h in hashes if h not in present or not (dest / h).exists()]
+        if missing:
+            return {"ok": False, "msg": f"缺少 {len(missing)} 个数据块，请重试备份"}
+
+        for sha, (size, ref_size) in stored.items():
+            execute(
+                "INSERT INTO cloud_save_blobs (user_id, world_key, sha256, size, ref_size, path, created_at) "
+                "VALUES (?,?,?,?,?,?,?) ON CONFLICT(user_id, world_key, sha256) DO UPDATE SET "
+                "size=excluded.size, ref_size=excluded.ref_size, path=excluded.path",
+                (user["id"], world_key, sha, size, ref_size, str(dest / sha), now),
+            )
+
+        total_size = sum(int(f.get("s") or 0) for f in manifest.get("files") or []
+                         if isinstance(f, dict))
+        saved_ms = int(saved_at) if int(saved_at) > 0 else security.now_ms()
+        item_name = world or folder or _default_name(saved_ms)
+        manifest_json = json.dumps(manifest, ensure_ascii=False, separators=(",", ":"))
+        snap_id = execute(
+            "INSERT INTO cloud_save_snapshots (user_id, game, world_key, version_name, save_name, "
+            "save_folder, save_path, game_version, manifest, total_size, upload_size, status, "
+            "saved_at, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,'ready',?,?)",
+            (user["id"], "minecraft", world_key, version, world, folder,
+             (save_path or "").strip()[:400], (game_version or "").strip()[:40], manifest_json,
+             total_size, len(pack), saved_ms, security.now_ms()),
+        )
+        sid = execute(
+            "INSERT INTO cloud_saves (user_id, game, name, remark, file_path, file_name, file_size, "
+            "shared, source, game_version, version_name, save_name, save_folder, save_path, saved_at, "
+            "storage, snapshot_id, created_at) VALUES (?,?,?,?,?,?,?,0,'mod',?,?,?,?,?,?,'cas',?,?)",
+            (user["id"], "minecraft", item_name, "", "", fname[:200], total_size,
+             (game_version or "").strip()[:40], version, world, folder,
+             (save_path or "").strip()[:400], saved_ms, snap_id, security.now_ms()),
+        )
+        execute("UPDATE cloud_save_snapshots SET cloud_save_id=? WHERE id=?", (sid, snap_id))
+        execute("UPDATE save_games SET visible=1 WHERE game_key='minecraft' AND visible=0")
+        _prune_mod_saves(user["id"], version, world)
+
+    row = query_one("SELECT * FROM cloud_saves WHERE id = ?", (sid,))
+    return {"ok": True, "save": _item(row, user["nickname"] or user["username"]),
+            "snapshotId": snap_id}
+
+
 @router.get("/list")
 def list_saves(game: str = "pvz", request: Request = None,
                authorization: Optional[str] = Header(default=None)):
@@ -400,6 +739,20 @@ def download(id: int, exp: int = 0, sig: str = "", request: Request = None,
             raise HTTPException(status_code=401, detail="未登录")
         if not _can_access_save(row, user):
             raise HTTPException(status_code=403, detail="无权下载该存档")
+
+    if (_rget(row, "storage", "zip") or "zip") == "cas":
+        snapshot_id = int(_rget(row, "snapshot_id", 0) or 0)
+        snapshot = query_one("SELECT * FROM cloud_save_snapshots WHERE id=?", (snapshot_id,))
+        if not snapshot:
+            raise HTTPException(status_code=404, detail="存档快照已丢失")
+        try:
+            temp = _build_zip_from_snapshot(snapshot)
+        except Exception:
+            raise HTTPException(status_code=500, detail="合成存档失败")
+        return FileResponse(
+            str(temp), media_type="application/zip", filename=_safe_zip_name(row),
+            background=BackgroundTask(lambda path=temp: pathlib.Path(path).unlink(missing_ok=True)),
+        )
 
     p = pathlib.Path(row["file_path"])
     if not p.exists():
@@ -487,11 +840,7 @@ def admin_delete(payload: dict = Body(...), admin: dict = Depends(require_admin)
         row = query_one("SELECT * FROM cloud_saves WHERE id = ?", (sid,))
         if not row:
             continue
-        try:
-            pathlib.Path(row["file_path"]).unlink(missing_ok=True)
-        except Exception:
-            pass
-        execute("DELETE FROM cloud_saves WHERE id = ?", (sid,))
+        _delete_save_row(row)
         removed += 1
     if removed:
         execute("INSERT INTO logs (user_id, username, action, detail, ip_address, created_at) "
@@ -510,10 +859,6 @@ def delete(payload: dict = Body(...), user: dict = Depends(get_current_user)):
         row = query_one("SELECT * FROM cloud_saves WHERE id = ?", (sid,))
         if not row or row["user_id"] != user["id"]:
             continue
-        try:
-            pathlib.Path(row["file_path"]).unlink(missing_ok=True)
-        except Exception:
-            pass
-        execute("DELETE FROM cloud_saves WHERE id = ?", (sid,))
+        _delete_save_row(row)
         removed += 1
     return {"ok": True, "removed": removed}

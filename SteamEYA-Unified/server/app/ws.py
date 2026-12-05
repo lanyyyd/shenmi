@@ -16,6 +16,7 @@ from . import levelcore as LV
 from . import push
 from . import security
 from .db import execute, query_one
+from .deps import user_from_jwt
 from .hub import hub
 
 router = APIRouter()
@@ -32,11 +33,10 @@ def _resolve(ws: WebSocket):
                 return dict(u), sess["device_id"]
     jwt = ws.query_params.get("jwt")
     if jwt:
-        payload = security.decode_access_token(jwt)
-        if payload:
-            u = query_one("SELECT * FROM users WHERE id = ?", (int(payload["sub"]),))
-            if u and u["is_active"]:
-                return dict(u), (device_id or "client")
+        # 令牌版本校验在 deps.user_from_jwt 里：改过密码的旧 JWT 会被拒绝
+        u = user_from_jwt(security.decode_access_token(jwt))
+        if u:
+            return dict(u), (device_id or "client")
     return None, None
 
 

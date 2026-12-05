@@ -25,7 +25,7 @@ from .. import media
 from .. import security
 from ..config import (AVATAR_DIR, MAX_AVATAR, MAX_STICKER, MAX_UPLOAD, STICKER_DIR, UPLOAD_DIR)
 from ..db import execute, execute_update, query_all, query_one
-from ..deps import resolve_user, user_public
+from ..deps import resolve_user, user_from_jwt, user_public
 from ..hub import hub
 
 router = APIRouter(prefix="/api", tags=["chat"])
@@ -259,8 +259,8 @@ def autologin(request: Request, jwt: str = "", redirect: str = "/"):
     payload = security.decode_access_token(jwt) if jwt else None
     if not payload:
         return _err("无效的令牌", 401)
-    u = query_one("SELECT * FROM users WHERE id = ?", (int(payload["sub"]),))
-    if not u or not u["is_active"]:
+    u = user_from_jwt(payload)
+    if not u:
         return _err("用户不存在或已禁用", 401)
     response = RedirectResponse(url=redirect or "/")
     _issue_session(response, u["id"], "webview", request)
@@ -289,9 +289,12 @@ def profile(request: Request, payload: dict = Body(...), authorization: Optional
             return _err("原密码错误")
         if len(str(payload["newPassword"])) < 6:
             return _err("新密码至少 6 位")
-        execute("UPDATE users SET password_hash = ? WHERE id = ?", (security.hash_password(str(payload["newPassword"])), u["id"]))
+        # 改密码 → token_version +1：所有旧 JWT 立即失效；再清掉全部会话并踢下线
+        execute("UPDATE users SET password_hash = ?, token_version = COALESCE(token_version, 0) + 1 "
+                "WHERE id = ?", (security.hash_password(str(payload["newPassword"])), u["id"]))
         execute("DELETE FROM sessions WHERE user_id = ?", (u["id"],))
-        return {"ok": True, "msg": "密码已修改，请重新登录"}
+        hub.kick_user_threadsafe(u["id"])
+        return {"ok": True, "msg": "密码已修改，所有设备需重新登录"}
     return _err("缺少参数")
 
 
@@ -430,7 +433,7 @@ def users(request: Request, authorization: Optional[str] = Header(default=None))
 
 @router.get("/history")
 def history(request: Request, room: str = "group", limit: int = 500, before: int = 0,
-            authorization: Optional[str] = Header(default=None)):
+            before_ts: int = 0, authorization: Optional[str] = Header(default=None)):
     u = _me(None, request, authorization)
     if not u:
         return _err("请先登录", 401)
@@ -440,11 +443,11 @@ def history(request: Request, room: str = "group", limit: int = 500, before: int
             "COALESCE(w.avatar,'') AS from_avatar, COALESCE(e.exp, 0) AS from_exp "
             "FROM messages m LEFT JOIN users w ON w.id = m.from_id "
             "LEFT JOIN user_exp e ON e.user_id = m.from_id ")
+    # 按「真实发送时间」排序：离线补传的消息入库晚、id 大，但发送时间可能更早。
+    # 分页游标用 (created_at, id) 组合，老客户端只传 before=id 时仍按 id 兜底。
+    order = "ORDER BY m.created_at DESC, m.id DESC"
     if room == "group":
-        if before:
-            rows = query_all(base + "WHERE m.room='group' AND m.id < ? ORDER BY m.id DESC LIMIT ?", (before, limit))
-        else:
-            rows = query_all(base + "WHERE m.room='group' ORDER BY m.id DESC LIMIT ?", (limit,))
+        cond, args = "WHERE m.room='group'", ()
     else:
         m = re.match(r"^pm:(\d+):(\d+)$", room)
         if not m:
@@ -452,10 +455,14 @@ def history(request: Request, room: str = "group", limit: int = 500, before: int
         a, b = int(m.group(1)), int(m.group(2))
         if u["id"] not in (a, b):
             return _err("无权查看该会话", 403)
-        if before:
-            rows = query_all(base + "WHERE m.room=? AND m.id < ? ORDER BY m.id DESC LIMIT ?", (room, before, limit))
-        else:
-            rows = query_all(base + "WHERE m.room=? ORDER BY m.id DESC LIMIT ?", (room, limit))
+        cond, args = "WHERE m.room=?", (room,)
+    if before_ts:
+        cond += " AND (m.created_at < ? OR (m.created_at = ? AND m.id < ?))"
+        args = args + (before_ts, before_ts, before or 9223372036854775807)
+    elif before:
+        cond += " AND m.id < ?"
+        args = args + (before,)
+    rows = query_all(base + cond + " " + order + " LIMIT ?", args + (limit,))
     lst = [CL.shape_msg(r, u) for r in reversed(rows)]
     _attach_redpackets(lst, u["id"])
     return {"ok": True, "messages": lst, "hasMore": len(rows) == limit}
@@ -478,13 +485,17 @@ async def read(request: Request, payload: dict = Body(...), authorization: Optio
     room = str(payload.get("room") or "")
     if not room:
         return _err("缺少房间")
-    max_row = query_one("SELECT COALESCE(MAX(id),0) AS m FROM messages WHERE room = ?", (room,))
+    max_row = query_one("SELECT COALESCE(MAX(id),0) AS m, COALESCE(MAX(created_at),0) AS ts "
+                        "FROM messages WHERE room = ?", (room,))
     max_id = max_row["m"]
-    execute("INSERT INTO read_state (user_id, room, last_read_id, updated_at) VALUES (?,?,?,?) "
-            "ON CONFLICT(user_id, room) DO UPDATE SET last_read_id=excluded.last_read_id, updated_at=excluded.updated_at",
-            (u["id"], room, max_id, _now()))
-    await hub.broadcast_read(u, room, max_id)
-    return {"ok": True, "lastReadId": max_id, "unread": CL.unread_for(u["id"]), "mentionGroup": CL.mention_for(u["id"])}
+    max_ts = max_row["ts"]
+    execute("INSERT INTO read_state (user_id, room, last_read_id, last_read_at, updated_at) VALUES (?,?,?,?,?) "
+            "ON CONFLICT(user_id, room) DO UPDATE SET last_read_id=excluded.last_read_id, "
+            "last_read_at=excluded.last_read_at, updated_at=excluded.updated_at",
+            (u["id"], room, max_id, max_ts, _now()))
+    await hub.broadcast_read(u, room, max_id, max_ts)
+    return {"ok": True, "lastReadId": max_id, "lastReadAt": max_ts,
+            "unread": CL.unread_for(u["id"]), "mentionGroup": CL.mention_for(u["id"])}
 
 
 @router.get("/read-state")
@@ -493,10 +504,12 @@ def read_state(request: Request, room: str = "", authorization: Optional[str] = 
     if not u:
         return _err("请先登录", 401)
     rows = query_all(
-        "SELECT r.user_id, r.last_read_id, r.updated_at, COALESCE(NULLIF(w.nickname,''), w.username) AS username "
+        "SELECT r.user_id, r.last_read_id, r.last_read_at, r.updated_at, "
+        "COALESCE(NULLIF(w.nickname,''), w.username) AS username "
         "FROM read_state r JOIN users w ON w.id = r.user_id WHERE r.room = ?", (room,))
     return {"ok": True, "states": [{"userId": r["user_id"], "username": r["username"],
-                                    "lastReadId": r["last_read_id"], "updatedAt": r["updated_at"]} for r in rows]}
+                                    "lastReadId": r["last_read_id"], "lastReadAt": r["last_read_at"],
+                                    "updatedAt": r["updated_at"]} for r in rows]}
 
 
 # ---------------- 搜索 ----------------

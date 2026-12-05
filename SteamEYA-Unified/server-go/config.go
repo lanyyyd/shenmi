@@ -36,7 +36,7 @@ func findBaseDir() string {
 	if err == nil {
 		dir := filepath.Dir(exe)
 		for i := 0; i < 4; i++ {
-			if fileExists(filepath.Join(dir, "web")) {
+			if dirExists(filepath.Join(dir, "web")) {
 				return dir
 			}
 			dir = filepath.Dir(dir)
@@ -44,10 +44,10 @@ func findBaseDir() string {
 	}
 	if wd, err := os.Getwd(); err == nil {
 		for i := 0; i < 4; i++ {
-			if fileExists(filepath.Join(wd, "web")) {
+			if dirExists(filepath.Join(wd, "web")) {
 				return wd
 			}
-			if fileExists(filepath.Join(wd, "..", "web")) {
+			if dirExists(filepath.Join(wd, "..", "web")) {
 				return filepath.Clean(filepath.Join(wd, ".."))
 			}
 			wd = filepath.Dir(wd)
@@ -60,6 +60,11 @@ func findBaseDir() string {
 func fileExists(p string) bool {
 	st, err := os.Stat(p)
 	return err == nil && !st.IsDir()
+}
+
+func dirExists(p string) bool {
+	st, err := os.Stat(p)
+	return err == nil && st.IsDir()
 }
 
 func loadConfig() *Config {

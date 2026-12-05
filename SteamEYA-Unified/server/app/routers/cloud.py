@@ -11,6 +11,7 @@ import random
 import time
 import uuid
 from datetime import datetime
+from email.utils import parsedate_to_datetime
 
 import requests
 from fastapi import APIRouter, Body, Depends, HTTPException, Request
@@ -34,6 +35,18 @@ GAMES = {
 }
 
 BILI_NAV_API = "https://api.bilibili.com/x/web-interface/nav"
+# 抖音网页登录态探测。大部分 aweme 接口需要 a_bogus/msToken 浏览器签名，
+# 服务端算不出来；webcast/user/me 是少数只认 Cookie 的接口，未登录固定 20003。
+DOUYIN_WEBCAST_ME_API = "https://www.douyin.com/webcast/user/me/"
+DOUYIN_PROFILE_SELF_API = "https://www.douyin.com/aweme/v1/web/user/profile/self/"
+DOUYIN_PROBE_PARAMS = {
+    "device_platform": "webapp", "aid": "6383", "channel": "channel_pc_web",
+    "pc_client_type": "1", "version_code": "170400", "version_name": "17.4.0",
+    "cookie_enabled": "true", "platform": "PC",
+}
+# webcast/user/me 返回 20003 时是否直接判定失效。
+# 若实测发现有效账号也被判失效（接口开始强制校验浏览器签名），改成 False 即降级为「无法判定」。
+DOUYIN_TRUST_WEBCAST_NEGATIVE = True
 WANMEI_LOGIN_API = "https://id.wanmei.com/cloud/game/login"
 WANMEI_INITCONFIG_API = "https://id.wanmei.com/cloud/game/initConfig"
 WANMEI_USERINFO_API = "https://id.wanmei.com/cloud/game/getUserInfo"
@@ -398,13 +411,107 @@ def _check_wanmei_valid(cookie_str: str) -> dict:
     return {"valid": None, "msg": fail_msg or "无法确定登录态"}
 
 
+def _is_douyin_game(game: str) -> bool:
+    """按 cloud_games 里的名称/地址识别抖音，避免把所有自定义游戏都套上抖音逻辑。"""
+    row = query_one("SELECT name, url FROM cloud_games WHERE game_key=?", (game,))
+    if not row:
+        return False
+    text = f"{row['name'] or ''} {row['url'] or ''}".lower()
+    return "douyin" in text or "抖音" in text
+
+
+def _douyin_expiry(cmap: dict) -> tuple[int, str]:
+    """从 sid_guard 解析登录凭证到期时间（秒级时间戳, 文本）。
+
+    sid_guard 形如 `hash|创建时间戳|有效秒数|到期字符串`。第 4 段能解析时以它为准，
+    否则用「创建时间 + 有效秒数」兜底；解析不了就返回 0，表示不做过期判断。
+    """
+    parts = str(cmap.get("sid_guard") or "").split("|")
+    if len(parts) < 3:
+        return 0, ""
+    try:
+        expires_at = int(parts[1]) + int(float(parts[2]))
+    except (TypeError, ValueError, OverflowError):
+        return 0, ""
+    if len(parts) >= 4:
+        try:
+            dt = parsedate_to_datetime(parts[3].replace("+", " "))
+            if dt is not None:
+                expires_at = int(dt.timestamp())
+        except (TypeError, ValueError, OverflowError):
+            pass
+    if expires_at <= 0:
+        return 0, ""
+    try:
+        text = datetime.fromtimestamp(expires_at).strftime("%Y-%m-%d %H:%M")
+    except (OverflowError, OSError, ValueError):
+        return 0, ""
+    return expires_at, text
+
+
+def _douyin_probe(cookie_str: str) -> dict:
+    """在线探测抖音登录态。
+
+    返回 state=True 明确有效 / False 明确未登录 / None 无法判断。
+    只把 webcast/user/me 的 20003「User doesn't login」当作未登录证据；
+    profile/self 返回 status_code=8 时可能是缺签名，不当作失效。
+    """
+    headers = {
+        "Cookie": cookie_str, "User-Agent": UA, "Referer": "https://www.douyin.com/",
+        "Accept": "application/json, text/plain, */*",
+    }
+    for url, kind in ((DOUYIN_WEBCAST_ME_API, "webcast"), (DOUYIN_PROFILE_SELF_API, "profile")):
+        try:
+            data = requests.get(url, params=DOUYIN_PROBE_PARAMS, headers=headers, timeout=8).json()
+        except Exception as e:
+            log.debug("抖音登录态探测失败（%s）：%s", kind, e)
+            continue
+        code = data.get("status_code")
+        if code == 0:
+            user = data.get("user") or (data.get("data") or {}).get("user") or {}
+            return {"state": True, "endpoint": kind, "nickname": str(user.get("nickname") or "")}
+        if kind == "webcast" and code == 20003:
+            return {"state": False, "endpoint": kind, "msg": "抖音返回未登录"}
+    return {"state": None}
+
+
+def _check_douyin_valid(cmap: dict) -> dict:
+    """抖音（自定义游戏）登录态检测：本地过期时间 + 在线 Cookie 探测。"""
+    if not (cmap.get("sessionid") or cmap.get("sessionid_ss")):
+        return {"valid": False, "msg": "Cookie 中缺少 sessionid，未登录"}
+    expires_at, expires_text = _douyin_expiry(cmap)
+    if expires_at and int(time.time()) >= expires_at:
+        return {"valid": False, "msg": f"登录凭证已于 {expires_text} 过期，请重新抓取",
+                "expires_at": expires_at, "expires_text": expires_text}
+
+    cookie_str = "; ".join(f"{k}={v}" for k, v in cmap.items())
+    probe = _douyin_probe(cookie_str)
+    extra = f"（凭证有效期至 {expires_text}）" if expires_text else ""
+    if probe.get("state") is True:
+        return {"valid": True, "msg": f"Cookie 有效{extra}", "nickname": probe.get("nickname", ""),
+                "game_uid": "", "expires_at": expires_at, "expires_text": expires_text}
+    if probe.get("state") is False:
+        if not DOUYIN_TRUST_WEBCAST_NEGATIVE:
+            return {"valid": None, "expires_at": expires_at, "expires_text": expires_text,
+                    "msg": "抖音返回未登录，但服务端无法确认是否由缺少浏览器签名导致，请重新抓取后再检测"}
+        if not cmap.get("ttwid"):
+            return {"valid": None, "expires_at": expires_at, "expires_text": expires_text,
+                    "msg": "抖音返回未登录，但 Cookie 缺少 ttwid，服务端无法确认，请重新抓取后再检测"}
+        return {"valid": False, "expires_at": expires_at, "expires_text": expires_text,
+                "msg": f"抖音返回未登录，登录凭证已失效或被吊销，请重新抓取{extra}"}
+    return {"valid": None, "expires_at": expires_at, "expires_text": expires_text,
+            "msg": f"抖音接口需要浏览器签名，服务端无法在线确认登录态{extra}；上号若仍无登录态请重新抓取"}
+
+
 def check_cookie_valid(cookies: list, game: str, combo_token: str = "") -> dict:
     cfg = GAMES.get(game)
     cmap = {c.get("name"): c.get("value") for c in cookies if c.get("name")}
     if not cmap:
         return {"valid": None, "msg": "Cookie 为空"}
     if cfg is None:
-        # 用户自定义游戏：没有对应的官方接口可查，只要 cookie 抓到了就当作可用。
+        # 用户自定义游戏：抖音有专用探测接口；其余没有官方接口可查，只要 cookie 抓到了就当作可用。
+        if _is_douyin_game(game):
+            return _check_douyin_valid(cmap)
         return {"valid": True, "msg": "自定义游戏不做有效性校验", "nickname": "", "game_uid": ""}
     cookie_str = "; ".join(f"{k}={v}" for k, v in cmap.items())
     # 兼容只在 Cookie 里带了云游戏凭证的情况（部分 WebView / 粘贴来源会这样）
@@ -538,6 +645,8 @@ def upload(payload: dict = Body(...), user: dict = Depends(get_current_user)):
     game_uid = str(result.get("game_uid") or "").strip()[:64]
     blob = security.encrypt_blob(cookies)
     now = security.now_s()
+    # 有效 / 失效 / 未判定（如抖音缺签名、网络失败）三态入库，未判定存 NULL 而不是 0。
+    valid_val = 1 if result.get("valid") is True else (0 if result.get("valid") is False else None)
     execute(
         "INSERT INTO cloud_cookies (user_id, game, game_uid, data, combo_token, updated_at, "
         "valid, checked_at, nickname, free_duration, paid_duration, total_duration) "
@@ -550,7 +659,7 @@ def upload(payload: dict = Body(...), user: dict = Depends(get_current_user)):
         "free_duration=excluded.free_duration, paid_duration=excluded.paid_duration, "
         "total_duration=excluded.total_duration",
         (user["id"], game, game_uid, blob, combo_token, now,
-         1 if result.get("valid") else 0, now, result.get("nickname", ""),
+         valid_val, now, result.get("nickname", ""),
          result.get("free_duration"), result.get("paid_duration"), result.get("total_duration")),
     )
     # 自定义游戏：首个成功上传的人让它对所有人可见，其他人就不用再自己建一遍。
@@ -640,6 +749,27 @@ def internal_relay(request: Request, payload: dict = Body(...)):
     return {"ok": True, "userId": user["id"], "username": user["username"], "uid": game_uid}
 
 
+def _normalize_cookie_domains(cookies: list) -> list:
+    """把「顶级域名」形式的 Cookie 补成 .domain 的域名 Cookie。
+
+    自定义游戏（抖音等）常常是直接抓 https://douyin.com 的 apex 域名，而站点实际在
+    www.douyin.com；客户端按域注入时这类主机级 Cookie 带不到 www 上，表现就是
+    「Cookie 都在，但没有登录态」。补成 .douyin.com 后 apex 与 www 都能命中。
+    """
+    out = []
+    for c in cookies or []:
+        if not isinstance(c, dict):
+            continue
+        item = dict(c)
+        domain = str(item.get("domain") or "").strip()
+        if domain and not domain.startswith(".") and len(domain.split(".")) == 2:
+            item["domain"] = "." + domain
+        if not item.get("path"):
+            item["path"] = "/"
+        out.append(item)
+    return out
+
+
 @router.get("/download")
 def download(request: Request, game: str = "genshin", uid: str = "", owner: int = 0,
              user: dict = Depends(get_current_user)):
@@ -654,15 +784,20 @@ def download(request: Request, game: str = "genshin", uid: str = "", owner: int 
     """
     owner_id = int(owner or user["id"])
     if owner_id != user["id"]:
-        if not uid:
-            raise HTTPException(400, "分享账号必须指定 UID")
-        shared = query_one(
-            "SELECT 1 FROM cloud_shares WHERE owner_id=? AND target_id=? AND game=? AND game_uid=?",
-            (owner_id, user["id"], game, uid),
-        )
-        if not shared:
+        # 分享账号只能取「确实分享给我」的那一条。自定义游戏（抖音/taptap…）没有 UID，
+        # 客户端传空 uid，这里按 cloud_shares 关联取，别再用「必须指定 UID」挡掉。
+        sql = ("SELECT c.data, c.combo_token, c.updated_at, c.game_uid FROM cloud_cookies c "
+               "JOIN cloud_shares s ON s.owner_id=c.user_id AND s.game=c.game "
+               "AND s.game_uid=c.game_uid "
+               "WHERE c.user_id=? AND c.game=? AND s.target_id=?")
+        args = [owner_id, game, user["id"]]
+        if uid:
+            sql += " AND c.game_uid=?"
+            args.append(uid)
+        row = query_one(sql + " ORDER BY c.updated_at DESC, c.id DESC LIMIT 1", tuple(args))
+        if not row:
             raise HTTPException(403, "该账号未分享给你")
-    if uid:
+    elif uid:
         row = query_one("SELECT data, combo_token, updated_at, game_uid "
                         "FROM cloud_cookies WHERE user_id=? AND game=? AND game_uid=?",
                         (owner_id, game, uid))
@@ -673,7 +808,7 @@ def download(request: Request, game: str = "genshin", uid: str = "", owner: int 
     if not row:
         raise HTTPException(404, "该账号尚未上传该游戏的 Cookie")
     try:
-        cookies = security.decrypt_blob(row["data"])
+        cookies = _normalize_cookie_domains(security.decrypt_blob(row["data"]))
     except Exception:
         raise HTTPException(500, "数据解密失败")
     _record_cloud_login(user["id"], game, _client_ip(request), row["game_uid"] or uid)
@@ -708,7 +843,13 @@ def delete_my(game: str = "genshin", uid: str = "", user: dict = Depends(get_cur
 
 # ---------------- 云账号分享 ----------------
 def _owned_account(user_id: int, game: str, uid: str):
+    """确认该账号属于本人。自定义游戏（抖音/taptap…）没有 UID，用 game_uid='' 那条。"""
     if not uid:
+        row = query_one(
+            "SELECT id FROM cloud_cookies WHERE user_id=? AND game=? "
+            "AND (game_uid='' OR game_uid IS NULL)", (user_id, game))
+        if row:
+            return row
         raise HTTPException(400, "缺少 UID")
     return query_one("SELECT id FROM cloud_cookies WHERE user_id=? AND game=? AND game_uid=?",
                      (user_id, game, uid))

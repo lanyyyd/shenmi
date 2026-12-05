@@ -808,7 +808,7 @@ html[data-theme="light"] body::before{
 }
 .sidebar,.chat,.login-card,.profile-card,.search-card,.note-card,.ctx-menu,.na{
   background-image:var(--lg-gloss),linear-gradient(var(--lg-tint),var(--lg-tint));
-  transition:box-shadow .3s ease,background-color .3s ease;
+  transition:box-shadow .3s ease,background-color .3s ease,transform .3s ease;
 }
 .sidebar,.chat{
   box-shadow:

@@ -36,7 +36,11 @@ def _create_user(username: str, password: str, nickname: str, email: str, ip: st
 
 
 def _login_result(u) -> dict:
-    token = security.create_access_token(u["id"], u["username"], bool(u["is_admin"]))
+    try:
+        ver = int(u["token_version"] or 0)
+    except Exception:
+        ver = 0
+    token = security.create_access_token(u["id"], u["username"], bool(u["is_admin"]), ver=ver)
     return {"access_token": token, "token_type": "bearer", "user": user_public(u)}
 
 

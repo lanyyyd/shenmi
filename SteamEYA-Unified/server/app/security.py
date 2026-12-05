@@ -92,7 +92,7 @@ def _b64url_decode(s: str) -> bytes:
 
 
 def create_access_token(user_id: int, username: str, is_admin: bool,
-                        expire_minutes: int = 60 * 24 * 7) -> str:
+                        expire_minutes: int = 60 * 24 * 7, ver: int = 0) -> str:
     header = {"alg": ALGORITHM, "typ": "JWT"}
     payload = {
         "sub": str(user_id),
@@ -100,6 +100,8 @@ def create_access_token(user_id: int, username: str, is_admin: bool,
         "is_admin": bool(is_admin),
         "iat": now_s(),
         "exp": now_s() + expire_minutes * 60,
+        # ver：账号当前的 token_version。改密码会让它 +1，旧令牌随即失效。
+        "ver": int(ver or 0),
     }
     seg = f"{_b64url(json.dumps(header, separators=(',', ':')).encode())}." \
           f"{_b64url(json.dumps(payload, separators=(',', ':')).encode())}"

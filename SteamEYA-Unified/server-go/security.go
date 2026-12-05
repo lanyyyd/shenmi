@@ -80,6 +80,7 @@ type tokenPayload struct {
 	Sub      string `json:"sub"`
 	Username string `json:"username"`
 	IsAdmin  bool   `json:"is_admin"`
+	Ver      int64  `json:"ver"`
 	Iat      int64  `json:"iat"`
 	Exp      int64  `json:"exp"`
 }
@@ -88,13 +89,13 @@ var jwtSecret string
 
 func b64url(b []byte) string { return base64.RawURLEncoding.EncodeToString(b) }
 
-func createAccessToken(userID int64, username string, isAdmin bool, expireMinutes int) string {
+func createAccessToken(userID int64, username string, isAdmin bool, ver int64, expireMinutes int) string {
 	if expireMinutes <= 0 {
 		expireMinutes = 60 * 24 * 7
 	}
 	header := `{"alg":"HS256","typ":"JWT"}`
 	payload, _ := json.Marshal(tokenPayload{
-		Sub: fmt.Sprint(userID), Username: username, IsAdmin: isAdmin,
+		Sub: fmt.Sprint(userID), Username: username, IsAdmin: isAdmin, Ver: ver,
 		Iat: nowS(), Exp: nowS() + int64(expireMinutes)*60,
 	})
 	seg := b64url([]byte(header)) + "." + b64url(payload)

@@ -138,10 +138,11 @@ async def broadcast_chat(payload: dict) -> None:
 
 
 def unread_for(user_id: int) -> dict:
+    # 未读按「发送时间」比较：离线补传的消息 id 更小但时间更新，按 id 会永远算已读。
     rows = query_all(
         "SELECT m.room AS room, COUNT(*) AS c FROM messages m "
         "LEFT JOIN read_state r ON r.user_id = ? AND r.room = m.room "
-        "WHERE m.from_id != ? AND m.id > COALESCE(r.last_read_id, 0) GROUP BY m.room",
+        "WHERE m.from_id != ? AND m.created_at > COALESCE(r.last_read_at, 0) GROUP BY m.room",
         (user_id, user_id),
     )
     out: dict[str, int] = {}
@@ -159,7 +160,7 @@ def mention_for(user_id: int) -> bool:
     row = query_one(
         "SELECT COUNT(*) AS c FROM messages m "
         "LEFT JOIN read_state r ON r.user_id = ? AND r.room = m.room "
-        "WHERE m.room = 'group' AND m.from_id != ? AND m.id > COALESCE(r.last_read_id, 0) "
+        "WHERE m.room = 'group' AND m.from_id != ? AND m.created_at > COALESCE(r.last_read_at, 0) "
         "AND (m.mentions LIKE ? OR m.mentions LIKE '%,all,%')",
         (user_id, user_id, f"%,{user_id},%"),
     )

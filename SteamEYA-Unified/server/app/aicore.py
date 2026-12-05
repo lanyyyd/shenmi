@@ -250,6 +250,10 @@ def _call_model_stream(messages: list[dict]):
 # ---------------------------------------------------------------- 上下文
 # 单次最多带多少条历史消息（后台 max_context 可调，上限按此值钳制）
 MAX_HISTORY_MESSAGES = 200
+# 图片/文件只在最近这几条消息里进上下文：群里翻到旧的大图会把请求撑到几 MB，
+# 模型网关直接回 502。文本不受此限制，仍按 max_context 全量带。
+MEDIA_CONTEXT_MESSAGES = 10
+MEDIA_TYPES = ("image", "file", "video")
 # 单次请求最多真正附带多少张图片（更早的图片退化为文字占位，避免撑爆上下文）
 MAX_IMAGES_IN_CONTEXT = 4
 MAX_IMAGE_BYTES = 8 * 1024 * 1024
@@ -286,13 +290,17 @@ def _hist_messages(room: str, limit: int, is_group: bool) -> list[dict]:
     out: list[dict] = []
     aid = ai_user_id()
     rows = _recent(room, limit)
+    # 只有最近 MEDIA_CONTEXT_MESSAGES 条里的图片/文件才进上下文，更早的直接跳过
+    media_ids = {r["id"] for r in rows[-MEDIA_CONTEXT_MESSAGES:]}
     # 只把最近几张图片真正发给模型；更早的图片仍用文字占位
     image_ids = set()
     for r in reversed(rows):
-        if r["type"] == "image" and len(image_ids) < MAX_IMAGES_IN_CONTEXT:
+        if r["type"] == "image" and r["id"] in media_ids and len(image_ids) < MAX_IMAGES_IN_CONTEXT:
             image_ids.add(r["id"])
     image_chars = 0
     for r in rows:
+        if r["type"] in MEDIA_TYPES and r["id"] not in media_ids:
+            continue
         is_ai = r["from_id"] == aid
         prefix = f"{r['from_name']}: " if (is_group and not is_ai) else ""
         if r["type"] == "image" and r["id"] in image_ids:

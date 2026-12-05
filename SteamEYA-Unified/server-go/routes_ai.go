@@ -32,6 +32,8 @@ var aiConfigDefaults = map[string]any{
 	"active_speak":       false,
 	"active_gap_sec":     600,
 	"active_daily_limit": 20,
+	"quiet_start":        "",
+	"quiet_end":          "",
 	"max_context":        20,
 	"max_tokens":         700,
 	"temperature":        0.8,

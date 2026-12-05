@@ -278,7 +278,9 @@ func registerAdminRoutes(a *App) {
 			fail(w, 404, "用户不存在")
 			return
 		}
-		execUpdate("UPDATE users SET password_hash = ? WHERE id = ?", hashPassword(password), userID)
+		// 重置密码同样让 token_version +1，旧 JWT 立即作废
+		execUpdate("UPDATE users SET password_hash = ?, token_version = COALESCE(token_version, 0) + 1 WHERE id = ?",
+			hashPassword(password), userID)
 		execUpdate("DELETE FROM sessions WHERE user_id = ?", userID)
 		okJSON(w, map[string]any{"ok": true})
 	})

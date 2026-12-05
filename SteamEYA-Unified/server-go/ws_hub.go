@@ -160,9 +160,9 @@ func (h *Hub) broadcastOnline() {
 		"onlineUsers": snap["onlineUsers"], "onlineDevices": snap["onlineDevices"]}, "")
 }
 
-func (h *Hub) broadcastRead(u User, room string, lastReadID int64) {
+func (h *Hub) broadcastRead(u User, room string, lastReadID, lastReadAt int64) {
 	payload := map[string]any{"type": "read", "room": room, "userId": asInt(u["id"]),
-		"username": displayNameOf(u), "lastReadId": lastReadID}
+		"username": displayNameOf(u), "lastReadId": lastReadID, "lastReadAt": lastReadAt}
 	if room == "group" {
 		h.broadcastAll(payload, "")
 		return

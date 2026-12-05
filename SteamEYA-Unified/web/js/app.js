@@ -61,7 +61,7 @@ let currentRoom = 'group';
 let currentPeer = null;
 let unread = {};             // { group: 3, 'pm:1:2': 1 }
 let readState = {};          // { userId: { username, lastReadId } } —— 当前房间的已读状态
-let oldestId = null, hasMore = false, loadingMore = false, autoStick = true;
+let oldestId = null, oldestTs = 0, hasMore = false, loadingMore = false, autoStick = true;
 let reconnectTimer = null, pingTimer = null;
 const aiStreams = new Map();                  // 流式回复临时气泡：streamId -> { el, text }
 let mentionGroup = false;                    // 群聊是否有未读的 @我
@@ -865,7 +865,7 @@ function connectWS() {
     let m; try { m = JSON.parse(ev.data); } catch (e) { return; }
     if (m.type === 'online') { onlineUsers = m.users || []; renderOnline(m); return; }
     if (m.type === 'read') {
-      readState[m.userId] = { username: m.username, lastReadId: m.lastReadId };
+      readState[m.userId] = { username: m.username, lastReadId: m.lastReadId, lastReadAt: m.lastReadAt || 0 };
       updateReadLabels();
       return;
     }
@@ -913,15 +913,18 @@ async function loadReadState(room) {
     const d = await r.json();
     if (!d.ok) return;
     readState = {};
-    (d.states || []).forEach(s => { readState[s.userId] = { username: s.username, lastReadId: s.lastReadId }; });
+    (d.states || []).forEach(s => { readState[s.userId] = { username: s.username, lastReadId: s.lastReadId, lastReadAt: s.lastReadAt || 0 }; });
     updateReadLabels();
   } catch (e) {}
 }
-/* 计算某条消息的已读文案（仅自己发的消息需要） */
-function readLabelFor(msgId) {
+/* 计算某条消息的已读文案（仅自己发的消息需要）
+   按发送时间比较：离线补传的消息 id 更小但时间更新，按 id 会误判已读 */
+function readLabelFor(msgId, msgTs) {
   if (!ME) return '';
+  const ts = Number(msgTs) || 0;
   const readers = Object.entries(readState)
-    .filter(([uid, v]) => Number(uid) !== ME.id && v.lastReadId >= msgId)
+    .filter(([uid, v]) => Number(uid) !== ME.id &&
+      (ts ? (Number(v.lastReadAt) || 0) >= ts : (v.lastReadId || 0) >= msgId))
     .map(([, v]) => v.username);
   if (!readers.length) return '';
   return currentRoom === 'group' ? '已读：' + readers.join('，') : '已读';
@@ -931,7 +934,7 @@ function updateReadLabels() {
   document.querySelectorAll('#msgs .msg.self').forEach(el => {
     const id = Number(el.dataset.id);
     const span = el.querySelector('.msg-read');
-    if (span) span.textContent = readLabelFor(id);
+    if (span) span.textContent = readLabelFor(id, Number(el.dataset.createdAt) || 0);
   });
 }
 
@@ -1189,8 +1192,11 @@ async function loadHistory(room, anchorId) {
     const box = $('msgs'); box.innerHTML = '';
     if (!list.length) box.innerHTML = `<div class="empty-tip">${room === 'group' ? '还没有消息，来说第一句吧 👋' : '还没有私聊记录'}</div>`;
     else list.forEach(m => box.appendChild(buildMsgEl(m)));
-    // 分页锚点仍按消息 id（最小 id），不能取排序后的第一条。
-    oldestId = list.reduce((min, m) => (min == null || m.id < min ? m.id : min), null);
+    // 分页游标按「最早一条」的 (发送时间, id) 取：服务端已按 createdAt 排序，
+    // 离线补传的消息 id 与时间不一致，只传 id 会翻页错乱。
+    const first = list[0];
+    oldestId = first ? first.id : null;
+    oldestTs = first ? (Number(first.createdAt) || 0) : 0;
     hasMore = !!d.hasMore;
     if (anchor) {
       autoStick = false;
@@ -1248,7 +1254,7 @@ async function loadMore() {
   tip.innerHTML = '<i></i><i></i><i></i><span>正在加载更早的消息…</span>';
   box.insertBefore(tip, box.firstChild);
   try {
-    const r = await fetch(`/api/history?room=${encodeURIComponent(currentRoom)}&before=${oldestId}&limit=${PAGE_SIZE}`);
+    const r = await fetch(`/api/history?room=${encodeURIComponent(currentRoom)}&before=${oldestId}&before_ts=${oldestTs}&limit=${PAGE_SIZE}`);
     const d = await r.json();
     // 锚点在插入前一刻取：请求期间用户还在滚的话，按他现在的视口算，别拉回旧位置
     const anchor = pickAnchor(box);
@@ -1264,7 +1270,11 @@ async function loadMore() {
         frag.appendChild(el);
       });
       box.insertBefore(frag, box.firstChild);
-      oldestId = Math.min(...d.messages.map(m => m.id));
+      // 游标换成这一页最早一条的 (发送时间, id)
+      const sorted = d.messages.slice().sort((a, b) =>
+        (Number(a.createdAt) || 0) - (Number(b.createdAt) || 0) || (a.id - b.id));
+      oldestId = sorted[0].id;
+      oldestTs = Number(sorted[0].createdAt) || 0;
       hasMore = !!d.hasMore;
       if (anchor) holdAnchor(box, anchor, frag);
     } else { hasMore = false; }

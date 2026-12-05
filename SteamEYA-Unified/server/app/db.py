@@ -862,6 +862,16 @@ def init_db() -> None:
     # users.last_ip：最近一次登录 IP，退出登录后仍保留，供后台「上次登录 IP」显示
     if "last_ip" not in ucols:
         execute("ALTER TABLE users ADD COLUMN last_ip TEXT DEFAULT ''")
+    # users.token_version：改密码时自增，旧 JWT 里的 ver 对不上就作废（强制所有会话重新登录）
+    if "token_version" not in ucols:
+        execute("ALTER TABLE users ADD COLUMN token_version INTEGER DEFAULT 0")
+    # read_state.last_read_at：已读游标改按「发送时间」比较。离线补传的消息 id 更小但时间更新，
+    # 只按 id 会把它们永远算成已读；老数据用 last_read_id 对应消息的 created_at 回填。
+    stcols = {r["name"] for r in query_all("PRAGMA table_info(read_state)")}
+    if stcols and "last_read_at" not in stcols:
+        execute("ALTER TABLE read_state ADD COLUMN last_read_at INTEGER DEFAULT 0")
+        execute("UPDATE read_state SET last_read_at = COALESCE("
+                "(SELECT created_at FROM messages WHERE messages.id = read_state.last_read_id), 0)")
     # eat_reviews.images：多图（JSON 数组）
     rcols = {r["name"] for r in query_all("PRAGMA table_info(eat_reviews)")}
     if rcols and "images" not in rcols:

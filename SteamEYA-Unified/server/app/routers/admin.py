@@ -14,6 +14,7 @@ from fastapi import APIRouter, Body, Depends, HTTPException
 from .. import security
 from ..db import execute, execute_update, query_all, query_one
 from ..deps import require_admin
+from ..hub import hub
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
 
@@ -159,8 +160,11 @@ def reset_password(payload: dict = Body(...), admin: dict = Depends(require_admi
     if len(password) < 6:
         raise HTTPException(400, "密码至少 6 位")
     _target_user(user_id)
-    execute("UPDATE users SET password_hash = ? WHERE id = ?", (security.hash_password(password), user_id))
+    # 重置密码同样让 token_version +1：该账号所有旧 JWT 立即失效、会话清空并踢下线
+    execute("UPDATE users SET password_hash = ?, token_version = COALESCE(token_version, 0) + 1 "
+            "WHERE id = ?", (security.hash_password(password), user_id))
     execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+    hub.kick_user_threadsafe(user_id)
     return {"ok": True}
 
 

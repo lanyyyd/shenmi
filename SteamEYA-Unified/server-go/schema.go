@@ -15,7 +15,8 @@ CREATE TABLE IF NOT EXISTS users (
     created_at    INTEGER NOT NULL,
     last_login_at INTEGER,
     reg_ip        TEXT DEFAULT '',
-    last_ip       TEXT DEFAULT ''
+    last_ip       TEXT DEFAULT '',
+    token_version INTEGER DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS sessions (
     token      TEXT PRIMARY KEY,
@@ -147,6 +148,7 @@ CREATE TABLE IF NOT EXISTS read_state (
     user_id      INTEGER NOT NULL,
     room         TEXT NOT NULL,
     last_read_id INTEGER DEFAULT 0,
+    last_read_at INTEGER DEFAULT 0,
     updated_at   INTEGER NOT NULL,
     PRIMARY KEY (user_id, room)
 );

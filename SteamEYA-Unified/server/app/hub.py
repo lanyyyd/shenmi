@@ -86,6 +86,26 @@ class Hub:
             self.clients.pop(conn_id, None)
         execute("DELETE FROM online WHERE conn_id = ?", (conn_id,))
 
+    def kick_user_threadsafe(self, user_id: int) -> None:
+        """供同步线程调用：立刻断开某用户的全部连接（改密码后强制重新登录）。"""
+        loop = self.loop
+        if loop is None or loop.is_closed():
+            log.warning("踢下线跳过：事件循环不可用 user_id=%s", user_id)
+            return
+        try:
+            fut = asyncio.run_coroutine_threadsafe(self.kick_user(user_id), loop)
+        except Exception as e:
+            log.warning("踢下线失败 user_id=%s：%s", user_id, e)
+            return
+
+        def _done(f):
+            try:
+                f.result()
+            except Exception as e:      # 关闭连接/广播失败都要留痕，别静默吞掉
+                log.warning("踢下线异常 user_id=%s：%s", user_id, e)
+
+        fut.add_done_callback(_done)
+
     async def kick_user(self, user_id: int) -> None:
         targets = [cid for cid, c in self.clients.items() if c["user_id"] == user_id]
         for cid in targets:
@@ -155,10 +175,13 @@ class Hub:
     async def broadcast_online(self) -> None:
         await self.broadcast_all({"type": "online", **self.online_snapshot()})
 
-    async def broadcast_read(self, user: dict, room: str, last_read_id: int) -> None:
+    async def broadcast_read(self, user: dict, room: str, last_read_id: int,
+                             last_read_at: int = 0) -> None:
         payload = {
             "type": "read", "room": room, "userId": user["id"],
             "username": user["nickname"] or user["username"], "lastReadId": last_read_id,
+            # 已读游标同时给时间：离线补传的旧消息 id 更小，只有按时间才能正确判断已读
+            "lastReadAt": last_read_at,
         }
         if room == "group":
             await self.broadcast_all(payload)

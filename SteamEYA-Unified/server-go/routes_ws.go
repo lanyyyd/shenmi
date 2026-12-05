@@ -36,7 +36,8 @@ func wsResolve(a *App, r *http.Request) (User, string) {
 	if jwt := r.URL.Query().Get("jwt"); jwt != "" {
 		if p := decodeAccessToken(jwt); p != nil {
 			if uid := parseIntSafe(p.Sub); uid > 0 {
-				if u := a.loadUser(uid); u != nil && asBool(u["is_active"]) {
+				if u := a.loadUser(uid); u != nil && asBool(u["is_active"]) &&
+					asInt(u["token_version"]) == p.Ver {
 					if deviceID == "" {
 						deviceID = "client"
 					}
@@ -214,6 +215,8 @@ func registerWSRoutes(a *App) {
 			}
 			payload := chatInsertChat(a, asInt(me["id"]), msgType, content, file, toID, mentions, 0)
 			chatBroadcastChat(a, payload)
+			// 私聊发给小火人 / 群里 @ 小火人 → 异步流式回复
+			aiMaybeReply(a, asInt(me["id"]), toID, asStr(payload["room"]), mentions)
 
 			if toID == nil {
 				grantExpQuiet(asInt(me["id"]), "group_msg", "", "群聊发言")

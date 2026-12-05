@@ -29,7 +29,8 @@ func registerStatsRoutes(a *App) {
 			"messages":        count("SELECT COUNT(1) FROM messages WHERE created_at >= ?", dayStart),
 			"groupMessages":   count("SELECT COUNT(1) FROM messages WHERE created_at >= ? AND room = 'group'", dayStart),
 			"privateMessages": count("SELECT COUNT(1) FROM messages WHERE created_at >= ? AND room <> 'group'", dayStart),
-			"cloudLogins":     count("SELECT COUNT(1) FROM cloud_login_logs WHERE login_at >= ?", dayStart),
+			// cloud_login_logs.login_at 存的是秒，其余表是毫秒
+			"cloudLogins":     count("SELECT COUNT(1) FROM cloud_login_logs WHERE login_at >= ?", dayStart/1000),
 			"newUsers":        count("SELECT COUNT(1) FROM users WHERE created_at >= ?", dayStart),
 			"activeUsers":     count("SELECT COUNT(DISTINCT from_id) FROM messages WHERE created_at >= ?", dayStart),
 			"saveUploads":     count("SELECT COUNT(1) FROM cloud_saves WHERE created_at >= ?", dayStart),
@@ -62,7 +63,7 @@ func registerStatsRoutes(a *App) {
 			s, e := start.UnixMilli(), end.UnixMilli()
 			labels = append(labels, start.Format("01-02"))
 			msgSeries = append(msgSeries, count("SELECT COUNT(1) FROM messages WHERE created_at >= ? AND created_at < ?", s, e))
-			loginSeries = append(loginSeries, count("SELECT COUNT(1) FROM cloud_login_logs WHERE login_at >= ? AND login_at < ?", s, e))
+			loginSeries = append(loginSeries, count("SELECT COUNT(1) FROM cloud_login_logs WHERE login_at >= ? AND login_at < ?", s/1000, e/1000))
 			userSeries = append(userSeries, count("SELECT COUNT(1) FROM users WHERE created_at >= ? AND created_at < ?", s, e))
 			saveSeries = append(saveSeries, count("SELECT COUNT(1) FROM cloud_saves WHERE created_at >= ? AND created_at < ?", s, e))
 		}
@@ -109,7 +110,7 @@ func registerStatsRoutes(a *App) {
 			recentLogins = append(recentLogins, map[string]any{
 				"id":       asInt(row["id"]),
 				"game":     asStr(row["game"]),
-				"at":       asInt(row["login_at"]),
+				"at":       asInt(row["login_at"]) * 1000,
 				"ip":       asStr(row["client_ip"]),
 				"username": asStr(row["username"]),
 				"nickname": asStr(row["nickname"]),

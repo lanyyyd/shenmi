@@ -39,6 +39,7 @@ func newApp(cfg *Config) *App {
 	registerMiscRoutes(a)
 	registerStatsRoutes(a)
 	a.registerStatic()
+	startActiveSpeak(a)
 	return a
 }
 
@@ -96,7 +97,8 @@ func (a *App) resolveUser(r *http.Request) User {
 	if auth := r.Header.Get("Authorization"); strings.HasPrefix(strings.ToLower(auth), "bearer ") {
 		if p := decodeAccessToken(strings.TrimSpace(auth[7:])); p != nil {
 			if uid, err := strconv.ParseInt(p.Sub, 10, 64); err == nil {
-				if u := a.loadUser(uid); u != nil && asBool(u["is_active"]) {
+				if u := a.loadUser(uid); u != nil && asBool(u["is_active"]) &&
+					asInt(u["token_version"]) == p.Ver {
 					return u
 				}
 			}
@@ -200,7 +202,7 @@ func userPublic(u User) map[string]any {
 }
 
 func (a *App) loginResult(u User) map[string]any {
-	token := createAccessToken(asInt(u["id"]), asStr(u["username"]), asBool(u["is_admin"]), 0)
+	token := createAccessToken(asInt(u["id"]), asStr(u["username"]), asBool(u["is_admin"]), asInt(u["token_version"]), 0)
 	return map[string]any{
 		"access_token": token,
 		"token_type":   "bearer",
