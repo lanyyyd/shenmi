@@ -7,6 +7,7 @@
 
     <Grid x:Name="RootGrid" Background="{ThemeResource AuroraPageBackgroundBrush}">
         <StackPanel
+            x:Name="LoginCard"
             Width="380"
             HorizontalAlignment="Center"
             VerticalAlignment="Center"

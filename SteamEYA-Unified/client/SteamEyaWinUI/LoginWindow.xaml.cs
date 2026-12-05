@@ -19,6 +19,8 @@ public sealed partial class LoginWindow : Window
         InitializeComponent();
         Title = "茶π·次元口袋";
         UpdateTabVisuals();
+        PrepareEntrance();
+        RootGrid.Loaded += OnRootLoaded;
 
         // 登录窗口先于主窗口出现，这里也要按用户设置套一层主题，
         // 否则系统主题与所选主题不一致时，Aurora 文字/输入框会与底色对不上（白底白字）。
@@ -28,6 +30,47 @@ public sealed partial class LoginWindow : Window
         SessionState.Initialize();
         PrefillRemembered();
         _ = DetectNetworkAsync();
+    }
+
+    /// <summary>构造时先把卡片内容设为透明，避免窗口显示到首帧时闪一下再进入动画。</summary>
+    private void PrepareEntrance()
+    {
+        if (!Motion.AnimationsEnabled)
+        {
+            return;
+        }
+
+        foreach (var child in LoginCard.Children)
+        {
+            // 状态条由 InfoBar 自己控制显隐/过渡，不参与入场动画。
+            if (child is InfoBar)
+            {
+                continue;
+            }
+
+            if (child is FrameworkElement element && element.Visibility == Visibility.Visible)
+            {
+                element.Opacity = 0;
+            }
+        }
+    }
+
+    /// <summary>首次进入：Logo、标题、输入框、按钮等按 40ms 间隔依次淡入并上移。</summary>
+    private void OnRootLoaded(object sender, RoutedEventArgs e)
+    {
+        RootGrid.Loaded -= OnRootLoaded;
+
+        var index = 0;
+        foreach (var child in LoginCard.Children)
+        {
+            if (child is InfoBar || child is not FrameworkElement element || element.Visibility != Visibility.Visible)
+            {
+                continue;
+            }
+
+            _ = Motion.FadeSlideInAsync(element, offsetY: 14, durationMs: 340, delayMs: index * 40);
+            index++;
+        }
     }
 
     /// <summary>若此前勾选过「记住密码」，回填用户名与密码（仅自动填写，不自动登录）。</summary>
@@ -172,6 +215,8 @@ public sealed partial class LoginWindow : Window
         }
 
         AuthButton.IsEnabled = false;
+        SetAuthBusy(true);
+        var success = false;
         try
         {
             var register = _isRegister;
@@ -209,12 +254,53 @@ public sealed partial class LoginWindow : Window
                 }
             }
 
+            success = true;
+
+            // 登录卡片轻微缩小淡出，随后主界面淡入（见 MainWindow 构造时的整窗淡入）。
+            await Motion.FadeScaleOutAsync(LoginCard, 0.97, 200);
             GoToMain();
         }
         finally
         {
-            AuthButton.IsEnabled = true;
+            if (!success)
+            {
+                AuthButton.IsEnabled = true;
+                SetAuthBusy(false);
+            }
         }
+    }
+
+    /// <summary>登录/注册请求进行中：按钮内显示 ProgressRing 与提示文字。</summary>
+    private void SetAuthBusy(bool busy)
+    {
+        if (!busy)
+        {
+            AuthButton.Content = _isRegister ? "注 册" : "登 录";
+            return;
+        }
+
+        var ring = new ProgressRing
+        {
+            IsActive = true,
+            Width = 18,
+            Height = 18,
+            Margin = new Thickness(0, 0, 8, 0),
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        var label = new TextBlock
+        {
+            Text = _isRegister ? "注册中…" : "登录中…",
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        var content = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        content.Children.Add(ring);
+        content.Children.Add(label);
+        AuthButton.Content = content;
     }
 
     private async void OnOfflineClick(object sender, RoutedEventArgs e)
@@ -273,6 +359,7 @@ public sealed partial class LoginWindow : Window
         }
 
         SessionState.EnterOffline(result.AccessToken, nickname);
+        await Motion.FadeScaleOutAsync(LoginCard, 0.97, 200);
         GoToMain();
     }
 

@@ -63,6 +63,15 @@ public sealed partial class MainWindow : Window
             RootNavigationView.MenuItems.Remove(ToolsNavItem);
         }
 
+        EnableNavItemMotion();
+
+        // 主界面首次出现时整窗淡入；系统关闭「动画效果」时直接显示。
+        if (Motion.AnimationsEnabled)
+        {
+            RootLayoutGrid.Opacity = 0;
+            RootLayoutGrid.Loaded += OnRootLayoutFirstLoaded;
+        }
+
         Activated += (_, e) => IsActive = e.WindowActivationState != WindowActivationState.Deactivated;
 
         // 背景视频的播放器：MediaPlayerElement.MediaPlayer 只读，必须显式创建再 SetMediaPlayer，
@@ -585,6 +594,12 @@ public sealed partial class MainWindow : Window
         {
             NavigateTo(pageName);
         }
+
+        // 选中项图标做一次短促回弹，配合模板自带的指示条动画，弱化「瞬间跳转」的割裂感。
+        if (args.SelectedItemContainer is NavigationViewItem item)
+        {
+            Motion.Pulse(item.Icon as FrameworkElement);
+        }
     }
 
     /// <summary>供其它页面跳转到百宝箱（资源库的「下载列表」按钮用）。</summary>
@@ -626,9 +641,80 @@ public sealed partial class MainWindow : Window
 
         if (ContentFrame.CurrentSourcePageType != pageType)
         {
-            ContentFrame.Navigate(pageType, null, new EntranceNavigationTransitionInfo());
+            // 菜单切换：新页面从右侧滑入并淡入；系统关闭动画时改为瞬时切换。
+            NavigationTransitionInfo transition = Motion.AnimationsEnabled
+                ? new SlideNavigationTransitionInfo { Effect = SlideNavigationTransitionEffect.FromRight }
+                : new SuppressNavigationTransitionInfo();
+            ContentFrame.Navigate(pageType, null, transition);
             ContentFrame.BackStack.Clear();
         }
+    }
+
+    /// <summary>主界面首帧就绪后整窗淡入，与登录卡片的淡出衔接。</summary>
+    private void OnRootLayoutFirstLoaded(object sender, RoutedEventArgs e)
+    {
+        RootLayoutGrid.Loaded -= OnRootLayoutFirstLoaded;
+        _ = Motion.FadeInAsync(RootLayoutGrid, 300);
+    }
+
+    /// <summary>给侧边栏导航项挂上悬停微动效与背景渐变。</summary>
+    private void EnableNavItemMotion()
+    {
+        foreach (var item in RootNavigationView.MenuItems.OfType<NavigationViewItem>())
+        {
+            AttachNavItemMotion(item);
+        }
+
+        foreach (var item in RootNavigationView.FooterMenuItems.OfType<NavigationViewItem>())
+        {
+            AttachNavItemMotion(item);
+        }
+    }
+
+    private static void AttachNavItemMotion(NavigationViewItem item)
+    {
+        // 悬停时图标右移 2px，移出复位。
+        item.PointerEntered += (_, _) => Motion.ShiftX(item.Icon as FrameworkElement, 2);
+        item.PointerExited += (_, _) => Motion.ShiftX(item.Icon as FrameworkElement, 0);
+        item.PointerCanceled += (_, _) => Motion.ShiftX(item.Icon as FrameworkElement, 0);
+
+        // 模板里的 ContentGrid 负责绘制悬停/选中背景，补一层 140ms 的背景过渡，
+        // 让背景色渐变而不是瞬间跳变。
+        item.Loaded += (_, _) =>
+        {
+            if (!Motion.AnimationsEnabled)
+            {
+                return;
+            }
+
+            if (FindDescendant(item, "ContentGrid") is Panel panel && panel.BackgroundTransition is null)
+            {
+                panel.BackgroundTransition = new BrushTransition
+                {
+                    Duration = TimeSpan.FromMilliseconds(140)
+                };
+            }
+        };
+    }
+
+    private static FrameworkElement? FindDescendant(DependencyObject root, string name)
+    {
+        var count = VisualTreeHelper.GetChildrenCount(root);
+        for (var i = 0; i < count; i++)
+        {
+            var child = VisualTreeHelper.GetChild(root, i);
+            if (child is FrameworkElement element && element.Name == name)
+            {
+                return element;
+            }
+
+            if (FindDescendant(child, name) is { } found)
+            {
+                return found;
+            }
+        }
+
+        return null;
     }
 
     /// <summary>点击系统通知：把窗口带到前台并打开通知对应的聊天房间（argument 形如 room=group / room=pm:1:2）。</summary>
