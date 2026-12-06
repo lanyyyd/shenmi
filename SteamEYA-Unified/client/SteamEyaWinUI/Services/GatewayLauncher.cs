@@ -5,8 +5,9 @@ using System.Text.Json;
 namespace SteamEyaWinUI.Services;
 
 /// <summary>
-/// 离线/局域网模式：拉起本机统一网关（复用同一套后端代码），数据落在非 C 盘目录。
-/// 打包时把网关放在 &lt;AppDir&gt;\gateway\ 下（steameya-gateway.exe 或 run_local.py）。
+/// 离线/局域网模式：拉起本机统一网关（Go 版，复用同一套后端代码），数据落在非 C 盘目录。
+/// 打包时把网关放在 &lt;AppDir&gt;\gateway\ 下（steameya-gateway.exe）；
+/// HTTP 监听 8898、UDP 发现 8899，与云游戏引擎的 127.0.0.1:6971 互不冲突。
 /// </summary>
 internal static class GatewayLauncher
 {
@@ -62,8 +63,9 @@ internal static class GatewayLauncher
         };
         if (File.Exists(exe))
         {
+            // Go 版网关：监听地址用 -addr 指定，离线/本地登录开关走环境变量。
             psi.FileName = exe;
-            psi.Arguments = "--local --port 8898";
+            psi.Arguments = "-addr :8898";
         }
         else if (File.Exists(script))
         {
@@ -85,6 +87,9 @@ internal static class GatewayLauncher
         psi.Environment["EYA_DATA_DIR"] = DataDirectory;
         psi.Environment["EYA_INSTALL_ID"] = SessionState.InstallId;
         psi.Environment["EYA_DEVICE_NAME"] = deviceName;
+        // Go 网关不再接受 --local，用环境变量开启离线模式与本地登录。
+        psi.Environment["EYA_LAN_MODE"] = "1";
+        psi.Environment["EYA_ALLOW_LOCAL_AUTH"] = "1";
         psi.Environment["EYA_LAN_PORT"] = "8898";
         // 显式开启局域网发现：离线模式本就默认开启；在线模式下由聊天室的“局域网互传”按需拉起本机网关，
         // 让“在线/离线都能局域网互传”在客户端侧也成立。

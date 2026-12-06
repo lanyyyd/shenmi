@@ -111,24 +111,24 @@ jobs:
           }
 
       # ---- 离线/局域网网关 + 网页聊天前端 ----
-      # 客户端在离线模式会拉起本机网关（<安装目录>\gateway\steameya-gateway.exe），
-      # 并由网关托管网页版聊天前端（<安装目录>\web）。两者都必须随安装包一起下发。
-      - name: Setup Python
-        uses: actions/setup-python@v5
+      # 客户端在离线模式会拉起本机网关（<安装目录>\gateway\steameya-gateway.exe）。
+      # 网关为 Go 版（server-go），单文件、无运行时依赖；HTTP 8898 / UDP 发现 8899，
+      # 与云游戏引擎的 127.0.0.1:6971 不冲突。
+      - name: Setup Go (本机网关)
+        uses: actions/setup-go@v5
         with:
-          python-version: '3.11'
+          go-version-file: SteamEYA-Unified/server-go/go.mod
+          cache: false
 
-      - name: 构建本机网关 + 拷贝网页聊天前端
+      - name: 构建本机网关（Go）+ 拷贝网页聊天前端
         shell: pwsh
-        working-directory: SteamEYA-Unified/server
+        working-directory: SteamEYA-Unified/server-go
         run: |
-          python -m pip install -r requirements.txt pyinstaller
-          python -m PyInstaller --noconfirm --clean --onefile --name steameya-gateway `
-            --collect-submodules uvicorn --collect-submodules fastapi `
-            --add-data "app;app" --add-data "..\web;web" gateway_main.py
-          if (-not (Test-Path "dist\steameya-gateway.exe")) { throw "网关 exe 未生成" }
+          $env:CGO_ENABLED = "0"
           New-Item -ItemType Directory -Force -Path "$env:GITHUB_WORKSPACE\publish\gateway" | Out-Null
-          Copy-Item "dist\steameya-gateway.exe" "$env:GITHUB_WORKSPACE\publish\gateway\" -Force
+          go build -trimpath -ldflags="-s -w" -o "$env:GITHUB_WORKSPACE\publish\gateway\steameya-gateway.exe" .
+          if (-not (Test-Path "$env:GITHUB_WORKSPACE\publish\gateway\steameya-gateway.exe")) { throw "网关 exe 未生成" }
+          Get-Item "$env:GITHUB_WORKSPACE\publish\gateway\steameya-gateway.exe" | Select-Object Name, Length
           # 网关托管的网页前端也要单独放一份，供安装目录下直接打开/排查
           New-Item -ItemType Directory -Force -Path "$env:GITHUB_WORKSPACE\publish\web" | Out-Null
           Copy-Item "..\web\*" "$env:GITHUB_WORKSPACE\publish\web\" -Recurse -Force
