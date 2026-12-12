@@ -7,7 +7,7 @@
 <link rel="stylesheet" href="/css/style.css">
 <style>
 body{overflow:auto}
-.wrap{position:relative;z-index:1;max-width:1180px;margin:0 auto;padding:26px 18px 60px}
+.wrap{position:relative;z-index:1;max-width:1240px;margin:0 auto;padding:26px 18px 60px}
 .top{display:flex;align-items:center;gap:14px;margin-bottom:22px;flex-wrap:wrap}
 .top h1{font-size:21px;font-weight:800;letter-spacing:-.3px}
 .top .spacer{flex:1}
@@ -42,7 +42,7 @@ html[data-theme="light"] .card{background:#fff;box-shadow:var(--shadow)}
 .grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:14px}
 .hint{font-size:12px;color:var(--hint);margin-top:6px;line-height:1.7}
 .actions{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:4px}
-.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:14px;margin-bottom:18px}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:14px;margin-bottom:18px}
 .stat{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:16px}
 html[data-theme="light"] .stat{background:#fff;box-shadow:var(--shadow)}
 .stat .n{font-size:26px;font-weight:800;letter-spacing:-.5px}
@@ -62,10 +62,20 @@ tr:last-child td{border-bottom:none}
 .pill.pending{background:#FEF3C7;color:#B45309}
 .pill.conflict{background:#FEE2E2;color:#B91C1C}
 .pill.rejected{background:#E5E7EB;color:#4B5563}
-.opt{color:var(--muted);font-size:12px;line-height:1.6}
+.pill.open{background:#DBEAFE;color:#1D4ED8}
+.pill.resolved{background:#DCFCE7;color:#15803D}
+.pill.dismissed{background:#E5E7EB;color:#4B5563}
+.opt{color:var(--muted);font-size:12px;line-height:1.9}
+.opt label{cursor:pointer}
 .empty{padding:40px;text-align:center;color:var(--muted);font-size:13.5px}
 .warn{background:#FEF3C7;border:1px solid #FDE68A;color:#92400E;padding:12px 16px;border-radius:12px;
   font-size:13px;line-height:1.7;margin-bottom:18px}
+.ok{background:#ECFDF5;border:1px solid #A7F3D0;color:#065F46;padding:12px 16px;border-radius:12px;
+  font-size:13px;line-height:1.7;margin-bottom:18px}
+.filters{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.filters select,.filters input{padding:7px 12px;border-radius:9px;border:1.5px solid var(--line);
+  background:var(--input-bg);color:var(--text);font-size:13px}
+.stem{font-size:13.5px;line-height:1.7;max-width:360px}
 </style>
 </head>
 <body>
@@ -74,6 +84,10 @@ tr:last-child td{border-bottom:none}
   <div class="top">
     <h1>📚 搜题题库</h1>
     <span id="whoami" class="mono"></span>
+    <div class="spacer"></div>
+    <button class="btn" onclick="location.href='/admin.html'">← 返回后台</button>
+    <button class="btn" onclick="loadAll()">刷新</button>
+    <button class="btn" onclick="logout()">退出</button>
   </div>
 
   <div id="deny" class="deny" style="display:none">
@@ -85,31 +99,133 @@ tr:last-child td{border-bottom:none}
   <div id="main" style="display:none">
 
     <div class="stats">
-      <div class="stat"><div class="n" id="s-total">0</div><div class="l">题目总数</div></div>
-      <div class="stat"><div class="n" id="s-verified">0</div><div class="l">已验证</div></div>
-      <div class="stat"><div class="n" id="s-pending">0</div><div class="l">待验证</div></div>
-      <div class="stat"><div class="n" id="s-conflict">0</div><div class="l">答案冲突</div></div>
-      <div class="stat"><div class="n" id="s-hits">0</div><div class="l">累计命中次数</div></div>
+      <div class="stat"><div class="n" id="s-total">0</div><div class="l">V2 题目</div></div>
+      <div class="stat"><div class="n" id="s-verified">0</div><div class="l">已核验</div></div>
+      <div class="stat"><div class="n" id="s-pending">0</div><div class="l">待核验</div></div>
+      <div class="stat"><div class="n" id="s-conflict">0</div><div class="l">冲突</div></div>
+      <div class="stat"><div class="n" id="s-feedback">0</div><div class="l">待处理反馈</div></div>
+      <div class="stat"><div class="n" id="s-outbox">0</div><div class="l">待补写</div></div>
     </div>
 
     <div class="tabs">
-      <button class="tab on" data-pane="models">AI 模型</button>
-      <button class="tab" data-pane="questions">题库</button>
+      <button class="tab on" data-pane="review">待审 / 题目</button>
+      <button class="tab" data-pane="courses">课程</button>
+      <button class="tab" data-pane="feedback">反馈</button>
+      <button class="tab" data-pane="models">AI 模型</button>
+      <button class="tab" data-pane="legacy">旧题库（只读）</button>
       <button class="tab" data-pane="prompts">提示词</button>
-      <button class="btn" style="margin-left:auto" onclick="loadAll()">↻ 刷新</button>
+    </div>
+
+    <!-- ===== 待审 / 题目 ===== -->
+    <div class="pane on" id="pane-review">
+      <div class="ok">
+        只有「已核验」的题会参与模糊命中；「待核验」只允许同课程、同指纹精确复用。
+        点「通过」前请确认勾选的选项就是正确答案 —— 题库存的是选项身份，不是屏幕字母。
+      </div>
+      <div class="card">
+        <div class="card-h">
+          <h2>题目列表</h2>
+          <div class="spacer"></div>
+          <div class="filters">
+            <select id="q-course" onchange="loadReview()"><option value="">全部课程</option></select>
+            <select id="q-status" onchange="loadReview()">
+              <option value="">全部状态</option>
+              <option value="pending">待核验</option>
+              <option value="verified">已核验</option>
+              <option value="conflict">冲突</option>
+              <option value="rejected">已剔除</option>
+            </select>
+          </div>
+        </div>
+        <div id="q-list"></div>
+      </div>
+    </div>
+
+    <!-- ===== 课程 ===== -->
+    <div class="pane" id="pane-courses">
+      <div class="warn">
+        课程是题库的隔离边界：同一道题在两门课里是两条记录，答案互不影响。
+        「公开」= 所有登录用户可选；「受限」= 只有下面的授权用户可选（管理员始终可选）。
+      </div>
+
+      <div class="card">
+        <div class="card-h"><h2>课程列表</h2></div>
+        <div id="course-list"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-h"><h2>新增 / 修改课程</h2></div>
+        <div class="form">
+          <div class="grid2">
+            <div class="fld"><label>课程 ID（稳定，客户端只认它）</label>
+              <input id="c-id" placeholder="cs-basic"></div>
+            <div class="fld"><label>显示名称</label>
+              <input id="c-name" placeholder="计算机基础"></div>
+            <div class="fld"><label>可见性</label>
+              <select id="c-visibility">
+                <option value="all">公开（所有登录用户）</option>
+                <option value="restricted">受限（按用户授权）</option>
+              </select></div>
+            <div class="fld"><label>排序（越小越靠前）</label>
+              <input id="c-sort" type="number" value="0"></div>
+          </div>
+          <div class="fld" style="margin-top:14px">
+            <label>启用</label>
+            <input id="c-enabled" type="checkbox" checked style="width:auto">
+          </div>
+          <div class="actions">
+            <button class="btn pri" onclick="saveCourse()">保存课程</button>
+            <span class="hint">课程 ID 只能用小写字母、数字、下划线和短横线，建好后不要改。</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-h"><h2>课程授权</h2></div>
+        <div class="form">
+          <div class="grid2">
+            <div class="fld"><label>课程</label>
+              <select id="g-course" onchange="loadGrants()"></select></div>
+            <div class="fld"><label>用户 ID</label>
+              <input id="g-user" type="number" placeholder="在「用户管理」里查看 ID"></div>
+          </div>
+          <div class="actions">
+            <button class="btn pri" onclick="setGrant(true)">授权</button>
+            <button class="btn danger" onclick="setGrant(false)">取消授权</button>
+            <span class="hint" id="g-list">已授权：—</span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ===== 反馈 ===== -->
+    <div class="pane" id="pane-feedback">
+      <div class="warn">
+        用户点「答案有误」时，题目会立刻从 verified 转为 conflict，停止继续复用。
+        核对后可在「待审 / 题目」里重新通过，或在这里把反馈标记为已处理。
+      </div>
+      <div class="card">
+        <div class="card-h">
+          <h2>反馈列表</h2>
+          <div class="spacer"></div>
+          <select id="f-status" onchange="loadFeedback()" style="padding:7px 12px;border-radius:9px;
+            border:1.5px solid var(--line);background:var(--input-bg);color:var(--text);font-size:13px">
+            <option value="">全部</option>
+            <option value="open">待处理</option>
+            <option value="resolved">已处理</option>
+            <option value="dismissed">已忽略</option>
+          </select>
+        </div>
+        <div id="f-list"></div>
+      </div>
     </div>
 
     <!-- ===== 模型 ===== -->
-    <div class="pane on" id="pane-models">
+    <div class="pane" id="pane-models">
       <div class="warn">
-        API Key 存在服务端数据库，客户端永远拿不到。客户端选模型时只传一个 id。
+        API Key 存在服务端数据库，客户端永远拿不到。
         <b>base_url 要填到域名级别</b>（如 <code>https://api.deepseek.com</code>），程序会自动拼 <code>/chat/completions</code>。
-      </div>
-
-      <div class="warn">
-        客户端的「AI 识图（多模态）」模式走 <code>/api/v1/qa/solve-image</code>，
-        会把整张截图发给你配置的模型，所以至少要有<b>一个「能力 = 多模态」的模型</b>。
-        只配了文本模型时，识图会失败并提示模型不支持图片。
+        V2 的文本作答默认取排序最靠前的启用模型；视觉转录取「多模态」模型。
       </div>
 
       <div class="card">
@@ -121,7 +237,7 @@ tr:last-child td{border-bottom:none}
         <div class="card-h"><h2>新增 / 修改模型</h2></div>
         <div class="form">
           <div class="grid2">
-            <div class="fld"><label>模型 ID（客户端下拉框用它）</label>
+            <div class="fld"><label>模型 ID</label>
               <input id="m-id" placeholder="deepseek-chat"></div>
             <div class="fld"><label>显示名称</label>
               <input id="m-name" placeholder="DeepSeek 对话"></div>
@@ -145,19 +261,24 @@ tr:last-child td{border-bottom:none}
           </div>
           <div class="actions">
             <button class="btn pri" onclick="saveModel()">保存模型</button>
-            <span class="hint">保存后客户端在「模型」下拉框里选一次即可。留空 id 会报错。</span>
+            <span class="hint">保存后客户端不需要选模型，服务端自动使用。</span>
           </div>
         </div>
       </div>
     </div>
 
-    <!-- ===== 题库 ===== -->
-    <div class="pane" id="pane-questions">
+    <!-- ===== 旧题库 ===== -->
+    <div class="pane" id="pane-legacy">
+      <div class="warn">
+        这是 V1 的历史库，仅供查看和清理；新客户端已经不再读写这里。
+        旧版上报会进入隔离区（qa_legacy_quarantine），不会出现在这个列表里。
+        需要把旧题迁到 V2，请在后端执行 <code>python -m app.migrate_v2</code>。
+      </div>
       <div class="card">
         <div class="card-h">
-          <h2>题目列表</h2>
+          <h2>V1 题目</h2>
           <div class="spacer"></div>
-          <select id="q-filter" onchange="loadQuestions()" style="padding:7px 12px;border-radius:9px;
+          <select id="l-status" onchange="loadLegacy()" style="padding:7px 12px;border-radius:9px;
             border:1.5px solid var(--line);background:var(--input-bg);color:var(--text);font-size:13px">
             <option value="">全部</option>
             <option value="pending">待验证</option>
@@ -166,7 +287,7 @@ tr:last-child td{border-bottom:none}
             <option value="rejected">已剔除</option>
           </select>
         </div>
-        <div id="q-list"></div>
+        <div id="legacy-list"></div>
       </div>
     </div>
 
@@ -261,20 +382,256 @@ document.querySelectorAll('.tab').forEach(tab => {
 });
 
 async function loadAll(){
-  await Promise.all([loadStats(), loadModels(), loadQuestions(), loadPrompts()]);
+  await Promise.all([loadStats(), loadCourses(), loadReview(), loadFeedback(),
+                     loadModels(), loadLegacy(), loadPrompts()]);
 }
 
 // ---------------------------------------------------------------- 统计
 
 async function loadStats(){
   try {
-    const d = await api('/api/v1/qa/admin/stats');
+    const d = await api('/api/v2/qa/admin/stats');
     $('s-total').textContent = d.total;
     $('s-verified').textContent = d.verified;
     $('s-pending').textContent = d.pending;
     $('s-conflict').textContent = d.conflict;
-    $('s-hits').textContent = d.hits;
+    $('s-feedback').textContent = d.open_feedback;
+    $('s-outbox').textContent = d.outbox;
   } catch (e) { if (e.message === 'NO_AUTH') location.href = '/'; }
+}
+
+// ---------------------------------------------------------------- 课程
+
+let COURSES = [];
+let REVIEW_ITEMS = [];
+
+async function loadCourses(){
+  try {
+    const d = await api('/api/v2/qa/admin/courses');
+    COURSES = d.items || [];
+    const box = $('course-list');
+
+    if (!COURSES.length) {
+      box.innerHTML = '<div class="empty">还没有课程。先在下面建一门，客户端才能选课搜题。</div>';
+      return;
+    }
+
+    box.innerHTML = '<table><thead><tr><th>ID</th><th>名称</th><th>可见性</th><th>状态</th><th>排序</th><th></th></tr></thead><tbody>' +
+      COURSES.map(c => `<tr>
+        <td class="mono">${esc(c.id)}</td>
+        <td>${esc(c.name)}</td>
+        <td>${c.visibility === 'restricted' ? '🔒 受限' : '🌐 公开'}</td>
+        <td>${c.enabled ? '✅ 启用' : '⛔ 停用'}</td>
+        <td class="mono">${c.sort}</td>
+        <td style="white-space:nowrap">
+          <button class="btn" onclick='editCourse(${JSON.stringify(c).replace(/'/g, "&#39;")})'>编辑</button>
+          <button class="btn danger" onclick="delCourse('${esc(c.id)}')">停用/删除</button>
+        </td>
+      </tr>`).join('') + '</tbody></table>';
+
+    fillCourseSelects();
+  } catch (e) {}
+}
+
+function fillCourseSelects(){
+  const opts = COURSES.map(c => `<option value="${esc(c.id)}">${esc(c.name)} (${esc(c.id)})</option>`).join('');
+  const q = $('q-course');
+  const g = $('g-course');
+  if (q) q.innerHTML = '<option value="">全部课程</option>' + opts;
+  if (g) g.innerHTML = opts;
+  if (g && g.value) loadGrants();
+}
+
+function editCourse(c){
+  $('c-id').value = c.id;
+  $('c-name').value = c.name;
+  $('c-visibility').value = c.visibility || 'all';
+  $('c-enabled').checked = !!c.enabled;
+  $('c-sort').value = c.sort || 0;
+  window.scrollTo({top: 0, behavior: 'smooth'});
+}
+
+async function saveCourse(){
+  const id = $('c-id').value.trim();
+  if (!id) return toast('课程 ID 不能为空');
+
+  try {
+    await api('/api/v2/qa/admin/courses', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        id: id,
+        name: $('c-name').value.trim() || id,
+        visibility: $('c-visibility').value,
+        enabled: $('c-enabled').checked,
+        sort: parseInt($('c-sort').value || '0', 10),
+      })
+    });
+    toast('已保存');
+    loadCourses(); loadStats();
+  } catch (e) { toast('保存失败：' + e.message); }
+}
+
+async function delCourse(id){
+  if (!confirm('确定停用/删除课程 ' + id + '？有题目时只会停用。')) return;
+  try {
+    const d = await api('/api/v2/qa/admin/courses/' + encodeURIComponent(id), {method:'DELETE'});
+    toast(d.disabled ? ('已停用（' + d.questions + ' 道题保留）') : '已删除');
+    loadCourses(); loadStats();
+  } catch (e) { toast('失败：' + e.message); }
+}
+
+async function loadGrants(){
+  const cid = $('g-course').value;
+  if (!cid) return;
+  try {
+    const d = await api('/api/v2/qa/admin/courses/' + encodeURIComponent(cid) + '/grants');
+    $('g-list').textContent = '已授权：' + ((d.user_ids || []).join(', ') || '—');
+  } catch (e) {}
+}
+
+async function setGrant(allowed){
+  const cid = $('g-course').value;
+  const uid = parseInt($('g-user').value || '0', 10);
+  if (!cid || !uid) return toast('请选择课程并填写用户 ID');
+
+  try {
+    await api('/api/v2/qa/admin/courses/' + encodeURIComponent(cid) + '/grants', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({user_id: uid, allowed: allowed})
+    });
+    toast(allowed ? '已授权' : '已取消授权');
+    loadGrants();
+  } catch (e) { toast('失败：' + e.message); }
+}
+
+// ---------------------------------------------------------------- 题目 / 审核
+
+function courseSelectHtml(qid, options, selectedIds){
+  // 勾选框的 name 用 q<id>，审核时按题收集。
+  return (options || []).map((o, i) => {
+    const checked = (selectedIds || []).includes(o.option_id) ? 'checked' : '';
+    return `<label style="display:block">
+      <input type="checkbox" data-q="${qid}" value="${esc(o.option_id)}" ${checked}>
+      ${esc(o.label)}. ${esc(o.text)}
+    </label>`;
+  }).join('');
+}
+
+async function loadReview(){
+  try {
+    const cid = $('q-course').value;
+    const st = $('q-status').value;
+    let url = '/api/v2/qa/admin/questions?limit=200';
+    if (cid) url += '&course_id=' + encodeURIComponent(cid);
+    if (st) url += '&status=' + encodeURIComponent(st);
+
+    const d = await api(url);
+    REVIEW_ITEMS = d.items || [];
+    const box = $('q-list');
+
+    if (!d.items.length) {
+      box.innerHTML = '<div class="empty">这个条件下还没有题目。客户端搜到新题、或 AI 作答后会落到这里。</div>';
+      return;
+    }
+
+    box.innerHTML = '<table><thead><tr><th style="width:30%">题干 / 选项</th><th>课程</th><th>答案</th><th>状态</th><th>来源</th><th>命中</th><th></th></tr></thead><tbody>' +
+      d.items.map(q => {
+        const rev = q.revision || {};
+        const selected = rev.answer_option_ids || [];
+        return `<tr>
+          <td><div class="stem">${esc(q.stem)}</div>
+            <div class="opt">${courseSelectHtml(q.id, q.options, selected)}</div></td>
+          <td class="mono">${esc(q.course_id)}<br>${esc(q.type)}</td>
+          <td><b>${esc(selected.join(','))}</b><br><span class="opt">${(rev.answer_texts || []).map(esc).join('、')}</span></td>
+          <td><span class="pill ${q.status}">${labelOf(q.status)}</span><br>
+            <span class="mono">v${q.version}</span></td>
+          <td class="mono">${esc(rev.source || '')}${rev.model ? '<br>' + esc(rev.model) : ''}<br>
+            ${rev.confidence != null ? 'conf ' + Number(rev.confidence).toFixed(2) : ''}</td>
+          <td class="mono">${q.hit_count}</td>
+          <td style="white-space:nowrap">
+            <button class="btn pri" onclick="review(${q.id},'verified')">按勾选通过</button>
+            <button class="btn" onclick="review(${q.id},'conflict')">冲突</button>
+            <button class="btn danger" onclick="review(${q.id},'rejected')">剔除</button>
+          </td>
+        </tr>`;
+      }).join('') + '</tbody></table>';
+  } catch (e) {}
+}
+
+function labelOf(s){
+  return {verified:'已核验', pending:'待核验', conflict:'冲突', rejected:'已剔除',
+          open:'待处理', resolved:'已处理', dismissed:'已忽略'}[s] || s;
+}
+
+function pickedOptions(qid){
+  return Array.from(document.querySelectorAll(`input[data-q="${qid}"]:checked`))
+    .map(el => el.value);
+}
+
+async function review(qid, status){
+  const ids = pickedOptions(qid);
+  const row = (REVIEW_ITEMS || []).find(x => x.id === qid);
+  const hasOptions = !!(row && (row.options || []).length);
+
+  if (status === 'verified' && hasOptions && !ids.length) {
+    return toast('先勾选正确答案对应的选项');
+  }
+
+  try {
+    await api('/api/v2/qa/admin/questions/' + qid + '/review', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        status: status,
+        answer_option_ids: status === 'verified' ? ids : undefined,
+      })
+    });
+    toast('已更新');
+    loadReview(); loadStats();
+  } catch (e) { toast('失败：' + e.message); }
+}
+
+// ---------------------------------------------------------------- 反馈
+
+async function loadFeedback(){
+  try {
+    const st = $('f-status').value;
+    const d = await api('/api/v2/qa/admin/feedback?limit=200' + (st ? '&status=' + st : ''));
+    const box = $('f-list');
+
+    if (!d.items.length) {
+      box.innerHTML = '<div class="empty">没有反馈。</div>';
+      return;
+    }
+
+    box.innerHTML = '<table><thead><tr><th>题目</th><th>课程</th><th>类型</th><th>说明</th><th>状态</th><th></th></tr></thead><tbody>' +
+      d.items.map(f => `<tr>
+        <td class="stem">${esc(f.stem || ('#' + f.question_id))}<br>
+          <span class="mono">#${f.question_id} · ${esc(f.question_status || '')}</span></td>
+        <td class="mono">${esc(f.course_id || '')}</td>
+        <td>${f.kind === 'wrong' ? '❌ 答案有误' : '✅ 确认'}</td>
+        <td class="opt">${esc(f.note || '—')}</td>
+        <td><span class="pill ${f.status}">${labelOf(f.status)}</span></td>
+        <td style="white-space:nowrap">
+          <button class="btn" onclick="handleFeedback(${f.id},'resolved')">已处理</button>
+          <button class="btn" onclick="handleFeedback(${f.id},'dismissed')">忽略</button>
+        </td>
+      </tr>`).join('') + '</tbody></table>';
+  } catch (e) {}
+}
+
+async function handleFeedback(id, action){
+  try {
+    await api('/api/v2/qa/admin/feedback/' + id, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({action: action})
+    });
+    toast('已更新');
+    loadFeedback(); loadStats();
+  } catch (e) { toast('失败：' + e.message); }
 }
 
 // ---------------------------------------------------------------- 模型
@@ -313,8 +670,8 @@ function editModel(m){
   $('m-model').value = m.model_name;
   $('m-key').value = m.api_key || '';
   $('m-enabled').checked = !!m.enabled;
-  $('m-sort').value = m.sort || 0;
   $('m-role').value = m.role === 'vision' ? 'vision' : 'fast';
+  $('m-sort').value = m.sort || 0;
   window.scrollTo({top: 0, behavior: 'smooth'});
 }
 
@@ -351,16 +708,16 @@ async function delModel(id){
   } catch (e) { toast('删除失败：' + e.message); }
 }
 
-// ---------------------------------------------------------------- 题库
+// ---------------------------------------------------------------- 旧题库
 
-async function loadQuestions(){
+async function loadLegacy(){
   try {
-    const st = $('q-filter').value;
+    const st = $('l-status').value;
     const d = await api('/api/v1/qa/admin/questions?limit=200' + (st ? '&status=' + st : ''));
-    const box = $('q-list');
+    const box = $('legacy-list');
 
     if (!d.items.length) {
-      box.innerHTML = '<div class="empty">题库还是空的。用户在客户端搜到新题后，会自动落到这里（状态为「待验证」）。</div>';
+      box.innerHTML = '<div class="empty">旧题库是空的。</div>';
       return;
     }
 
@@ -372,19 +729,15 @@ async function loadQuestions(){
         <td><span class="pill ${q.status}">${labelOf(q.status)}</span></td>
         <td class="mono">${q.hit_count}</td>
         <td style="white-space:nowrap">
-          ${q.status !== 'verified' ? `<button class="btn" onclick="setStatus(${q.id},'verified')">通过</button>` : ''}
-          ${q.status !== 'rejected' ? `<button class="btn" onclick="setStatus(${q.id},'rejected')">剔除</button>` : ''}
-          <button class="btn danger" onclick="delQuestion(${q.id})">删除</button>
+          ${q.status !== 'verified' ? `<button class="btn" onclick="legacyStatus(${q.id},'verified')">通过</button>` : ''}
+          ${q.status !== 'rejected' ? `<button class="btn" onclick="legacyStatus(${q.id},'rejected')">剔除</button>` : ''}
+          <button class="btn danger" onclick="legacyDel(${q.id})">删除</button>
         </td>
       </tr>`).join('') + '</tbody></table>';
   } catch (e) {}
 }
 
-function labelOf(s){
-  return {verified:'已验证', pending:'待验证', conflict:'答案冲突', rejected:'已剔除'}[s] || s;
-}
-
-async function setStatus(id, status){
+async function legacyStatus(id, status){
   try {
     await api('/api/v1/qa/admin/questions/' + id + '/status', {
       method: 'POST',
@@ -392,16 +745,16 @@ async function setStatus(id, status){
       body: JSON.stringify({status})
     });
     toast('已更新');
-    loadQuestions(); loadStats();
+    loadLegacy();
   } catch (e) { toast('失败：' + e.message); }
 }
 
-async function delQuestion(id){
-  if (!confirm('确定删除这道题？相关投票也会一起删掉。')) return;
+async function legacyDel(id){
+  if (!confirm('确定删除这道旧题？相关投票和变体会一起删掉。')) return;
   try {
     await api('/api/v1/qa/admin/questions/' + id, {method: 'DELETE'});
     toast('已删除');
-    loadQuestions(); loadStats();
+    loadLegacy();
   } catch (e) { toast('失败：' + e.message); }
 }
 
@@ -451,6 +804,5 @@ function esc(s){
     .replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 }
 </script>
-<script src="/js/admin-nav.js"></script>
 </body>
 </html>

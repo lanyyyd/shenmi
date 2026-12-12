@@ -74,12 +74,16 @@
                     </Grid>
                 </Border>
 
-                <!-- 模型 -->
+                <!-- 课程 -->
                 <Grid>
-                    <TextBlock Text="模型" FontSize="11" Foreground="{StaticResource QaSubBrush}"
-                               VerticalAlignment="Center" />
-                    <ComboBox x:Name="ModelBox" Width="248" Height="34" HorizontalAlignment="Right"
-                              DisplayMemberPath="Name" SelectionChanged="OnModelChanged" />
+                    <StackPanel VerticalAlignment="Center">
+                        <TextBlock Text="课程" FontSize="11" Foreground="{StaticResource QaSubBrush}" />
+                        <TextBlock Text="题目和答案按课程隔离，没选课不能搜题" FontSize="9"
+                                   Foreground="{StaticResource QaMutedBrush}" TextWrapping="Wrap" Width="230" />
+                    </StackPanel>
+                    <ComboBox x:Name="CourseBox" Width="248" Height="34" HorizontalAlignment="Right"
+                              VerticalAlignment="Center" DisplayMemberPath="Name"
+                              SelectionChanged="OnCourseChanged" />
                 </Grid>
 
                 <!-- 透明度 -->
@@ -165,13 +169,23 @@
                             ToolTipService.ToolTip="截一块图，分别试 OCR 和 AI 识图，看哪个认得准" />
                 </Grid>
 
-                <!-- 底部统计 -->
-                <Grid Margin="0,4,0,0">
+                <!-- 底部统计 / 反馈 -->
+                <Grid Margin="0,4,0,0" ColumnSpacing="10">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
                     <TextBlock x:Name="StatsLabel" Text="今日 0 题 · 命中 0" FontSize="10"
+                               VerticalAlignment="Center"
                                Foreground="{StaticResource QaMutedBrush}" />
-                    <TextBlock Text="Alt+Q 识别 · Alt+D 隐蔽 · Alt+W 开关监听" FontSize="9.5"
-                               Foreground="#FFC0C6D0" HorizontalAlignment="Right" />
+                    <Button x:Name="FeedbackBtn" Grid.Column="1" Content="答案有误" FontSize="10.5"
+                            Height="28" Padding="10,0" IsEnabled="False"
+                            Click="OnFeedbackClick"
+                            ToolTipService.ToolTip="把上一题的答案标记为有误，管理员核对后会停止复用" />
                 </Grid>
+
+                <TextBlock Text="Alt+Q 识别 · Alt+D 隐蔽 · Alt+W 开关监听" FontSize="9.5"
+                           Foreground="#FFC0C6D0" HorizontalAlignment="Right" />
 
                 <ProgressBar x:Name="BusyBar" IsIndeterminate="True" Height="2" Visibility="Collapsed" />
             </StackPanel>

@@ -1,6 +1,5 @@
 using System.Diagnostics;
 using QuickAnswer.Core.Api;
-using QuickAnswer.Core.Match;
 using QuickAnswer.Core.Models;
 using QuickAnswer.Core.Storage;
 
@@ -9,9 +8,9 @@ namespace QuickAnswer.Core.Orchestration;
 /// <summary>
 /// 把 OCR 结果变成一条可展示的答案。
 ///
-/// 顺序固定：题库 → 校验 → 未命中才问 AI → 拿到就上报。
-/// 校验这一步不能省：题库和 AI 都可能给出「不在选项里的字母」，
-/// 直接展示会让用户照着点错选项，这比不给答案更糟。
+/// V2 起，判题、映射和核验都收归服务端：
+///   客户端只负责「这一帧是不是一道完整题」和「服务端结果对应到本屏哪个选项」。
+/// 这样换序、否定词、跨课程、待核验复用只有一套实现，不会客户端和服务端各错一半。
 /// </summary>
 public sealed class AnswerOrchestrator
 {
@@ -25,11 +24,11 @@ public sealed class AnswerOrchestrator
     }
 
     public Action<string>? StatusChanged { get; set; }
-    public Action<string>? DeltaReceived { get; set; }
-    public Action<AnswerResult>? AnswerReady { get; set; }
 
     /// <summary>返回 null 表示这一帧不值得处理（没识别到题目之类）。</summary>
-    public async Task<AnswerResult?> ProcessAsync(ParsedQuestion q, CancellationToken ct)
+    public async Task<AnswerResult?> ProcessAsync(
+        ParsedQuestion q, string courseId, string captureId, string requestId,
+        CancellationToken ct)
     {
         if (q.Options.Count == 0 && string.IsNullOrWhiteSpace(q.Stem))
             return null;
@@ -37,166 +36,121 @@ public sealed class AnswerOrchestrator
         if (q.Stem.Length < 6 && q.Options.Count == 0)
             return null;
 
+        if (string.IsNullOrWhiteSpace(courseId))
+            return Fail("请先选择课程", "needs_review");
+
+        if (!q.IsComplete)
+            return Fail(q.IncompleteReason.Length > 0 ? q.IncompleteReason : "题目不完整，请重新框选",
+                "needs_review");
+
         var sw = Stopwatch.StartNew();
+        StatusChanged?.Invoke("检索中…");
 
-        // ---------- 1. 题库 ----------
-        if (!string.IsNullOrEmpty(_api.BaseUrl))
+        var request = new ResolveRequest
         {
-            StatusChanged?.Invoke("查题库…");
-            try
-            {
-                var sr = await _api.SearchAsync(q, ct).ConfigureAwait(false);
-                if (sr is { Hit: true } && sr.Score >= _config.HitThreshold)
-                {
-                    // 字母可能是服务端映射后的结果，但答案文本更可信：
-                    // 先按内容在本地选项里重新定位，内容匹配不上才用原字母。
-                    var dbResolved = AnswerTextResolver.Resolve(q, sr.AnswerText, sr.AnswerLetter);
-                    bool valid = q.Options.Count == 0 || dbResolved.Options.Count > 0;
-
-                    if (dbResolved.Letter.Length > 0 && valid)
-                    {
-                        var hit = BuildFromDb(q, sr, dbResolved, sw);
-                        _config.TodayCount++;
-                        _config.TodayHit++;
-                        AnswerReady?.Invoke(hit);
-                        return hit;
-                    }
-                }
-            }
-            catch (OperationCanceledException)
-            {
-                throw;
-            }
-            catch
-            {
-                // 题库挂了不该挡住搜题，继续走 AI
-            }
-        }
-
-        // ---------- 2. AI ----------
-        StatusChanged?.Invoke("AI 思考中…");
-
-        SolveResponse? solve;
-        try
-        {
-            solve = await _api.SolveAsync(q, _config.ModelId,
-                t => DeltaReceived?.Invoke(t), ct).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            var fail = AnswerResult.Fail(ex.Message);
-            AnswerReady?.Invoke(fail);
-            return fail;
-        }
-
-        if (solve?.Result is null)
-        {
-            var fail = AnswerResult.Fail("AI 没有返回内容");
-            AnswerReady?.Invoke(fail);
-            return fail;
-        }
-
-        var dto = solve.Result;
-        var letter = (dto.AnswerLetter ?? "").Trim().ToUpperInvariant();
-
-        // 「A,C」以外，AI 还可能给「AC」；选项多于 2 个时才敢拆
-        if (letter.Length > 1 && letter.All(char.IsLetter) && q.Options.Count > 2)
-            letter = string.Join(",", letter.ToCharArray());
-
-        if (q.Type == QuestionType.Judge && (letter is "T" or "F"))
-            letter = ResolveJudgeLetter(q, letter);
-
-        // ---------- 3. 以答案内容为准定位选项 ----------
-        var resolved = AnswerTextResolver.Resolve(q, dto.AnswerText, letter);
-        letter = resolved.Letter;
-
-        if (q.Options.Count > 0 && resolved.Options.Count == 0)
-        {
-            var fail = AnswerResult.Fail("AI 返回的答案无法对应到当前选项");
-            AnswerReady?.Invoke(fail);
-            return fail;
-        }
-
-        var result = BuildFromAi(q, dto, resolved, solve, sw);
-        _config.TodayCount++;
-        AnswerReady?.Invoke(result);
-
-        // ---------- 4. 立即上报（不等任何后续操作）----------
-        _ = ContributeAsync(q, letter, result.Text, solve.Model, dto.Confidence);
-
-        return result;
-    }
-
-    /// <summary>
-    /// 视觉模式：不 OCR，整块截图直发多模态模型。
-    ///
-    /// 两个刻意的取舍：
-    ///   · 不走题库。没有 OCR 文本就没有题干/选项，题库检索无从谈起；
-    ///   · 不上报。服务端要求题干非空，硬塞一张图进去只会污染题库。
-    /// 所以这条路的 Source 是「视觉」，和题库命中的高置信度答案区分开。
-    /// </summary>
-    public async Task<AnswerResult> ProcessImageAsync(string dataUrl, CancellationToken ct)
-    {
-        var sw = Stopwatch.StartNew();
-        StatusChanged?.Invoke("AI 识图中…");
-
-        SolveResponse? solve;
-        try
-        {
-            solve = await _api.SolveImageAsync(dataUrl, _config.ModelId,
-                t => DeltaReceived?.Invoke(t), ct).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            var fail = AnswerResult.Fail(DescribeVisionError(ex));
-            AnswerReady?.Invoke(fail);
-            return fail;
-        }
-
-        if (solve?.Result is null)
-        {
-            var fail = AnswerResult.Fail("模型没有返回可用答案");
-            AnswerReady?.Invoke(fail);
-            return fail;
-        }
-
-        var dto = solve.Result;
-        var letter = (dto.AnswerLetter ?? "").Trim().ToUpperInvariant();
-
-        // 「AC」这种没分隔符的多选，在没有选项表可对照时只能按长度猜
-        if (letter.Length > 1 && letter.All(char.IsLetter) && !letter.Contains(','))
-            letter = string.Join(",", letter.ToCharArray());
-
-        var result = new AnswerResult
-        {
-            Type = ParseType(dto.Type),
-            Letter = letter,
-            Text = dto.AnswerText ?? "",
-            Confidence = dto.Confidence,
-            Source = "视觉",
-            Detail = $"{solve.Model ?? "视觉模型"} · {(solve.ElapsedMs > 0 ? solve.ElapsedMs : sw.ElapsedMilliseconds)}ms",
-            ElapsedMs = sw.ElapsedMilliseconds,
-            LowConfidence = dto.Confidence < 0.6,
+            CourseId = courseId,
+            RequestId = requestId,
+            CaptureId = captureId,
+            Type = ApiClient.TypeName(q.Type),
+            Stem = q.Stem,
+            Options = q.Options
+                .Select(o => new ResolveOption { Label = o.Key, Text = o.Text })
+                .ToList(),
         };
 
-        if (result.Text.Length == 0 && letter.Length > 0)
-            result.Text = letter;
+        ResolveResponse response;
+        try
+        {
+            response = await _api.ResolveAsync(request, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (ApiException ex)
+        {
+            return Fail(ex.Message, "unavailable", sw);
+        }
+        catch (Exception ex)
+        {
+            return Fail("网络异常：" + ex.Message, "unavailable", sw);
+        }
 
-        _config.TodayCount++;
-        AnswerReady?.Invoke(result);
+        if (ct.IsCancellationRequested)
+            throw new OperationCanceledException(ct);
+
+        var result = Build(q, response, sw);
+        if (result.State is "verified_hit" or "pending_hit" or "ai_answer")
+        {
+            _config.TodayCount++;
+            if (result.State == "verified_hit")
+                _config.TodayHit++;
+        }
+
         return result;
     }
 
     /// <summary>
-    /// 404 / 405 基本只有一个原因：服务端还是老版本，没有 /solve-image 这条路。
+    /// 视觉模式：模型只做结构化转录，拿到题干/选项后回到同一条检索链路。
+    ///
+    /// 不再让多模态模型「看着图直接给答案」——那条路既查不到题库，也无法做选项映射，
+    /// 模型说什么用户就只能信什么。
+    /// </summary>
+    public async Task<AnswerResult> ProcessImageAsync(
+        string dataUrl, string courseId, string captureId, string requestId,
+        CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(courseId))
+            return Fail("请先选择课程", "needs_review");
+
+        var sw = Stopwatch.StartNew();
+        StatusChanged?.Invoke("AI 转录题目…");
+
+        TranscribeResponse tr;
+        try
+        {
+            tr = await _api.TranscribeAsync(courseId, dataUrl, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (ApiException ex)
+        {
+            return Fail(DescribeVisionError(ex), "unavailable", sw);
+        }
+        catch (Exception ex)
+        {
+            return Fail("识图失败：" + ex.Message, "unavailable", sw);
+        }
+
+        if (tr.State != "transcribed")
+        {
+            var state = tr.State == "unavailable" ? "unavailable" : "needs_review";
+            return Fail(tr.Detail ?? "没有从图中读到完整题目", state, sw);
+        }
+
+        var question = new ParsedQuestion
+        {
+            Type = ParseType(tr.Type),
+            Stem = tr.Stem ?? "",
+            IsComplete = true,
+            Options = tr.Options
+                .Select(o => new OptionItem { Key = o.Label, Text = o.Text })
+                .ToList(),
+        };
+
+        if (question.Stem.Length == 0 && question.Options.Count == 0)
+            return Fail("没有从图中读到完整题目", "needs_review", sw);
+
+        var result = await ProcessAsync(question, courseId, captureId, requestId, ct)
+            .ConfigureAwait(false);
+
+        return result ?? Fail("转录结果为空", "needs_review", sw);
+    }
+
+    /// <summary>
+    /// 404 / 405 基本只有一个原因：服务端还是老版本，没有 V2 转录接口。
     /// 直接说清楚要做什么，比让用户对着「请求失败」发呆强。
     /// </summary>
     private static string DescribeVisionError(Exception ex)
@@ -204,7 +158,7 @@ public sealed class AnswerOrchestrator
         if (ex is ApiException api)
         {
             if (api.Status is System.Net.HttpStatusCode.NotFound or System.Net.HttpStatusCode.MethodNotAllowed)
-                return "服务端还没有 /solve-image 接口，先把 server/install.py 重跑一次";
+                return "服务端还没有 V2 转录接口，先把 server/install.py 重跑一次";
 
             return api.Message;
         }
@@ -222,83 +176,97 @@ public sealed class AnswerOrchestrator
         _ => QuestionType.Unknown,
     };
 
-    private static AnswerResult BuildFromDb(ParsedQuestion q, SearchResponse sr,
-        AnswerTextResolver.Resolved resolved, Stopwatch sw)
+    /// <summary>把服务端返回的 state 翻译成用户能看懂的一条答案。</summary>
+    private static AnswerResult Build(ParsedQuestion q, ResolveResponse response, Stopwatch sw)
     {
-        // 优先展示本地真实选项文本：字母和内容都跟着屏幕上的题走。
-        var text = resolved.Options.Count > 0
-            ? string.Join("、", resolved.Options.Select(o => o.Text))
-            : (sr.AnswerText ?? "");
+        var labels = response.ScreenLabels ?? new List<string>();
+        var texts = response.AnswerTexts ?? new List<string>();
+        var targets = ResolveTargets(q, labels);
 
-        return new AnswerResult
+        if (q.Options.Count > 0 && targets.Count != labels.Count)
+        {
+            return new AnswerResult
+            {
+                Type = q.Type,
+                State = "unavailable",
+                Source = "",
+                Detail = "答案与当前选项不匹配，请重新识别",
+                ElapsedMs = sw.ElapsedMilliseconds,
+            };
+        }
+
+        var result = new AnswerResult
         {
             Type = q.Type,
-            Letter = resolved.Letter,
-            Text = text,
-            Confidence = sr.Score,
-            Source = "题库",
-            Detail = $"相似度 {sr.Score:P0} · {sw.ElapsedMilliseconds}ms",
+            Letter = string.Join(",", labels),
+            Text = string.Join("、", texts),
+            State = response.State,
+            ReviewStatus = response.ReviewStatus ?? "",
+            SaveStatus = response.SaveStatus ?? "",
+            QuestionId = response.QuestionId,
+            RevisionId = response.RevisionId,
+            TargetOptions = targets,
             ElapsedMs = sw.ElapsedMilliseconds,
-            LowConfidence = !string.Equals(sr.Confidence, "high", StringComparison.OrdinalIgnoreCase),
-            TargetOptions = resolved.Options,
+            Confidence = response.Confidence,
         };
-    }
 
-    private static AnswerResult BuildFromAi(
-        ParsedQuestion q, ApiAnswerDto dto, AnswerTextResolver.Resolved resolved,
-        SolveResponse solve, Stopwatch sw)
-    {
-        var text = resolved.Options.Count > 0
-            ? string.Join("、", resolved.Options.Select(o => o.Text))
-            : (dto.AnswerText ?? "");
-
-        return new AnswerResult
+        switch (response.State)
         {
-            Type = q.Type,
-            Letter = resolved.Letter,
-            Text = text,
-            Confidence = dto.Confidence,
-            Source = "AI",
-            Detail = $"{solve.Model ?? "AI"} · {(solve.ElapsedMs > 0 ? solve.ElapsedMs : sw.ElapsedMilliseconds)}ms",
-            ElapsedMs = sw.ElapsedMilliseconds,
-            LowConfidence = dto.Confidence < 0.6,
-            TargetOptions = resolved.Options,
-        };
-    }
+            case "verified_hit":
+                result.Source = "题库";
+                result.Detail = $"题库已核验 · {response.Score:P0} · {sw.ElapsedMilliseconds}ms";
+                result.LowConfidence = false;
+                break;
 
-    private static string ResolveJudgeLetter(ParsedQuestion q, string tf)
-    {
-        bool wantTrue = tf == "T";
+            case "pending_hit":
+                result.Source = "题库·待核验";
+                result.Detail = "AI 参考 · 待核验，仅供参考";
+                result.LowConfidence = true;
+                break;
 
-        foreach (var o in q.Options)
-        {
-            var t = o.Text.Trim();
-            bool isTrue = t.Contains('对') || t.Contains("正确") || t.Contains('√')
-                          || t.Equals("T", StringComparison.OrdinalIgnoreCase)
-                          || t.Equals("True", StringComparison.OrdinalIgnoreCase);
+            case "ai_answer":
+                result.Source = "AI";
+                result.Detail = response.SaveStatus == "not_saved"
+                    ? "AI 作答 · 本次未保存，稍后自动补写"
+                    : "AI 作答 · 已写入待核验";
+                result.LowConfidence = true;
+                break;
 
-            bool isFalse = t.Contains('错') || t.Contains("错误") || t.Contains('×')
-                           || t.Equals("F", StringComparison.OrdinalIgnoreCase)
-                           || t.Equals("False", StringComparison.OrdinalIgnoreCase);
+            case "needs_review":
+                result.Source = "";
+                result.Detail = response.Detail ?? "题目不完整，请重新框选";
+                break;
 
-            if (wantTrue && isTrue) return o.Key;
-            if (!wantTrue && isFalse) return o.Key;
+            default:
+                result.Source = "";
+                result.State = "unavailable";
+                result.Detail = response.Detail ?? "检索服务不可用";
+                break;
         }
 
-        return q.Options.Count > 0 ? q.Options[0].Key : "";
+        return result;
     }
 
-    private async Task ContributeAsync(
-        ParsedQuestion q, string letter, string text, string? model, double confidence)
+    private static List<OptionItem> ResolveTargets(ParsedQuestion q, List<string> labels)
     {
-        try
+        var list = new List<OptionItem>();
+        foreach (var label in labels)
         {
-            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-            await _api.ContributeAsync(q, letter, text, model, confidence, cts.Token).ConfigureAwait(false);
+            var option = q.Options.FirstOrDefault(
+                o => o.Key.Equals(label, StringComparison.OrdinalIgnoreCase));
+            if (option is null)
+                return new List<OptionItem>();
+
+            list.Add(option);
         }
-        catch
-        {
-            // 上报失败不影响用户，静默
-        }
+
+        return list;
+    }
+
+    private AnswerResult Fail(string reason, string state, Stopwatch? sw = null)
+    {
+        var result = AnswerResult.Fail(reason, state);
+        result.ElapsedMs = sw?.ElapsedMilliseconds ?? 0;
+        return result;
     }
 }

@@ -490,6 +490,33 @@ def _avg_option_similarity(local: list[dict], db: list[dict]) -> float:
 
 # ============================================================ 上报与投票
 
+# ============================================================ 旧版上报隔离
+
+_QUARANTINE_SQL = """
+CREATE TABLE IF NOT EXISTS qa_legacy_quarantine (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    legacy_id     INTEGER NOT NULL DEFAULT 0,
+    course_id     TEXT DEFAULT '',
+    type          TEXT DEFAULT '',
+    stem          TEXT DEFAULT '',
+    options       TEXT DEFAULT '[]',
+    answer_letter TEXT DEFAULT '',
+    answer_text   TEXT DEFAULT '',
+    raw_ocr       TEXT DEFAULT '',
+    reason        TEXT DEFAULT '',
+    created_at    INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_qlq_course ON qa_legacy_quarantine(course_id, id);
+CREATE INDEX IF NOT EXISTS idx_qlq_legacy ON qa_legacy_quarantine(legacy_id);
+"""
+
+def _ensure_quarantine() -> None:
+    # 不用模块级「已建过」标记：测试和多数据库场景下连接会换，
+    # 每次执行 CREATE TABLE IF NOT EXISTS 只是一次极轻的 SQL。
+    with cursor() as cur:
+        cur.executescript(_QUARANTINE_SQL)
+
+
 def contribute(
     stem: str,
     options: list[dict],
@@ -503,136 +530,28 @@ def contribute(
     user_id: Optional[int] = None,
     force_verified: bool = False,
 ) -> dict:
-    """写库。同题不新增，转成一条投票。
+    """V1 上报入口：只进隔离区，不再写进可检索的题库。
 
-    force_verified=True：AI 成功作答后直接入库生效（不经人工审核）。
-    已经 verified 的题保持原答案，避免用后来的 AI 结果覆盖人工确认过的题。
+    V2 上线后，正常客户端走 /api/v2/qa/resolve，由服务端统一写入待核验题。
+    旧客户端仍会调到这里，但它们的原始 OCR 和字母答案一律不参与检索，
+    避免旧客户端把脏数据继续灌进题库。raw_ocr 参数只为兼容旧请求保留，值直接丢弃。
     """
     ensure_schema()
+    _ensure_quarantine()
 
     stem_norm = normalize(stem)
     if len(stem_norm) < 4:
         return {"ok": False, "reason": "题干过短"}
 
-    rows = query_all(
-        "SELECT * FROM qa_questions WHERE status IN ('verified','pending') ORDER BY id DESC LIMIT 3000"
-    )
-
-    for row in rows:
-        if dice(stem_norm, row["stem_norm"] or "") >= 0.95:
-            _add_vote(row["id"], answer_letter, answer_text, source, model, confidence, user_id)
-
-            if raw_ocr:
-                execute(
-                    "INSERT INTO qa_variants (question_id, stem_norm, raw_ocr) VALUES (?,?,?)",
-                    (row["id"], stem_norm, raw_ocr[:4000]),
-                )
-
-            _aggregate(row["id"])
-            if force_verified:
-                _force_verify(row["id"], answer_letter, answer_text)
-            return {"question_id": row["id"], "merged": True, "status": _status_of(row["id"])}
-
-    qid = execute(
-        "INSERT INTO qa_questions "
-        "(type, stem, stem_norm, stem_head, options, answer_letter, answer_text, status, created_by, created_at) "
-        "VALUES (?,?,?,?,?,?,?,?,?,?)",
-        (qtype, stem, stem_norm, stem_norm[:8], json.dumps(options, ensure_ascii=False),
-         answer_letter, answer_text, "pending", user_id, now_ms()),
-    )
-
-    if raw_ocr:
-        execute("INSERT INTO qa_variants (question_id, stem_norm, raw_ocr) VALUES (?,?,?)",
-                (qid, stem_norm, raw_ocr[:4000]))
-
-    _add_vote(qid, answer_letter, answer_text, source, model, confidence, user_id)
-    _aggregate(qid)
-    if force_verified:
-        _force_verify(qid, answer_letter, answer_text)
-
-    return {"question_id": qid, "merged": False, "status": _status_of(qid)}
-
-
-def _force_verify(qid: int, letter: Optional[str], text: str) -> None:
-    """AI 成功作答后直接通过：不等人审，立刻可被检索到。
-
-    已经 verified 的题保留原答案（可能是人工确认过的），只用 AI 结果覆盖
-    pending / conflict 这类还没定稿的题。
-    """
-    row = query_one("SELECT status FROM qa_questions WHERE id = ?", (qid,))
-    if row and (row["status"] or "") == "verified":
-        return
     execute(
-        "UPDATE qa_questions SET status = 'verified', answer_letter = ?, answer_text = ?, quality = 1.0 "
-        "WHERE id = ?",
-        (letter, text, qid),
+        "INSERT INTO qa_legacy_quarantine "
+        "(legacy_id, course_id, type, stem, options, answer_letter, answer_text, "
+        " raw_ocr, reason, created_at) VALUES (0, '', ?, ?, ?, ?, ?, '', ?, ?)",
+        (qtype, stem, json.dumps(options, ensure_ascii=False), answer_letter,
+         answer_text, f"旧版上报（{source}）", now_ms()),
     )
 
-
-def _status_of(qid: int) -> str:
-    row = query_one("SELECT status FROM qa_questions WHERE id = ?", (qid,))
-    return row["status"] if row else "pending"
-
-
-def _add_vote(qid: int, letter: Optional[str], text: str, source: str, model: str,
-              confidence: float, user_id: Optional[int]) -> None:
-    # 权重：人工标注 10 / AI 高置信 3 / AI 低置信 1
-    if source == "manual":
-        weight = 10.0
-    elif confidence >= 0.9:
-        weight = 3.0
-    elif confidence >= 0.6:
-        weight = 1.5
-    else:
-        weight = 1.0
-
-    execute(
-        "INSERT INTO qa_votes "
-        "(question_id, answer_letter, answer_text, source, model, confidence, weight, user_id, created_at) "
-        "VALUES (?,?,?,?,?,?,?,?,?)",
-        (qid, letter, text, source, model, confidence, weight, user_id, now_ms()),
-    )
-
-
-def _aggregate(qid: int) -> None:
-    """按权重投票。占比高且票数够 → verified；平票 → conflict（检索时剔除）。
-
-    为什么不「上传即生效」：AI 会答错，OCR 也会错。任何一条都直接生效的话，
-    第二个人查到的就是错的，错误会自己强化。两阶段是题库质量的下限保障。
-    """
-    rows = query_all("SELECT answer_letter, answer_text, weight FROM qa_votes WHERE question_id = ?", (qid,))
-    if not rows:
-        return
-
-    tally: dict[str, float] = {}
-    texts: dict[str, str] = {}
-    for r in rows:
-        key = (r["answer_letter"] or "").strip().upper() or normalize(r["answer_text"])[:20]
-        tally[key] = tally.get(key, 0.0) + float(r["weight"] or 1)
-        texts.setdefault(key, r["answer_text"] or "")
-
-    total = sum(tally.values())
-    if total <= 0:
-        return
-
-    ordered = sorted(tally.items(), key=lambda kv: kv[1], reverse=True)
-    top_key, top_weight = ordered[0]
-    share = top_weight / total
-
-    vote_count = len(rows)
-    status = "pending"
-    if vote_count >= 3 and share >= 0.85:
-        status = "verified"
-    elif len(ordered) > 1 and share < 0.65:
-        status = "conflict"
-
-    execute(
-        "UPDATE qa_questions SET status = ?, answer_text = ?, quality = ? WHERE id = ?",
-        (status, texts.get(top_key, ""), round(share, 3), qid),
-    )
-
-    if top_key and len(top_key) <= 3:
-        execute("UPDATE qa_questions SET answer_letter = ? WHERE id = ?", (top_key, qid))
+    return {"question_id": 0, "merged": False, "status": "quarantined", "quarantined": True}
 
 
 # ============================================================ AI 提示词

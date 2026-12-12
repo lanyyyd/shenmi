@@ -37,7 +37,9 @@ public sealed class AppConfig
     public string? Token { get; set; }
     public string? Username { get; set; }
     public string? Nickname { get; set; }
-    public string? ModelId { get; set; }
+
+    /// <summary>上次选择的课程。题目、答案、权限都按课程隔离，没选课程不允许搜题。</summary>
+    public string? CourseId { get; set; }
 
     // ---- 识别 ----
     public ScreenRect? Region { get; set; }
@@ -51,14 +53,9 @@ public sealed class AppConfig
     /// <summary>
     /// 同一题判定：新指纹与上一题的相似度高于此值就认为没换题，不再请求接口。
     /// 曾经是 0.70，等于「题干像就跳过」，模板题全被吃掉，所以提到 0.95。
+    /// 指纹包含选项且保留顺序 —— 换序也算新题，避免同一屏被判成旧题。
     /// </summary>
     public double ChangeThreshold { get; set; } = 0.95;
-
-    /// <summary>
-    /// 题库命中阈值：低于此值改问 AI，宁慢不给错。
-    /// 服务端已经做了选项映射校验，这里不需要卡到 0.85 那么死。
-    /// </summary>
-    public double HitThreshold { get; set; } = 0.78;
 
     /// <summary>OCR 前的放大倍数。小字识别率靠它，不要低于 1.5。实际会用自适应倍数覆盖。</summary>
     public double OcrScale { get; set; } = 2.0;
@@ -69,8 +66,11 @@ public sealed class AppConfig
     /// </summary>
     public bool AutoVisionFallback { get; set; } = true;
 
-    /// <summary>保留最近 20 次识别样本（截图 + 文本）到 %LOCALAPPDATA%\QuickAnswer\diag，用于排查识别问题。</summary>
-    public bool SaveDiagnostics { get; set; } = true;
+    /// <summary>
+    /// 保留最近 20 次识别样本（截图 + 文本）到 %LOCALAPPDATA%\QuickAnswer\diag。
+    /// 默认关闭：截图里可能混着导航栏、聊天、个人信息；只有用户主动开启才留样。
+    /// </summary>
+    public bool SaveDiagnostics { get; set; }
 
     // ---- 呈现 ----
     /// <summary>true = 隐蔽模式（在题目上直接标注）；false = 悬浮窗。</summary>
@@ -146,10 +146,6 @@ public sealed class AppConfig
                     // 0.70 是旧的「同题」阈值，会把题干类似的相邻题当成同一题吞掉
                     if (Math.Abs(cfg.ChangeThreshold - 0.70) < 0.001)
                         cfg.ChangeThreshold = 0.95;
-
-                    // 0.85 是旧的题库命中阈值；服务端放宽了选项映射后，客户端同步下调
-                    if (Math.Abs(cfg.HitThreshold - 0.85) < 0.001)
-                        cfg.HitThreshold = 0.78;
 
                     return cfg;
                 }

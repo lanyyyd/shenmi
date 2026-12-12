@@ -23,9 +23,7 @@ from . import ws as ws_module
 from .config import UPLOAD_DIR, WEB_DIR
 from .db import init_db
 from .lan import LanDiscovery
-from .routers import (admin, ai, ai_image, auth, chat, client_settings, cloud, eat, gacha, group_files, lan,
-                      lan_transfer, level, mihoyo, points, qa, redpacket, save, steam, sync, tips, update,
-                      wallpapers)
+from .routers import (admin, ai, ai_image, auth, chat, client_settings, cloud, eat, gacha, group_files, lan, lan_transfer, level, mihoyo, points, qa, redpacket, save, steam, sync, tips, update, wallpapers, qa_v2)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger("gateway")
@@ -154,6 +152,7 @@ def health():
 
 
 # 业务路由
+app.include_router(qa_v2.router)
 app.include_router(auth.router)
 app.include_router(steam.router)
 app.include_router(cloud.router)

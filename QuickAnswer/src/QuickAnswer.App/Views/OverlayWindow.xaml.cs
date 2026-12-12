@@ -154,9 +154,12 @@ public sealed partial class OverlayWindow : Window
         bool choiceLike = result.TargetOptions.Count > 0 || result.Letter.Length > 0;
 
         SourceLabel.Text = result.Source.Length > 0 ? result.Source : "—";
-        Dot.Fill = new SolidColorBrush(result.Source == "题库"
-            ? Windows.UI.Color.FromArgb(255, 74, 222, 128)
-            : Windows.UI.Color.FromArgb(255, 96, 165, 250));
+        Dot.Fill = new SolidColorBrush(result.Source switch
+        {
+            "题库" => Windows.UI.Color.FromArgb(255, 74, 222, 128),
+            "题库·待核验" => Windows.UI.Color.FromArgb(255, 251, 191, 36),
+            _ => Windows.UI.Color.FromArgb(255, 96, 165, 250),
+        });
 
         if (choiceLike && result.Letter.Length > 0)
         {

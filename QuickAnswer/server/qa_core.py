@@ -11,18 +11,13 @@
 from __future__ import annotations
 
 import json
-import logging
 import re
-import sqlite3
-import sys
 import time
 import unicodedata
 from collections import Counter
 from typing import Any, Optional
 
 from .db import cursor, execute, query_all, query_one
-
-log = logging.getLogger("gateway.qa")
 
 # ============================================================ 建表
 
@@ -91,26 +86,17 @@ CREATE TABLE IF NOT EXISTS qa_prompts (
 """
 
 _schema_ready = False
-_init_error: Optional[str] = None
 
 
 def ensure_schema() -> None:
     """懒建表。放在首次请求里执行，避免依赖 main.py 的 startup 钩子。"""
-    global _schema_ready, _init_error
+    global _schema_ready
     if _schema_ready:
         return
-
-    try:
-        with cursor() as cur:
-            cur.executescript(SCHEMA_SQL)
-        _seed_defaults()
-        _schema_ready = True
-        _init_error = None
-    except Exception as exc:
-        # 记下来，/diag 能查到；否则只有一个 500，根本不知道哪一步炸的
-        _init_error = f"{type(exc).__name__}: {exc}"
-        log.warning("题库建表失败：%s", _init_error)
-        raise
+    with cursor() as cur:
+        cur.executescript(SCHEMA_SQL)
+    _seed_defaults()
+    _schema_ready = True
 
 
 def _seed_defaults() -> None:
@@ -124,45 +110,6 @@ def _seed_defaults() -> None:
 
 def now_ms() -> int:
     return int(time.time() * 1000)
-
-
-def diagnostics() -> dict:
-    """给 /diag 用：不抛异常，把能看到的状态全吐出来。"""
-    # 主动试着建一次表：这样第一次打开 /diag 就能看到「建表成功/失败」的真实结果，
-    # 而不是一片「缺失」让人以为模块没装
-    if not _schema_ready:
-        try:
-            ensure_schema()
-        except Exception:                                 # noqa: BLE001
-            pass                                          # 错误已经记进 _init_error
-
-    info: dict = {
-        "schema_ready": _schema_ready,
-        "init_error": _init_error,
-        "python": sys.version.split()[0],
-        "sqlite": sqlite3.sqlite_version,
-        "tables": {},
-        "ok": False,
-    }
-
-    try:
-        rows = query_all("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'qa_%'")
-        existing = {r["name"] for r in rows}
-
-        for t in ("qa_questions", "qa_variants", "qa_votes", "qa_models", "qa_prompts"):
-            if t not in existing:
-                info["tables"][t] = "缺失"
-                continue
-            try:
-                info["tables"][t] = int(query_one(f"SELECT COUNT(*) AS c FROM {t}")["c"])
-            except Exception as exc:                       # noqa: BLE001
-                info["tables"][t] = f"查询失败: {exc}"
-
-        info["ok"] = _schema_ready and all(isinstance(v, int) for v in info["tables"].values())
-    except Exception as exc:                              # noqa: BLE001
-        info["error"] = f"{type(exc).__name__}: {exc}"
-
-    return info
 
 
 # ============================================================ 文本处理
@@ -543,6 +490,33 @@ def _avg_option_similarity(local: list[dict], db: list[dict]) -> float:
 
 # ============================================================ 上报与投票
 
+# ============================================================ 旧版上报隔离
+
+_QUARANTINE_SQL = """
+CREATE TABLE IF NOT EXISTS qa_legacy_quarantine (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    legacy_id     INTEGER NOT NULL DEFAULT 0,
+    course_id     TEXT DEFAULT '',
+    type          TEXT DEFAULT '',
+    stem          TEXT DEFAULT '',
+    options       TEXT DEFAULT '[]',
+    answer_letter TEXT DEFAULT '',
+    answer_text   TEXT DEFAULT '',
+    raw_ocr       TEXT DEFAULT '',
+    reason        TEXT DEFAULT '',
+    created_at    INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_qlq_course ON qa_legacy_quarantine(course_id, id);
+CREATE INDEX IF NOT EXISTS idx_qlq_legacy ON qa_legacy_quarantine(legacy_id);
+"""
+
+def _ensure_quarantine() -> None:
+    # 不用模块级「已建过」标记：测试和多数据库场景下连接会换，
+    # 每次执行 CREATE TABLE IF NOT EXISTS 只是一次极轻的 SQL。
+    with cursor() as cur:
+        cur.executescript(_QUARANTINE_SQL)
+
+
 def contribute(
     stem: str,
     options: list[dict],
@@ -554,135 +528,64 @@ def contribute(
     confidence: float = 0.0,
     raw_ocr: str = "",
     user_id: Optional[int] = None,
+    force_verified: bool = False,
 ) -> dict:
-    """写库。同题不新增，转成一条投票。"""
+    """V1 上报入口：只进隔离区，不再写进可检索的题库。
+
+    V2 上线后，正常客户端走 /api/v2/qa/resolve，由服务端统一写入待核验题。
+    旧客户端仍会调到这里，但它们的原始 OCR 和字母答案一律不参与检索，
+    避免旧客户端把脏数据继续灌进题库。raw_ocr 参数只为兼容旧请求保留，值直接丢弃。
+    """
     ensure_schema()
+    _ensure_quarantine()
 
     stem_norm = normalize(stem)
     if len(stem_norm) < 4:
         return {"ok": False, "reason": "题干过短"}
 
-    rows = query_all(
-        "SELECT * FROM qa_questions WHERE status IN ('verified','pending') ORDER BY id DESC LIMIT 3000"
-    )
-
-    for row in rows:
-        if dice(stem_norm, row["stem_norm"] or "") >= 0.95:
-            _add_vote(row["id"], answer_letter, answer_text, source, model, confidence, user_id)
-
-            if raw_ocr:
-                execute(
-                    "INSERT INTO qa_variants (question_id, stem_norm, raw_ocr) VALUES (?,?,?)",
-                    (row["id"], stem_norm, raw_ocr[:4000]),
-                )
-
-            _aggregate(row["id"])
-            return {"question_id": row["id"], "merged": True, "status": _status_of(row["id"])}
-
-    qid = execute(
-        "INSERT INTO qa_questions "
-        "(type, stem, stem_norm, stem_head, options, answer_letter, answer_text, status, created_by, created_at) "
-        "VALUES (?,?,?,?,?,?,?,?,?,?)",
-        (qtype, stem, stem_norm, stem_norm[:8], json.dumps(options, ensure_ascii=False),
-         answer_letter, answer_text, "pending", user_id, now_ms()),
-    )
-
-    if raw_ocr:
-        execute("INSERT INTO qa_variants (question_id, stem_norm, raw_ocr) VALUES (?,?,?)",
-                (qid, stem_norm, raw_ocr[:4000]))
-
-    _add_vote(qid, answer_letter, answer_text, source, model, confidence, user_id)
-    _aggregate(qid)
-
-    return {"question_id": qid, "merged": False, "status": _status_of(qid)}
-
-
-def _status_of(qid: int) -> str:
-    row = query_one("SELECT status FROM qa_questions WHERE id = ?", (qid,))
-    return row["status"] if row else "pending"
-
-
-def _add_vote(qid: int, letter: Optional[str], text: str, source: str, model: str,
-              confidence: float, user_id: Optional[int]) -> None:
-    # 权重：人工标注 10 / AI 高置信 3 / AI 低置信 1
-    if source == "manual":
-        weight = 10.0
-    elif confidence >= 0.9:
-        weight = 3.0
-    elif confidence >= 0.6:
-        weight = 1.5
-    else:
-        weight = 1.0
-
     execute(
-        "INSERT INTO qa_votes "
-        "(question_id, answer_letter, answer_text, source, model, confidence, weight, user_id, created_at) "
-        "VALUES (?,?,?,?,?,?,?,?,?)",
-        (qid, letter, text, source, model, confidence, weight, user_id, now_ms()),
+        "INSERT INTO qa_legacy_quarantine "
+        "(legacy_id, course_id, type, stem, options, answer_letter, answer_text, "
+        " raw_ocr, reason, created_at) VALUES (0, '', ?, ?, ?, ?, ?, '', ?, ?)",
+        (qtype, stem, json.dumps(options, ensure_ascii=False), answer_letter,
+         answer_text, f"旧版上报（{source}）", now_ms()),
     )
 
-
-def _aggregate(qid: int) -> None:
-    """按权重投票。占比高且票数够 → verified；平票 → conflict（检索时剔除）。
-
-    为什么不「上传即生效」：AI 会答错，OCR 也会错。任何一条都直接生效的话，
-    第二个人查到的就是错的，错误会自己强化。两阶段是题库质量的下限保障。
-    """
-    rows = query_all("SELECT answer_letter, answer_text, weight FROM qa_votes WHERE question_id = ?", (qid,))
-    if not rows:
-        return
-
-    tally: dict[str, float] = {}
-    texts: dict[str, str] = {}
-    for r in rows:
-        key = (r["answer_letter"] or "").strip().upper() or normalize(r["answer_text"])[:20]
-        tally[key] = tally.get(key, 0.0) + float(r["weight"] or 1)
-        texts.setdefault(key, r["answer_text"] or "")
-
-    total = sum(tally.values())
-    if total <= 0:
-        return
-
-    ordered = sorted(tally.items(), key=lambda kv: kv[1], reverse=True)
-    top_key, top_weight = ordered[0]
-    share = top_weight / total
-
-    vote_count = len(rows)
-    status = "pending"
-    if vote_count >= 3 and share >= 0.85:
-        status = "verified"
-    elif len(ordered) > 1 and share < 0.65:
-        status = "conflict"
-
-    execute(
-        "UPDATE qa_questions SET status = ?, answer_text = ?, quality = ? WHERE id = ?",
-        (status, texts.get(top_key, ""), round(share, 3), qid),
-    )
-
-    if top_key and len(top_key) <= 3:
-        execute("UPDATE qa_questions SET answer_letter = ? WHERE id = ?", (top_key, qid))
+    return {"question_id": 0, "merged": False, "status": "quarantined", "quarantined": True}
 
 
 # ============================================================ AI 提示词
 
+# 视觉模式（整张截图直接交给多模态模型）用的提示词。
+# 和 build_prompt 那条路不共用：那边题干选项是现成的，只要填空；
+# 这边题目得模型自己从画面里找，所以必须显式交代「哪些内容不是题目」。
 DEFAULT_VISION_PROMPT = (
-    "你是答题助手。图片是一道题的截图，里面可能混着与题目无关的内容"
-    "（导航栏、广告、温馨提示、版权声明、聊天消息、水印）。\n"
-    "请自己找出题目与选项，给出正确答案。\n\n"
+    "你是答题助手。图片是一道题的截图，画面里可能混着与题目无关的内容"
+    "（导航栏、按钮、广告、温馨提示、版权声明、聊天消息、水印、页码）。\n\n"
+    "先从图里找出真正的「题干」和它的「全部选项」，再作答。\n\n"
     "要求：\n"
     "1. 只输出 JSON，不要 markdown 代码块，不要任何前后缀解释。\n"
-    '2. 格式：{"type":"choice|multi|judge|fill|short","answer_letter":"A","answer_text":"...",'
+    '2. 格式：{"type":"choice|multi|judge|fill|short","stem":"题干全文",'
+    '"options":[{"key":"A","text":"..."}],"answer_letter":"A","answer_text":"...",'
     '"explain":"不超过40字","confidence":0.0-1.0}\n'
-    "3. 只回答图片里真正的那道题，忽略提示语、广告、页码、按钮文字。\n"
-    "4. 选择题：answer_letter 用图片里选项的字母；字母看不清时 answer_text 给正确选项的文字。\n"
-    '5. 多选题：answer_letter 用英文逗号分隔，如 "A,C"。\n'
+    "3. type 判断：有 A/B/C/D 选项的是 choice；问「以下正确的有」「多选」的是 multi；"
+    "只有对错或 √/× 的是 judge；没有选项的是 fill 或 short。\n"
+    "4. 选择题：answer_letter 用图里选项的字母；answer_text 原样复制该选项文本。\n"
+    '5. 多选题：answer_letter 用英文逗号分隔，如 "A,C"，按字母升序。\n'
     '6. 判断题：answer_letter 固定为 "T" 或 "F"，answer_text 为 "正确" 或 "错误"。\n'
-    "7. 填空题/简答题：answer_letter 留空，answer_text 只给答案本身。\n"
-    "8. 图片里没有题目时，confidence 给 0，answer_text 写「未识别到题目」。"
+    "7. 填空题 / 简答题：answer_letter 留空，answer_text 只给答案本身。\n"
+    "8. stem 和 options 必须逐字抄图里的内容，不要改写、不要补全、不要自己编选项；"
+    "看不清就用最接近的字。\n"
+    "9. 只回答图里真正的那道题。「请仔细阅读」「本卷满分 100 分」这类提示语、"
+    "广告、页码、按钮文字都不是题目，不要拿来作答。\n"
+    '10. 图里确实没有题目时，confidence 给 0，answer_text 写「未识别到题目」。'
 )
 
 
 DEFAULT_PROMPTS: dict[str, str] = {
+    # 全新安装时写进 qa_prompts，之后可以在 /admin-qa.html 里改。
+    # 老库不会自动补这一行（_seed_defaults 只在建表时跑），
+    # 所以 build_vision_prompt 取不到就回落到上面的常量。
     "vision": DEFAULT_VISION_PROMPT,
     "default": (
         "你是答题助手。根据题目给出最可能的正确答案。\n\n"
@@ -709,9 +612,10 @@ def build_prompt(qtype: str, stem: str, options: list[dict]) -> str:
         (qtype,),
     )
     if not row:
+        # 这条兜底 SQL 是固定类型，没有占位符，不要再传 qtype（否则 sqlite3 报
+        # "Incorrect number of bindings supplied"，/api/v1/qa/solve 直接 500）。
         row = query_one(
             "SELECT template FROM qa_prompts WHERE type = 'default' AND enabled = 1 ORDER BY version DESC LIMIT 1",
-            (qtype,),
         )
 
     template = row["template"] if row else DEFAULT_PROMPTS["default"]
@@ -727,15 +631,17 @@ def build_prompt(qtype: str, stem: str, options: list[dict]) -> str:
 def build_vision_prompt() -> str:
     """视觉模式的提示词。
 
-    没有走 build_prompt：那条路要题干/选项去填空，而这里根本没有文本。
-    老库里的 qa_prompts 不会有 vision 这一行（_seed_defaults 只在建表时跑一次），
-    所以取不到就回落到代码里的 DEFAULT_VISION_PROMPT，保证升级后立刻能用。
+    没有复用 build_prompt：那条路需要 {{stem}} / {{options}} 去填空，
+    而视觉模式下手上一张图、没有任何文本。
+
+    老库里不会有 type='vision' 这一行（_seed_defaults 只在建表时跑过），
+    所以取不到就回落到代码里的 DEFAULT_VISION_PROMPT，保证升级后立刻可用。
     """
     ensure_schema()
 
     row = query_one(
         "SELECT template FROM qa_prompts WHERE type = 'vision' AND enabled = 1 "
-        "ORDER BY version DESC LIMIT 1"
+        "ORDER BY version DESC LIMIT 1",
     )
     if row and str(row["template"] or "").strip():
         return str(row["template"])
@@ -774,6 +680,52 @@ def get_model(model_id: Optional[str] = None) -> Optional[dict]:
 
     row = query_one("SELECT * FROM qa_models WHERE enabled = 1 ORDER BY sort ASC LIMIT 1")
     return dict(row) if row else None
+
+
+# 模型名里常见的「多模态」特征词。只用来猜，不做硬判断 ——
+# 各家命名太乱（qwen-vl / glm-4v / gpt-4o / gemini / claude-3-5-sonnet…），
+# 硬拦一定会误伤，猜错的代价只是多一次 400，看日志就能改。
+_VISION_NAME_HINTS = ("vl", "vision", "4o", "omni", "glm-4v", "gemini",
+                      "claude-3", "claude-4", "gpt-4.1")
+
+
+def looks_vision(model: dict) -> bool:
+    """这个模型的配置看起来能不能吃图片。"""
+    role = str(model.get("role") or "").lower()
+    name = str(model.get("model_name") or "").lower()
+    return "vision" in role or any(k in name for k in _VISION_NAME_HINTS)
+
+
+def get_vision_model(model_id: Optional[str] = None) -> Optional[dict]:
+    """挑一个能给图看的模型。
+
+    顺序：显式指定且确实像多模态 → role 标了 vision 的 → 显式指定的那个 → sort 最前的。
+
+    为什么不是「显式指定优先」：客户端的 model_id 来自设置页那个通用下拉，
+    用户可能选的是文本模型。图发过去上游直接 400，用户看到的只是「调用失败」，
+    根本想不到是选错模型。这里宁可换一个能看图的，也不要照着错误配置硬发。
+    """
+    ensure_schema()
+
+    explicit = None
+    if model_id:
+        row = query_one("SELECT * FROM qa_models WHERE id = ? AND enabled = 1", (model_id,))
+        if row:
+            explicit = dict(row)
+            if looks_vision(explicit):
+                return explicit
+
+    row = query_one(
+        "SELECT * FROM qa_models WHERE enabled = 1 AND lower(IFNULL(role,'')) LIKE '%vision%' "
+        "ORDER BY sort ASC LIMIT 1"
+    )
+    if row:
+        return dict(row)
+
+    if explicit is not None:
+        return explicit
+
+    return get_model()
 
 
 def save_model(model_id: str, name: str, base_url: str, api_key: str,

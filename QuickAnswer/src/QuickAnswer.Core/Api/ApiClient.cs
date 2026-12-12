@@ -1,7 +1,6 @@
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
-using System.Text;
 using System.Text.Json;
 using QuickAnswer.Core.Models;
 
@@ -26,7 +25,10 @@ public sealed class ApiException : Exception
 
 /// <summary>
 /// 后端访问。BaseUrl 指向用户自己的 shenmi-server 网关，
-/// 登录走它现有的 /api/auth/login，题库走 /api/v1/qa/*。
+/// 登录走它现有的 /api/auth/login，搜题走 /api/v2/qa/*。
+///
+/// 客户端不再上传原始 OCR、也不自己决定「答案算不算数」：
+/// 课程权限、选项映射、答案核验状态全部由服务端返回。
 /// </summary>
 public sealed class ApiClient : IDisposable
 {
@@ -48,7 +50,7 @@ public sealed class ApiClient : IDisposable
             AutomaticDecompression = DecompressionMethods.All,
         })
         {
-            Timeout = TimeSpan.FromSeconds(30),
+            Timeout = TimeSpan.FromSeconds(60),
         };
     }
 
@@ -128,200 +130,109 @@ public sealed class ApiClient : IDisposable
         }
     }
 
-    // ---------------------------------------------------------------- 题库
-
-    public async Task<SearchResponse?> SearchAsync(ParsedQuestion q, CancellationToken ct = default)
-    {
-        using var req = Request(HttpMethod.Post, "/api/v1/qa/search");
-        req.Content = JsonContent.Create(new SearchRequest
-        {
-            Stem = q.Stem,
-            Options = q.Options.Select(o => new OptionItem { Key = o.Key, Text = o.Text }).ToList(),
-            Type = TypeName(q.Type),
-            RawOcr = q.RawOcr,
-        }, options: JsonOpts);
-
-        using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
-        if (!resp.IsSuccessStatusCode)
-            return null;
-
-        var body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-        return JsonSerializer.Deserialize<SearchResponse>(body, JsonOpts);
-    }
-
-    /// <summary>流式求解。onDelta 用于「首字一到就先给用户反馈」。</summary>
-    public async Task<SolveResponse?> SolveAsync(
-        ParsedQuestion q, string? modelId, Action<string>? onDelta, CancellationToken ct = default)
-    {
-        using var req = Request(HttpMethod.Post, "/api/v1/qa/solve");
-        req.Content = JsonContent.Create(new
-        {
-            stem = q.Stem,
-            options = q.Options.Select(o => new { key = o.Key, text = o.Text }).ToList(),
-            type = TypeName(q.Type),
-            model_id = modelId,
-            raw_ocr = q.RawOcr,
-        }, options: JsonOpts);
-
-        using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct)
-            .ConfigureAwait(false);
-
-        if (!resp.IsSuccessStatusCode)
-        {
-            var err = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-            throw new ApiException(resp.StatusCode, ExtractDetail(err, resp.StatusCode));
-        }
-
-        return await ReadSolveStreamAsync(resp, onDelta, ct).ConfigureAwait(false);
-    }
+    // ---------------------------------------------------------------- 课程
 
     /// <summary>
-    /// 视觉模式：整块截图直接交给多模态模型，跳过 OCR。
-    ///
-    /// 图片以 base64 data URL 内联在请求里，不要求客户端能提供一个公网可访问的 URL ——
-    /// 内网环境、服务端没开静态目录时，公网 URL 那条路根本走不通。
-    /// 服务端收到后原样塞进 OpenAI 兼容的 image_url 内容块。
+    /// 拉当前账号可选的课程。返回 null 表示请求失败（路由不存在 / 服务端报错），
+    /// 返回空列表表示接口通了但后台还没建课 —— 两种情况的提示完全不同。
     /// </summary>
-    public async Task<SolveResponse?> SolveImageAsync(
-        string dataUrl, string? modelId, Action<string>? onDelta, CancellationToken ct = default)
-    {
-        using var req = Request(HttpMethod.Post, "/api/v1/qa/solve-image");
-        req.Content = JsonContent.Create(new
-        {
-            image = dataUrl,
-            model_id = modelId,
-        }, options: JsonOpts);
-
-        using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct)
-            .ConfigureAwait(false);
-
-        if (!resp.IsSuccessStatusCode)
-        {
-            var err = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-            throw new ApiException(resp.StatusCode, ExtractDetail(err, resp.StatusCode));
-        }
-
-        return await ReadSolveStreamAsync(resp, onDelta, ct).ConfigureAwait(false);
-    }
-
-    /// <summary>解 SSE。solve 与 solve-image 共用，别写两份 —— 半行 JSON、整包返回这些坑只该踩一次。</summary>
-    private async Task<SolveResponse?> ReadSolveStreamAsync(
-        HttpResponseMessage resp, Action<string>? onDelta, CancellationToken ct)
-    {
-        await using var stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-        using var reader = new StreamReader(stream, Encoding.UTF8);
-
-        SolveResponse? final = null;
-        var acc = new StringBuilder();
-
-        while (!reader.EndOfStream)
-        {
-            ct.ThrowIfCancellationRequested();
-            var line = await reader.ReadLineAsync(ct).ConfigureAwait(false);
-            if (string.IsNullOrWhiteSpace(line) || !line.StartsWith("data:", StringComparison.Ordinal))
-                continue;
-
-            var payload = line[5..].Trim();
-            if (payload.Length == 0 || payload == "[DONE]")
-                continue;
-
-            try
-            {
-                using var doc = JsonDocument.Parse(payload);
-                var root = doc.RootElement;
-
-                if (root.TryGetProperty("delta", out var d))
-                {
-                    var piece = d.GetString() ?? "";
-                    if (piece.Length > 0)
-                    {
-                        acc.Append(piece);
-                        onDelta?.Invoke(acc.ToString());
-                    }
-                }
-
-                if (root.TryGetProperty("done", out var done) && done.ValueKind == JsonValueKind.True)
-                {
-                    if (root.TryGetProperty("result", out var r))
-                    {
-                        final = new SolveResponse
-                        {
-                            Result = JsonSerializer.Deserialize<ApiAnswerDto>(r.GetRawText(), JsonOpts),
-                            Model = root.TryGetProperty("model", out var m) ? m.GetString() : null,
-                            ElapsedMs = root.TryGetProperty("elapsed_ms", out var e) ? e.GetInt64() : 0,
-                        };
-                    }
-                }
-            }
-            catch (JsonException)
-            {
-                // 半行数据，跳过
-            }
-        }
-
-        // 有些中转会忽略 stream 直接返回整包 JSON，这里兜一层
-        if (final is null && acc.Length > 0)
-        {
-            try
-            {
-                var dto = JsonSerializer.Deserialize<ApiAnswerDto>(acc.ToString(), JsonOpts);
-                if (dto is not null)
-                    final = new SolveResponse { Result = dto };
-            }
-            catch (JsonException)
-            {
-            }
-        }
-
-        return final;
-    }
-
-    /// <summary>上报题库。拿到答案后立即调用，不等任何后续操作。</summary>
-    public async Task ContributeAsync(
-        ParsedQuestion q, string? letter, string text, string? model, double confidence,
-        CancellationToken ct = default)
-    {
-        using var req = Request(HttpMethod.Post, "/api/v1/qa/contribute");
-        req.Content = JsonContent.Create(new ContributeRequest
-        {
-            Stem = q.Stem,
-            Options = q.Options.Select(o => new OptionItem { Key = o.Key, Text = o.Text }).ToList(),
-            Type = TypeName(q.Type),
-            AnswerLetter = string.IsNullOrWhiteSpace(letter) ? null : letter,
-            AnswerText = text,
-            Source = "ai",
-            Model = model,
-            Confidence = confidence,
-            RawOcr = q.RawOcr,
-        }, options: JsonOpts);
-
-        using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
-        // 上报失败不影响用户，吞掉即可（有日志即可，不阻塞主流程）
-    }
-
-    /// <summary>
-    /// 拉模型列表。返回 null 表示这次请求失败（路由不存在 / 服务端报错），
-    /// 返回空列表表示请求成功但后台还没配模型 —— 这两种情况对用户的提示完全不同。
-    /// </summary>
-    public async Task<List<ModelInfo>?> GetModelsAsync(CancellationToken ct = default)
+    public async Task<List<CourseInfo>?> GetCoursesAsync(CancellationToken ct = default)
     {
         try
         {
-            using var req = Request(HttpMethod.Get, "/api/v1/qa/models");
+            using var req = Request(HttpMethod.Get, "/api/v2/qa/courses");
             using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
             if (!resp.IsSuccessStatusCode)
                 return null;
 
             var body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-            var list = JsonSerializer.Deserialize<List<ModelInfo>>(body, JsonOpts);
-            if (list is null)
-                return null;
-
-            return list.Where(m => m.Enabled).ToList();
+            var dto = JsonSerializer.Deserialize<CourseListResponse>(body, JsonOpts);
+            return dto?.Items;
         }
         catch
         {
             return null;
+        }
+    }
+
+    // ---------------------------------------------------------------- 检索 / 答卷
+
+    /// <summary>
+    /// 统一入口：服务端先查已核验题、再查同指纹待核验答案，都没有才调模型。
+    /// 返回的 state 决定客户端怎么展示，不再用「相似度够不够」自己猜。
+    /// </summary>
+    public async Task<ResolveResponse> ResolveAsync(ResolveRequest request, CancellationToken ct = default)
+    {
+        using var req = Request(HttpMethod.Post, "/api/v2/qa/resolve");
+        req.Content = JsonContent.Create(request, options: JsonOpts);
+
+        using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        var body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+
+        if (!resp.IsSuccessStatusCode)
+            throw new ApiException(resp.StatusCode, ExtractDetail(body, resp.StatusCode));
+
+        var dto = JsonSerializer.Deserialize<ResolveResponse>(body, JsonOpts);
+        if (dto is null || string.IsNullOrWhiteSpace(dto.State))
+            throw new ApiException(resp.StatusCode, "检索返回内容无法解析");
+
+        return dto;
+    }
+
+    /// <summary>
+    /// 视觉模式只做「结构化转录」：模型把图里的题干和选项抄出来，不作答。
+    /// 客户端拿到后再走同一条 ResolveAsync，答案仍然来自题库或统一编排。
+    /// </summary>
+    public async Task<TranscribeResponse> TranscribeAsync(
+        string courseId, string dataUrl, CancellationToken ct = default)
+    {
+        using var req = Request(HttpMethod.Post, "/api/v2/qa/transcribe");
+        req.Content = JsonContent.Create(new
+        {
+            course_id = courseId,
+            image = dataUrl,
+        }, options: JsonOpts);
+
+        using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        var body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+
+        if (!resp.IsSuccessStatusCode)
+            throw new ApiException(resp.StatusCode, ExtractDetail(body, resp.StatusCode));
+
+        var dto = JsonSerializer.Deserialize<TranscribeResponse>(body, JsonOpts);
+        if (dto is null || string.IsNullOrWhiteSpace(dto.State))
+            throw new ApiException(resp.StatusCode, "转录返回内容无法解析");
+
+        return dto;
+    }
+
+    /// <summary>反馈答案有误。失败不阻塞用户，返回原因供状态栏提示。</summary>
+    public async Task<(bool Ok, string Message)> SendFeedbackAsync(
+        FeedbackRequest request, CancellationToken ct = default)
+    {
+        try
+        {
+            using var req = Request(HttpMethod.Post, "/api/v2/qa/feedback");
+            req.Content = JsonContent.Create(request, options: JsonOpts);
+
+            using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+            var body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+
+            if (!resp.IsSuccessStatusCode)
+                return (false, ExtractDetail(body, resp.StatusCode));
+
+            using var doc = JsonDocument.Parse(body);
+            if (doc.RootElement.TryGetProperty("ok", out var ok) && ok.ValueKind == JsonValueKind.True)
+                return (true, "");
+
+            var detail = doc.RootElement.TryGetProperty("detail", out var d)
+                ? d.GetString() ?? "反馈失败"
+                : "反馈失败";
+            return (false, detail);
+        }
+        catch (Exception ex)
+        {
+            return (false, ex.Message);
         }
     }
 
@@ -357,7 +268,7 @@ public sealed class ApiClient : IDisposable
         {
             HttpStatusCode.Unauthorized => "未登录或登录已过期",
             HttpStatusCode.Forbidden => "账号已被禁用",
-            HttpStatusCode.NotFound => "接口不存在——后端可能还没装题库模块，或服务器地址少了路径",
+            HttpStatusCode.NotFound => "接口不存在——后端可能还没装 V2 题库模块，或服务器地址少了路径",
             _ => snippet.Length > 0
                 ? $"服务端错误 HTTP {(int)status}：{snippet}"
                 : $"请求失败（HTTP {(int)status}）",

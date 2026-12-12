@@ -284,9 +284,12 @@ public sealed partial class StealthWindow : Window
             ? (result.Source.Length > 0 ? result.Source : "QuickAnswer")
             : (result.Source.Length > 0 ? $"{result.Source} · {result.Detail}" : result.Detail);
 
-        Dot.Fill = new SolidColorBrush(result.Source == "题库"
-            ? Windows.UI.Color.FromArgb(255, 74, 222, 128)
-            : Windows.UI.Color.FromArgb(255, 96, 165, 250));
+        Dot.Fill = new SolidColorBrush(result.Source switch
+        {
+            "题库" => Windows.UI.Color.FromArgb(255, 74, 222, 128),
+            "题库·待核验" => Windows.UI.Color.FromArgb(255, 251, 191, 36),
+            _ => Windows.UI.Color.FromArgb(255, 96, 165, 250),
+        });
 
         MeasureCard(hasLetter, letter, text);
 

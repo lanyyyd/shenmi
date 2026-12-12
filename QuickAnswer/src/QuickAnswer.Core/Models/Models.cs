@@ -40,7 +40,21 @@ public sealed class ParsedQuestion
     public QuestionType Type { get; set; } = QuestionType.Unknown;
     public string Stem { get; set; } = "";
     public List<OptionItem> Options { get; set; } = new();
+
+    /// <summary>
+    /// 本地诊断用的原始 OCR 文本。只写到本机 diag 目录，绝不上传 ——
+    /// 题目里混着导航栏、聊天、个人信息时，上传原件比识别错更糟。
+    /// </summary>
+    [JsonIgnore]
     public string RawOcr { get; set; } = "";
+
+    /// <summary>结构是否完整到可以送检索：单题块、题干非空、选项连续且非空。</summary>
+    [JsonIgnore]
+    public bool IsComplete { get; set; }
+
+    /// <summary>不完整的原因，直接展示给用户（例如「选项字母不连续，缺少 B」）。</summary>
+    [JsonIgnore]
+    public string IncompleteReason { get; set; } = "";
 
     /// <summary>题干所在行的矩形，用于填空题在下方写答案。</summary>
     [JsonIgnore]
@@ -65,10 +79,17 @@ public sealed class AnswerResult
     public string Text { get; set; } = "";
 
     public double Confidence { get; set; }
-    public string Source { get; set; } = "";     // "题库" / "AI"
-    public string Detail { get; set; } = "";     // "相似度 96% · 12ms" / "gpt-4o-mini · 1.3s"
+    public string Source { get; set; } = "";     // "题库" / "AI" / "待核验"
+    public string Detail { get; set; } = "";     // "题库已核验 · 12ms" / "AI · 1.3s"
     public long ElapsedMs { get; set; }
     public bool LowConfidence { get; set; }
+
+    // ---- V2 服务端语义，用于区分「已核验 / 待核验 / AI / 不可用」----
+    public string State { get; set; } = "";        // verified_hit / pending_hit / ai_answer / needs_review / unavailable
+    public string ReviewStatus { get; set; } = ""; // verified / pending / conflict
+    public string SaveStatus { get; set; } = "";   // saved / not_saved
+    public long QuestionId { get; set; }
+    public long RevisionId { get; set; }
 
     /// <summary>命中的本地选项（隐蔽模式据此画三角）。多选可能有多个。</summary>
     [JsonIgnore]
@@ -125,68 +146,82 @@ public sealed class AnswerResult
         return s;
     }
 
-    public static AnswerResult Fail(string reason) => new() { Source = "", Text = "", Detail = reason };
+    public static AnswerResult Fail(string reason, string state = "unavailable") => new()
+    {
+        Source = "",
+        Text = "",
+        Detail = reason,
+        State = state,
+    };
 }
 
-// ---------------- 网络契约 ----------------
+// ---------------- 网络契约（V2） ----------------
 
-public sealed class SearchRequest
-{
-    [JsonPropertyName("stem")] public string Stem { get; set; } = "";
-    [JsonPropertyName("options")] public List<OptionItem> Options { get; set; } = new();
-    [JsonPropertyName("type")] public string Type { get; set; } = "choice";
-    [JsonPropertyName("raw_ocr")] public string RawOcr { get; set; } = "";
-}
-
-public sealed class SearchResponse
-{
-    [JsonPropertyName("hit")] public bool Hit { get; set; }
-    [JsonPropertyName("question_id")] public long QuestionId { get; set; }
-    [JsonPropertyName("score")] public double Score { get; set; }
-    [JsonPropertyName("answer_letter")] public string? AnswerLetter { get; set; }
-    [JsonPropertyName("answer_text")] public string? AnswerText { get; set; }
-    [JsonPropertyName("option_map")] public Dictionary<string, string>? OptionMap { get; set; }
-    [JsonPropertyName("confidence")] public string? Confidence { get; set; }
-    [JsonPropertyName("source")] public string? Source { get; set; }
-    [JsonPropertyName("reason")] public string? Reason { get; set; }
-}
-
-public sealed class ApiAnswerDto
-{
-    [JsonPropertyName("type")] public string? Type { get; set; }
-    [JsonPropertyName("answer_letter")] public string? AnswerLetter { get; set; }
-    [JsonPropertyName("answer_text")] public string? AnswerText { get; set; }
-    [JsonPropertyName("explain")] public string? Explain { get; set; }
-    [JsonPropertyName("confidence")] public double Confidence { get; set; }
-}
-
-public sealed class SolveResponse
-{
-    [JsonPropertyName("result")] public ApiAnswerDto? Result { get; set; }
-    [JsonPropertyName("model")] public string? Model { get; set; }
-    [JsonPropertyName("elapsed_ms")] public long ElapsedMs { get; set; }
-}
-
-public sealed class ContributeRequest
-{
-    [JsonPropertyName("stem")] public string Stem { get; set; } = "";
-    [JsonPropertyName("options")] public List<OptionItem> Options { get; set; } = new();
-    [JsonPropertyName("type")] public string Type { get; set; } = "choice";
-    [JsonPropertyName("answer_letter")] public string? AnswerLetter { get; set; }
-    [JsonPropertyName("answer_text")] public string AnswerText { get; set; } = "";
-    [JsonPropertyName("source")] public string Source { get; set; } = "ai";
-    [JsonPropertyName("model")] public string? Model { get; set; }
-    [JsonPropertyName("confidence")] public double Confidence { get; set; }
-    [JsonPropertyName("raw_ocr")] public string RawOcr { get; set; } = "";
-}
-
-public sealed class ModelInfo
+public sealed class CourseInfo
 {
     [JsonPropertyName("id")] public string Id { get; set; } = "";
     [JsonPropertyName("name")] public string Name { get; set; } = "";
-    [JsonPropertyName("role")] public string? Role { get; set; }
-    [JsonPropertyName("enabled")] public bool Enabled { get; set; } = true;
     public override string ToString() => Name;
+}
+
+public sealed class CourseListResponse
+{
+    [JsonPropertyName("items")] public List<CourseInfo> Items { get; set; } = new();
+}
+
+public sealed class ResolveOption
+{
+    [JsonPropertyName("label")] public string Label { get; set; } = "";
+    [JsonPropertyName("text")] public string Text { get; set; } = "";
+}
+
+public sealed class ResolveRequest
+{
+    [JsonPropertyName("course_id")] public string CourseId { get; set; } = "";
+    [JsonPropertyName("request_id")] public string RequestId { get; set; } = "";
+    [JsonPropertyName("capture_id")] public string CaptureId { get; set; } = "";
+    [JsonPropertyName("type")] public string Type { get; set; } = "choice";
+    [JsonPropertyName("stem")] public string Stem { get; set; } = "";
+    [JsonPropertyName("options")] public List<ResolveOption> Options { get; set; } = new();
+}
+
+public sealed class ResolveResponse
+{
+    [JsonPropertyName("state")] public string State { get; set; } = "";
+    [JsonPropertyName("source")] public string? Source { get; set; }
+    [JsonPropertyName("question_id")] public long QuestionId { get; set; }
+    [JsonPropertyName("revision_id")] public long RevisionId { get; set; }
+    [JsonPropertyName("capture_id")] public string? CaptureId { get; set; }
+    [JsonPropertyName("request_id")] public string? RequestId { get; set; }
+    [JsonPropertyName("answer_texts")] public List<string> AnswerTexts { get; set; } = new();
+    [JsonPropertyName("screen_labels")] public List<string> ScreenLabels { get; set; } = new();
+    [JsonPropertyName("review_status")] public string? ReviewStatus { get; set; }
+    [JsonPropertyName("save_status")] public string? SaveStatus { get; set; }
+    [JsonPropertyName("detail")] public string? Detail { get; set; }
+    [JsonPropertyName("score")] public double Score { get; set; }
+    [JsonPropertyName("confidence")] public double Confidence { get; set; }
+    [JsonPropertyName("retryable")] public bool Retryable { get; set; }
+}
+
+public sealed class TranscribeResponse
+{
+    [JsonPropertyName("state")] public string State { get; set; } = "";
+    [JsonPropertyName("type")] public string? Type { get; set; }
+    [JsonPropertyName("stem")] public string? Stem { get; set; }
+    [JsonPropertyName("options")] public List<ResolveOption> Options { get; set; } = new();
+    [JsonPropertyName("confidence")] public double Confidence { get; set; }
+    [JsonPropertyName("model")] public string? Model { get; set; }
+    [JsonPropertyName("detail")] public string? Detail { get; set; }
+}
+
+public sealed class FeedbackRequest
+{
+    [JsonPropertyName("course_id")] public string CourseId { get; set; } = "";
+    [JsonPropertyName("question_id")] public long QuestionId { get; set; }
+    [JsonPropertyName("revision_id")] public long RevisionId { get; set; }
+    [JsonPropertyName("kind")] public string Kind { get; set; } = "wrong";
+    [JsonPropertyName("answer_option_ids")] public List<string> AnswerOptionIds { get; set; } = new();
+    [JsonPropertyName("note")] public string Note { get; set; } = "";
 }
 
 public sealed class LoginResponse

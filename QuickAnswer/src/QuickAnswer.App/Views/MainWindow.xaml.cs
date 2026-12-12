@@ -52,6 +52,13 @@ public sealed partial class MainWindow : Window
     private DateTime _lastTriggerUtc = DateTime.MinValue;
     private bool _working;
     private bool _ready;
+    private bool _clearOnStale;
+
+    private CancellationTokenSource? _requestCts;
+    private string _currentCaptureId = "";
+    private long _lastQuestionId;
+    private long _lastRevisionId;
+    private string _lastCourseId = "";
 
     public MainWindow()
     {
@@ -61,8 +68,8 @@ public sealed partial class MainWindow : Window
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(TitleBarArea);
 
-        WindowHelper.Resize(this, 420, 680);
-        WindowHelper.CenterOnScreen(this, 420, 680);
+        WindowHelper.Resize(this, 420, 700);
+        WindowHelper.CenterOnScreen(this, 420, 700);
         // 主窗口就是普通软件窗口：Alt+Tab 能看到、任务栏有图标。
         // 隐蔽只作用于悬浮窗和标注层，不该让用户找不到主程序。
         AppWindow.IsShownInSwitchers = true;
@@ -78,7 +85,6 @@ public sealed partial class MainWindow : Window
                 StatusLabel.Text = s;
                 ShowProgressOnOverlay(s);
             }),
-            AnswerReady = _ => { },
         };
 
         LoadConfigIntoUi();
@@ -111,7 +117,7 @@ public sealed partial class MainWindow : Window
             SetStatus("OCR：" + _ocr.Name, "#FF166534");
         }
 
-        _ = LoadModelsAsync();
+        _ = LoadCoursesAsync();
 
         // 上次是在监听状态就直接接着监听；没框选区域就别自动开跑
         bool resume = App.Config.AutoLoop && App.Config.Region is not null;
@@ -153,42 +159,71 @@ public sealed partial class MainWindow : Window
         UpdateStats();
     }
 
-    private async Task LoadModelsAsync()
+    private async Task LoadCoursesAsync()
     {
         try
         {
-            var models = await App.Api.GetModelsAsync();
+            var courses = await App.Api.GetCoursesAsync();
 
-            if (models is null)
+            if (courses is null)
             {
-                // 请求本身失败：多半是后端还没装题库模块，或者服务器地址少了路径
+                // 请求本身失败：多半是后端还没装 V2 模块，或者服务器地址少了路径
                 SetStatus("题库模块未就绪", "#FFDC2626");
-                PreviewAnswer.Text = "连不上题库接口，检查后端是否已部署 /admin-qa.html 那套模块";
-                PreviewDetail.Text = App.Config.ServerUrl + "/api/v1/qa/models";
+                PreviewAnswer.Text = "连不上 V2 题库接口，检查后端是否已部署并重启";
+                PreviewDetail.Text = App.Config.ServerUrl + "/api/v2/qa/courses";
                 SourceText.Text = "离线";
                 return;
             }
 
-            ModelBox.ItemsSource = models;
+            CourseBox.ItemsSource = courses;
 
-            if (models.Count == 0)
+            if (courses.Count == 0)
             {
-                PreviewAnswer.Text = "后台还没有配置 AI 模型";
-                PreviewDetail.Text = "去 " + App.Config.ServerUrl + "/admin-qa.html 添加一个";
+                PreviewAnswer.Text = "后台还没有可选的课程";
+                PreviewDetail.Text = "让管理员在 " + App.Config.ServerUrl + "/admin-qa.html 建课并授权";
+                SetStatus("未配置课程", "#FFD97706");
                 return;
             }
 
-            var current = models.FirstOrDefault(m => m.Id == App.Config.ModelId) ?? models.FirstOrDefault();
+            var current = courses.FirstOrDefault(c => c.Id == App.Config.CourseId)
+                          ?? courses.FirstOrDefault();
             if (current is not null)
             {
-                ModelBox.SelectedItem = current;
-                App.Config.ModelId = current.Id;
+                CourseBox.SelectedItem = current;
+                App.Config.CourseId = current.Id;
+                App.Config.Save();
+                SetStatus("已选择课程：" + current.Name, "#FF166534");
             }
         }
         catch (Exception ex)
         {
-            CrashLog.Write("MainWindow.LoadModels", ex);
+            CrashLog.Write("MainWindow.LoadCourses", ex);
         }
+    }
+
+    private void OnCourseChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (CourseBox.SelectedItem is not CourseInfo course)
+            return;
+
+        if (App.Config.CourseId == course.Id)
+            return;
+
+        App.Config.CourseId = course.Id;
+        App.Config.Save();
+
+        // 切课后旧答案、旧指纹、在途请求全部作废，避免把上一门课的答案显示到这一门课。
+        _requestCts?.Cancel();
+        _lastFrame = null;
+        _lastFingerprint = "";
+        _sameFrameTicks = 0;
+        _currentCaptureId = "";
+        _lastQuestionId = 0;
+        _lastRevisionId = 0;
+        FeedbackBtn.IsEnabled = false;
+        HideAllOverlays();
+
+        SetStatus("已切换课程：" + course.Name, "#FF166534");
     }
 
     // ---------------------------------------------------------------- 热键
@@ -276,8 +311,16 @@ public sealed partial class MainWindow : Window
         {
             try
             {
-                if (!_working && App.Config.Region is { } region)
+                if (_working)
+                {
+                    // 请求还没回来，但屏幕已经翻页：让在途 capture_id 失效，
+                    // 避免把上一题的答案显示到新页面上。
+                    InvalidateIfFrameFlipped();
+                }
+                else if (App.Config.Region is { } region)
+                {
                     await TickAsync(region, false, ct);
+                }
             }
             catch (OperationCanceledException)
             {
@@ -297,6 +340,24 @@ public sealed partial class MainWindow : Window
             {
                 break;
             }
+        }
+    }
+
+    /// <summary>请求在途时的轻量帧差：只判「是不是整页换了」，不做 OCR。</summary>
+    private void InvalidateIfFrameFlipped()
+    {
+        if (_currentCaptureId.Length == 0 || App.Config.Region is not { } region)
+            return;
+
+        var frame = ScreenCapturer.CaptureGray(region, FrameDiff.W, FrameDiff.H);
+        if (frame is null || _lastFrame is null)
+            return;
+
+        if (FrameDiff.HasChanged(_lastFrame, frame, FrameDiff.BusyCells))
+        {
+            _requestCts?.Cancel();
+            _currentCaptureId = "";
+            _clearOnStale = true;
         }
     }
 
@@ -363,6 +424,19 @@ public sealed partial class MainWindow : Window
         if (_working)
             return;
         _working = true;
+        _clearOnStale = false;
+
+        var courseId = App.Config.CourseId ?? "";
+        if (string.IsNullOrWhiteSpace(courseId))
+        {
+            _working = false;
+            Post(() => SetStatus("请先选择课程", "#FFDC2626"));
+            return;
+        }
+
+        _requestCts?.Dispose();
+        _requestCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var workCt = _requestCts.Token;
 
         // 这一帧是否真的换了题，要等 OCR 出来才知道。所以在确认之前不碰浮层 ——
         // 否则鼠标划过、滚动条动画都会让卡片闪一下「识别中…」再弹回上一题。
@@ -376,8 +450,8 @@ public sealed partial class MainWindow : Window
 
         try
         {
-            // 视觉模式不 OCR：整块图直接给多模态模型。换题判定靠上面的帧差，
-            // 所以这里不需要（也没有）文字指纹。
+            // 视觉模式不 OCR：整块图交给多模态模型做「结构化转录」，
+            // 拿到题干/选项后再走同一条 V2 检索链路。
             if (App.Config.Mode == WorkMode.Vision)
             {
                 progressed = true;
@@ -387,13 +461,15 @@ public sealed partial class MainWindow : Window
                     ShowProgressOnOverlay("AI 识图中…");
                 });
 
-                await RecognizeByVisionAsync(region, ct).ConfigureAwait(false);
-                answered = true;
+                var visionCaptureId = NewCaptureId();
+                answered = await RecognizeByVisionAsync(region, courseId, visionCaptureId, workCt)
+                    .ConfigureAwait(false)
+                    && IsCurrentCapture(visionCaptureId, courseId);
                 return;
             }
 
-            var outcome = await _pipeline.RunAsync(region, App.Config.OcrScale, ct).ConfigureAwait(false);
-            if (outcome is null || outcome.Lines.Count == 0 || ct.IsCancellationRequested)
+            var outcome = await _pipeline.RunAsync(region, App.Config.OcrScale, workCt).ConfigureAwait(false);
+            if (outcome is null || outcome.Lines.Count == 0 || workCt.IsCancellationRequested)
                 return;
 
             var question = QuestionParser.Parse(outcome.Lines);
@@ -429,8 +505,10 @@ public sealed partial class MainWindow : Window
                     _lastTriggerUtc = DateTime.UtcNow;
 
                     progressed = true;
-                    await RecognizeByVisionAsync(region, ct).ConfigureAwait(false);
-                    answered = true;
+                    var fallbackCaptureId = NewCaptureId();
+                    answered = await RecognizeByVisionAsync(region, courseId, fallbackCaptureId, workCt)
+                        .ConfigureAwait(false)
+                        && IsCurrentCapture(fallbackCaptureId, courseId);
                     return;
                 }
 
@@ -455,13 +533,22 @@ public sealed partial class MainWindow : Window
             _lastTriggerUtc = DateTime.UtcNow;
 
             // 确认是新题了，从这里开始才是用户要等的这段（查题库 / 问 AI）。
-            // 状态由 Orchestrator 一步步推过来（查题库… → AI 思考中…），
+            // 状态由 Orchestrator 一步步推过来（检索中… → AI 作答…），
             // 这条只是补上它发声之前的空档。
             progressed = true;
             Post(() => ShowProgressOnOverlay("正在查答案…"));
 
-            var result = await _orchestrator.ProcessAsync(question, ct).ConfigureAwait(false);
-            if (result is null || ct.IsCancellationRequested)
+            var captureId = NewCaptureId();
+            var requestId = Guid.NewGuid().ToString("N");
+            var result = await _orchestrator
+                .ProcessAsync(question, courseId, captureId, requestId, workCt)
+                .ConfigureAwait(false);
+
+            if (result is null || workCt.IsCancellationRequested)
+                return;
+
+            // 迟到响应：切了课程或已经开始识别下一帧，答案不再上屏。
+            if (!IsCurrentCapture(captureId, courseId))
                 return;
 
             Post(() => Render(question, result));
@@ -487,14 +574,28 @@ public sealed partial class MainWindow : Window
             // 空手回来（请求失败 / 被取消）：浮层退回上一题，
             // 否则「AI 思考中…」会一直挂着，看起来像卡死
             if (!answered && progressed)
-                Post(EndProgressOnOverlay);
+            {
+                if (_clearOnStale)
+                {
+                    _clearOnStale = false;
+                    Post(HideAllOverlays);
+                }
+                else
+                {
+                    Post(EndProgressOnOverlay);
+                }
+            }
 
             Post(() =>
             {
                 BusyBar.Visibility = Visibility.Collapsed;
-                if (StatusLabel.Text is "识别中…" or "查题库…" or "AI 思考中…" or "AI 识图中…")
+                if (StatusLabel.Text is "识别中…" or "检索中…" or "AI 转录题目…" or "AI 识图中…")
                     SetStatus("监听中", "#FF166534");
             });
+
+            var finished = _requestCts;
+            _requestCts = null;
+            finished?.Dispose();
         }
     }
 
@@ -504,24 +605,29 @@ public sealed partial class MainWindow : Window
     /// 不做灰度/二值化那套预处理 —— 那是给 OCR 引擎打工的，多模态模型看的本来就是
     /// 彩色原图，反倒要靠颜色分辨"红笔标出的正确选项"这类信息。
     /// </summary>
-    private async Task RecognizeByVisionAsync(ScreenRect region, CancellationToken ct)
+    private async Task<bool> RecognizeByVisionAsync(
+        ScreenRect region, string courseId, string captureId, CancellationToken ct)
     {
         var shot = ScreenCapturer.Capture(region);
         if (shot is null)
-            return;
+            return false;
 
         var fit = ImageCodec.Fit(shot, VisionMaxSide);
         var png = await ImageCodec.EncodePngAsync(fit).ConfigureAwait(false);
         if (png is null || ct.IsCancellationRequested)
-            return;
+            return false;
 
         _lastTriggerUtc = DateTime.UtcNow;
 
-        var result = await _orchestrator.ProcessImageAsync(ImageCodec.ToDataUrl(png), ct).ConfigureAwait(false);
-        if (ct.IsCancellationRequested)
-            return;
+        var result = await _orchestrator
+            .ProcessImageAsync(ImageCodec.ToDataUrl(png), courseId, captureId,
+                Guid.NewGuid().ToString("N"), ct)
+            .ConfigureAwait(false);
 
-        // 视觉模式没有题干和选项，伪造一个空壳只是为了复用 Render 的呈现逻辑
+        if (ct.IsCancellationRequested || !IsCurrentCapture(captureId, courseId))
+            return false;
+
+        // 视觉模式没有客户端的题干/选项，伪造一个空壳只是为了复用 Render 的呈现逻辑
         var shell = new ParsedQuestion
         {
             Type = result.Type,
@@ -530,6 +636,7 @@ public sealed partial class MainWindow : Window
         };
 
         Post(() => Render(shell, result));
+        return true;
     }
 
     // ---------------------------------------------------------------- 工作模式 / 测试
@@ -616,7 +723,7 @@ public sealed partial class MainWindow : Window
         };
 
         var btnOcr = new Button { Content = "测试 OCR" };
-        var btnVision = new Button { Content = "测试 AI 识图" };
+        var btnVision = new Button { Content = "测试视觉转录" };
 
         var buttons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
         buttons.Children.Add(btnOcr);
@@ -672,7 +779,9 @@ public sealed partial class MainWindow : Window
                 sb.AppendLine($"质量分 {outcome.Quality.Score:0.00}   {outcome.Variant} · {outcome.Scale:0.0}x · 第 {outcome.Attempts} 次 · {outcome.ElapsedMs}ms");
                 sb.AppendLine($"字数 {outcome.Quality.Chars} · 行 {outcome.Quality.Lines} · 中文 {outcome.Quality.ChineseRatio:P0} · 行高 {outcome.Quality.MedianLineHeight:0}px");
                 sb.AppendLine();
-                sb.AppendLine($"题型 {q.Type}    选项 {q.Options.Count}");
+                sb.AppendLine($"题型 {q.Type}    选项 {q.Options.Count}    完整 {(q.IsComplete ? "是" : "否")}");
+                if (!q.IsComplete)
+                    sb.AppendLine($"原因 {q.IncompleteReason}");
                 sb.AppendLine("题干：" + q.Stem.Replace("\n", " / "));
                 foreach (var o in q.Options)
                     sb.AppendLine($"    {o.Key}. {o.Text}");
@@ -696,10 +805,16 @@ public sealed partial class MainWindow : Window
         btnVision.Click += async (_, _) =>
         {
             Busy(true);
-            output.Text = "请求视觉模型…";
+            output.Text = "请求视觉模型转录…";
 
             try
             {
+                if (string.IsNullOrWhiteSpace(App.Config.CourseId))
+                {
+                    output.Text = "先选择课程，再测试视觉转录";
+                    return;
+                }
+
                 var s2 = ScreenCapturer.Capture(region);
                 if (s2 is null)
                 {
@@ -718,24 +833,25 @@ public sealed partial class MainWindow : Window
                 preview.Source = await ToSourceAsync(fit);
 
                 var sw = Stopwatch.StartNew();
-                var resp = await App.Api.SolveImageAsync(ImageCodec.ToDataUrl(png), App.Config.ModelId, null);
+                var tr = await App.Api.TranscribeAsync(
+                    App.Config.CourseId ?? "", ImageCodec.ToDataUrl(png));
                 sw.Stop();
 
-                var dto = resp?.Result;
-                if (dto is null)
+                if (tr.State != "transcribed")
                 {
-                    output.Text = $"模型没有返回可用答案（{sw.ElapsedMilliseconds}ms）";
+                    output.Text = $"转录失败（{tr.State}）：{tr.Detail ?? "模型没有返回可用题目"}";
                     return;
                 }
+
                 var sb = new StringBuilder();
-                sb.AppendLine($"模型 {resp?.Model ?? "?"} · 请求 {sw.ElapsedMilliseconds}ms · 服务端 {resp?.ElapsedMs ?? 0}ms");
+                sb.AppendLine($"模型 {tr.Model ?? "?"} · 请求 {sw.ElapsedMilliseconds}ms");
                 sb.AppendLine($"图片 {fit.Width}×{fit.Height} · PNG {png.Length / 1024} KB · base64 约 {png.Length * 4 / 3 / 1024} KB");
                 sb.AppendLine();
-                sb.AppendLine($"type       {dto.Type}");
-                sb.AppendLine($"letter     {dto.AnswerLetter}");
-                sb.AppendLine($"text       {dto.AnswerText}");
-                sb.AppendLine($"confidence {dto.Confidence:0.00}");
-                sb.AppendLine($"explain    {dto.Explain}");
+                sb.AppendLine($"type       {tr.Type}");
+                sb.AppendLine($"stem       {tr.Stem}");
+                foreach (var o in tr.Options)
+                    sb.AppendLine($"option     {o.Label}. {o.Text}");
+                sb.AppendLine($"confidence {tr.Confidence:0.00}");
 
                 output.Text = sb.ToString();
             }
@@ -745,7 +861,7 @@ public sealed partial class MainWindow : Window
             }
             catch (Exception ex)
             {
-                output.Text = "识图测试失败：" + ex.Message;
+                output.Text = "视觉转录测试失败：" + ex.Message;
             }
             finally
             {
@@ -778,7 +894,21 @@ public sealed partial class MainWindow : Window
 
     private void Render(ParsedQuestion question, AnswerResult result)
     {
+        // 课程名进详情：悬浮窗/隐蔽卡片上也应该能看出这条答案属于哪门课。
+        if (CourseBox.SelectedItem is CourseInfo course
+            && result.Detail.Length > 0
+            && !result.Detail.StartsWith(course.Name + " · ", StringComparison.Ordinal))
+        {
+            result.Detail = course.Name + " · " + result.Detail;
+        }
+
         UpdatePreview(question, result);
+
+        // 只有服务端给过 question_id 的答案才能反馈；纯本地失败没有可反馈对象。
+        _lastQuestionId = result.QuestionId;
+        _lastRevisionId = result.RevisionId;
+        _lastCourseId = App.Config.CourseId ?? "";
+        FeedbackBtn.IsEnabled = _lastQuestionId > 0;
 
         if (App.Config.StealthMode)
             ShowStealth(result);
@@ -837,10 +967,14 @@ public sealed partial class MainWindow : Window
     {
         if (result.Text.Length == 0 && result.Letter.Length == 0)
         {
-            PreviewLetter.Text = "!";
+            bool review = result.State == "needs_review";
+            PreviewLetter.Text = review ? "?" : "!";
             PreviewAnswer.Text = result.Detail;
             PreviewDetail.Text = "";
-            SourceText.Text = "失败";
+            SourceText.Text = review ? "待核验" : "失败";
+            SourceBadge.Background = new SolidColorBrush(review
+                ? Windows.UI.Color.FromArgb(255, 146, 64, 14)
+                : Windows.UI.Color.FromArgb(255, 127, 29, 29));
             return;
         }
 
@@ -854,8 +988,13 @@ public sealed partial class MainWindow : Window
         PreviewDetail.Text = result.Detail;
         SourceText.Text = result.Source.Length > 0 ? result.Source : "—";
 
-        SourceBadge.Background = new SolidColorBrush(
-            result.Source == "题库" ? Windows.UI.Color.FromArgb(255, 22, 101, 52) : Windows.UI.Color.FromArgb(255, 30, 41, 59));
+        SourceBadge.Background = new SolidColorBrush(result.Source switch
+        {
+            "题库" => Windows.UI.Color.FromArgb(255, 22, 101, 52),
+            "题库·待核验" => Windows.UI.Color.FromArgb(255, 180, 83, 9),
+            "AI" => Windows.UI.Color.FromArgb(255, 30, 64, 175),
+            _ => Windows.UI.Color.FromArgb(255, 30, 41, 59),
+        });
     }
 
     /// <summary>把运行状态写进当前这块浮层（隐蔽卡片或右下角小窗）。</summary>
@@ -903,20 +1042,34 @@ public sealed partial class MainWindow : Window
     }
 
     /// <summary>
-    /// 「是不是同一题」的指纹：题干 + 全部选项。
+    /// 「是不是同一题」的指纹：题型 + 题干 + 全部选项（含屏幕顺序）。
     ///
     /// 只比题干会被模板题骗过去 —— 「下列说法正确的是」这种句子在整张卷子里
     /// 重复十几次，光比题干就永远是同一题，新题被静默丢掉，用户只能手动识别。
     /// 选项也进指纹之后，题干雷同、选项不同的两道题会被正确区分开。
+    /// 注意：这里必须保留顺序，和题库指纹（排序后）的用途相反。
     /// </summary>
     private static string BuildFingerprint(ParsedQuestion q)
     {
         var sb = new StringBuilder(q.Stem ?? "");
+        sb.Append('|').Append(q.Type);
         foreach (var o in q.Options)
-            sb.Append('|').Append(o.Text);
+            sb.Append('|').Append(o.Key).Append(':').Append(o.Text);
 
         return TextNormalizer.Normalize(sb.ToString());
     }
+
+    /// <summary>开始处理一帧：生成新的 capture_id，同时让所有更早的在途响应失效。</summary>
+    private string NewCaptureId()
+    {
+        _currentCaptureId = Guid.NewGuid().ToString("N");
+        return _currentCaptureId;
+    }
+
+    private bool IsCurrentCapture(string captureId, string courseId)
+        => captureId.Length > 0
+           && string.Equals(captureId, _currentCaptureId, StringComparison.Ordinal)
+           && string.Equals(courseId, App.Config.CourseId, StringComparison.Ordinal);
 
     private static string Truncate(string s, int max)
     {
@@ -957,8 +1110,44 @@ public sealed partial class MainWindow : Window
 
     private async void OnRecognizeClick(object sender, RoutedEventArgs e) => await RecognizeOnceAsync();
 
+    private async void OnFeedbackClick(object sender, RoutedEventArgs e)
+    {
+        if (_lastQuestionId <= 0 || string.IsNullOrWhiteSpace(_lastCourseId))
+        {
+            SetStatus("没有可反馈的题目", "#FFD97706");
+            return;
+        }
+
+        FeedbackBtn.IsEnabled = false;
+        SetStatus("正在提交反馈…", "#FF2563EB");
+
+        var (ok, message) = await App.Api.SendFeedbackAsync(new FeedbackRequest
+        {
+            CourseId = _lastCourseId,
+            QuestionId = _lastQuestionId,
+            RevisionId = _lastRevisionId,
+            Kind = "wrong",
+            Note = "",
+        });
+
+        if (ok)
+        {
+            SetStatus("已反馈，管理员核对后会停止复用该答案", "#FF166534");
+            return;
+        }
+
+        FeedbackBtn.IsEnabled = true;
+        SetStatus("反馈失败：" + message, "#FFDC2626");
+    }
+
     private async Task RecognizeOnceAsync()
     {
+        if (string.IsNullOrWhiteSpace(App.Config.CourseId))
+        {
+            SetStatus("请先选择课程", "#FFDC2626");
+            return;
+        }
+
         if (App.Config.Region is not { } region)
         {
             SetStatus("请先框选题目区域", "#FFDC2626");
@@ -1033,7 +1222,7 @@ public sealed partial class MainWindow : Window
         Add("服务器", App.Config.ServerUrl);
         Add("今日", $"{App.Config.TodayCount} 题 · 命中 {App.Config.TodayHit}");
         Add("热键", "Alt+Q 识别 · Alt+W 循环 · Alt+D 隐蔽模式 · Alt+Shift+D 应急隐藏");
-        Add("后端自检", App.Config.ServerUrl + "/api/v1/qa/diag");
+        Add("后端自检", App.Config.ServerUrl + "/api/v2/qa/courses");
 
         panel.Children.Add(BuildOverlaySection());
         panel.Children.Add(BuildDiagnosticsSection());
@@ -1057,7 +1246,7 @@ public sealed partial class MainWindow : Window
 
         box.Children.Add(new TextBlock
         {
-            Text = "识别不准时，最近 20 次的截图和识别文本会留在这里。把这几个文件发出来，就能直接看出是字太小、深色底没反相、还是框选歪了。",
+            Text = "默认关闭。开启后，最近 20 次的截图和识别文本只留在本机，用于排查识别问题；截图里可能包含框选区域外的界面内容，别把目录发给不相关的人。",
             FontSize = 10.5,
             TextWrapping = TextWrapping.Wrap,
             Foreground = muted,
@@ -1349,6 +1538,7 @@ public sealed partial class MainWindow : Window
     private void DoLogout()
     {
         StopLoop();
+        _requestCts?.Cancel();
         HideAllOverlays();
 
         App.Config.Token = null;
@@ -1387,6 +1577,13 @@ public sealed partial class MainWindow : Window
         if (on && App.Config.Region is null)
         {
             SetStatus("请先框选题目区域", "#FFDC2626");
+            UpdateLoopButtons(false);
+            return;
+        }
+
+        if (on && string.IsNullOrWhiteSpace(App.Config.CourseId))
+        {
+            SetStatus("请先选择课程", "#FFDC2626");
             UpdateLoopButtons(false);
             return;
         }
@@ -1502,15 +1699,6 @@ public sealed partial class MainWindow : Window
     private static string DescribeOpacity(double percent)
         => percent <= 0 ? "0% · 无背景" : $"{(int)Math.Round(percent)}%";
 
-    private void OnModelChanged(object sender, SelectionChangedEventArgs e)
-    {
-        if (ModelBox.SelectedItem is ModelInfo m)
-        {
-            App.Config.ModelId = m.Id;
-            App.Config.Save();
-        }
-    }
-
     // ---------------------------------------------------------------- 状态显示
 
     private void SetStatus(string text, string colorHex)
@@ -1579,6 +1767,7 @@ public sealed partial class MainWindow : Window
     {
         ReleaseHotkeys();
         StopLoop();
+        _requestCts?.Cancel();
         HideAllOverlays();
     }
 }

@@ -15,9 +15,12 @@ QuickAnswer/
 │  ├─ QuickAnswer.Core/           纯逻辑：截图 / OCR / 解析 / 匹配 / 接口
 │  └─ QuickAnswer.App/            WinUI 3 界面
 └─ server/                        后端增量模块（装进 shenmi-server）
-   ├─ qa_core.py                  归一化 / 相似度 / 选项映射 / 检索 / 投票
-   ├─ qa_router.py                4 个客户端接口 + 管理接口
-   ├─ admin-qa.html               网页后台：模型 / 题库 / 提示词
+   ├─ qa_core.py                  V1 历史库 / 归一化 / 相似度 / 旧版上报隔离
+   ├─ qa_v2.py                    V2 课程 / 题目 / 稳定选项 / 待核验答案 / 审核
+   ├─ qa_router.py                V1 接口（只给旧客户端）
+   ├─ qa_v2_router.py             V2 接口（当前客户端）
+   ├─ migrate_v2.py               V1 题目 → V2 课程迁移
+   ├─ admin-qa.html               网页后台：课程 / 待审 / 反馈 / 模型 / 提示词
    └─ install.py                  一键装进 shenmi-server
 ```
 
@@ -30,21 +33,28 @@ cd QuickAnswer/server
 python install.py /path/to/shenmi-server
 ```
 
-脚本做三件事（幂等，重复执行安全）：
+脚本做这些事（幂等，重复执行安全）：
 
 1. `qa_core.py` → `server/app/qa_core.py`
-2. `qa_router.py` → `server/app/routers/qa.py`
-3. `admin-qa.html` → `web/admin-qa.html`
-4. 在 `server/app/main.py` 补一行 `include_router(qa.router)` 和 import
+2. `qa_v2.py` → `server/app/qa_v2.py`
+3. `qa_router.py` → `server/app/routers/qa.py`
+4. `qa_v2_router.py` → `server/app/routers/qa_v2.py`
+5. `migrate_v2.py` → `server/app/migrate_v2.py`
+6. `admin-qa.html` → `web/admin-qa.html`
+7. 在 `server/app/main.py` 补 `include_router(qa.router)` / `include_router(qa_v2.router)` 和 import
 
-表结构在首次请求时自动创建（`qa_questions` / `qa_variants` / `qa_votes` / `qa_models` / `qa_prompts`），
-**不需要手动执行任何 SQL**，也不会改动现有业务表。
+表结构在首次请求时自动创建（V1 的 `qa_questions` 只读保留；V2 新建
+`qa_courses` / `qa_questions_v2` / `qa_options_v2` / `qa_answer_revisions` /
+`qa_feedback` / `qa_outbox` 等），**不需要手动执行任何 SQL**，也不会改动现有业务表。
 
 重启后端，用管理员账号打开 `https://你的域名/admin-qa.html`：
 
-1. 先在「AI 模型」里加一个模型（`base_url` 填到域名级，如 `https://api.deepseek.com`，程序自己拼 `/chat/completions`）
-2. 题库一开始是空的，用户在客户端搜到新题后会自动落进来，状态为「待验证」
-3. 觉得 AI 答得不准，可以在「提示词」里改一版
+1. 先在「课程」里建一门课（公开或按用户授权）
+2. 在「AI 模型」里加一个模型（`base_url` 填到域名级，如 `https://api.deepseek.com`，程序自己拼 `/chat/completions`）；
+   识图模式还需要一个「能力 = 多模态」的模型
+3. V2 题库一开始是空的：用户搜到新题、或 AI 作答后会落进「待审 / 题目」
+4. 旧题迁移：`cd server && python -m app.migrate_v2 --course-id general --course-name 通用`
+   （默认只进隔离区；加 `--import-legacy` 才会导入选项完整、答案文本能定位的旧题）
 
 ---
 
@@ -62,9 +72,10 @@ dotnet publish  QuickAnswer/src/QuickAnswer.App/QuickAnswer.App.csproj -c Releas
 首次运行：
 
 1. 填服务器地址 + 账号密码（用你 shenmi 账号直接登）
-2. 点「框选题目区域」，把题干和全部选项一起框进去 —— 框完会自动弹出「测试识别」，
-   先看预览图是不是你要的那块，再点「测试 OCR」或「测试 AI 识图」确认认得准
-3. 选工作模式（OCR / AI 识图），点「开始」，翻到下一题时会自动识别；「暂停」随时停下
+2. 在「课程」下拉框选一门课（题目、答案、权限都按课程隔离）
+3. 点「框选题目区域」，把题干和全部选项一起框进去 —— 框完会自动弹出「测试识别」，
+   先看预览图是不是你要的那块，再点「测试 OCR」或「测试视觉转录」确认认得准
+4. 选工作模式（OCR / AI 识图），点「开始」，翻到下一题时会自动识别；「暂停」随时停下
 
 热键：`Alt+Q` 手动识别 · `Alt+W` 开关监听 · `Alt+D` 切隐蔽模式
 
@@ -74,19 +85,19 @@ dotnet publish  QuickAnswer/src/QuickAnswer.App/QuickAnswer.App.csproj -c Releas
 
 | 模式 | 路径 | 什么时候用 |
 |---|---|---|
-| **OCR 识别** | 截图 → PP-OCRv5（缺失时回退 Windows OCR）→ 题库 → AI | 默认。能命中题库（快且稳），流量小 |
-| **AI 识图** | 截图 → 直接发给多模态模型 | 排版乱、有公式图表、OCR 怎么调都认不准时 |
+| **OCR 识别** | 截图 → PP-OCRv5（缺失时回退 Windows OCR）→ 题块提取 → 题库 / AI | 默认。能命中题库（快且稳），流量小 |
+| **AI 识图** | 截图 → 多模态模型**结构化转录** → 题库 / AI | 排版乱、有公式图表、OCR 怎么调都认不准时 |
 
-识图模式**不走题库也不上报**：没有 OCR 文本就没有题干和选项，题库检索无从谈起；
-硬塞一张图进去只会污染题库。所以它的答案是 `Source = 视觉`，和题库命中的答案分得清。
+识图模式**只让模型抄题，不让它直接作答**：服务端把图里的题干和选项转成结构化 JSON，
+客户端再走同一条 V2 检索链路。这样识图也能命中题库、也能做选项乱序映射，
+而不是模型说什么用户就只能信什么。
 
-图片以 base64 data URL 内联在请求里（也支持传公网 URL），客户端会先缩到最长边 1600px 再发 ——
+图片以 base64 data URL 内联在请求里，客户端会先缩到最长边 1600px 再发 ——
 再大模型自己也会缩，白花 token。服务端不落盘、不入库，只在这一次请求的内存里过一遍。
 
-> 识图模式要求服务端已经更新到带 `/api/v1/qa/solve-image` 的版本。
+> 识图模式要求服务端已经更新到带 `/api/v2/qa/transcribe` 的版本。
 > 升级方法：在 `QuickAnswer/server` 下重跑一次 `python install.py <shenmi-server 根目录>`，
-> 然后重启服务。没更新时客户端会直接提示「服务端还没有 /solve-image 接口」。
-> 另外记得后台配置的模型本身得是多模态的。
+> 然后重启服务。另外记得后台配置一个「能力 = 多模态」的模型。
 
 ---
 
@@ -111,9 +122,10 @@ dotnet publish  QuickAnswer/src/QuickAnswer.App/QuickAnswer.App.csproj -c Releas
 移动超过 8 物理像素才算拖动，不会一拖就误触复制。自动复制可以在设置页关掉。
 
 **换题时有反馈**：确认是新题之后、答案回来之前，卡片先切成运行状态
-（`正在查答案…` → `查题库…` → `AI 思考中…`，左上角转圈），出答案再换回来。
+（`正在查答案…` → `检索中…` → `AI 作答…`，左上角转圈），出答案再换回来。
 请求失败或被取消会自动退回上一题，不会把状态语永久挂在卡片上。
 「是不是换了题」要 OCR 出来才知道，所以确认之前不碰卡片 —— 否则鼠标划过、滚动条动画都会让它闪一下。
+切课、重新框选、开始识别下一帧都会让更早的 `capture_id` 失效，迟到响应不再上屏。
 
 ---
 
@@ -129,12 +141,23 @@ dotnet publish  QuickAnswer/src/QuickAnswer.App/QuickAnswer.App.csproj -c Releas
 会被判成「画面没变」直接跳过 OCR —— 用户点了下一题却不出答案，只能手动识别。
 现在把框选区域缩到 64×64 逐格比，只要有 16 格亮度差超过 22 就算画面变了；
 「同一帧」还允许重试两次 OCR，防的是 OCR 偶尔把一帧读空。
-第二道闸门是文字指纹（题干 + 全部选项，3-gram Dice ≥ 0.95），
+第二道闸门是文字指纹（题型 + 题干 + **按屏幕顺序**的全部选项，3-gram Dice ≥ 0.95），
 只比题干会被「下列说法正确的是」这类模板题骗过去。
 
-**选项乱序映射**：题库按「选项文本」存答案，字母只是索引。用户屏幕上选项被打乱后，
-程序会做双向贪心匹配把字母翻译过来；只要有一项配不上就整体放弃、改问 AI。
+**题目身份和屏幕指纹相反**：题库指纹是「课程 + 题型 + 保真归一化题干 + **排序后**的选项文本多重集」，
+同一道题换序后仍是同一条记录；屏幕指纹保留顺序，换序就算新题，避免同一屏被判成旧题。
+
+**选项乱序映射**：题库按稳定 `option_id` 存答案，字母只是首次入库时的展示顺序。
+服务端先做精确指纹命中，再在课程内模糊召回；每个候选都构造「库选项 × 屏幕选项」相似度矩阵，
+做最大权重一对一匹配，答案从最佳配对翻译成本屏字母。选项数量不等、关键否定词、
+数字/单位、比较符冲突、或存在第二套同样合理的映射时，一律不自动命中。
 宁可贵 2 秒，不给错答案。
+
+**答案分三档，不共用一个「置信度」**：`verified` 参与精确和模糊命中；
+`pending`（AI 刚答的）只允许同课程、同指纹精确复用，并标「AI 参考 · 待核验」；
+`conflict` / `rejected` 退出自动复用。低可信答案只给当初问出它的人看。
+管理员在后台按稳定 `option_id` 核对后转 `verified`；用户点「答案有误」会立即把题降为
+`conflict`，停止继续扩散。
 
 **短选项要用编辑距离**：`打印机` 被 OCR 读成 `打即机` 时，3-gram 相似度是 **0**
 （两个字没有任何共同的三字片段），但编辑距离是 0.667。所以 5 字以内走编辑距离，
@@ -143,8 +166,9 @@ dotnet publish  QuickAnswer/src/QuickAnswer.App/QuickAnswer.App.csproj -c Releas
 **换题预筛**：每秒截一次图但基本不做 OCR —— 先缩成 64×64 灰度，
 和上一帧逐格比，没变就直接返回。静止时 CPU 占用不到 1%。
 
-**题库两阶段**：AI 答完立刻上传，但状态是 `pending`；同题累到 3 票且占比 85% 才转
-`verified`。上传即生效的话，AI 的一次错误会被后面所有人继承并放大。
+**题块提取先判完整性**：按几何位置把 OCR 行聚成行、从 A 开始找成组选项，
+字母必须严格连续；下一题号、按钮、明显行距或退回左边界都算选项区终点。
+不完整（缺 B、末项吞了「下一题」、一屏多题）就提示重框，不把残缺题送去问模型。
 
 **防截屏**：`SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)`，让 DWM 合成时跳过窗口。
 不注入、不 hook 任何进程，也不会被杀软拦。**但它防不了进程枚举** —— 对方如果开着
@@ -170,11 +194,12 @@ Soft / Sharp 两条通路都跑一遍，按得分取高的那份；分数还不�
 
 打分（`OcrQuality`）优先使用引擎返回的真实置信度（PP-OCRv5），Windows OCR 没有置信度时
 退回字数、中文占比、行数、行高中位数的启发式评分。低于 0.45 视为不可信：
-默认会先用 AI 识图兜底一次（`AutoVisionFallback`，可在 config.json 关闭），
-关掉则提示「这块看不清，建议重新框选」——把糊图送去问 AI，容易拿回一个看起来很确定的错答案。
+默认会让视觉模型把这块图转录成结构化的题干/选项，再走同一条检索
+（`AutoVisionFallback`，可在 config.json 关闭），关掉则提示「这块看不清，建议重新框选」。
 
-识别不准时去「设置 → 识别诊断 → 打开诊断目录」，最近 20 次的**实际送进 OCR 的截图**
-和识别文本都在里面。看一张图就知道是字太小、深色底、还是框选歪了，不用靠猜。
+识别不准时去「设置 → 识别诊断」打开留样，最近 20 次的**实际送进 OCR 的截图**
+和识别文本会写进本地 `%LOCALAPPDATA%\QuickAnswer\diag`（默认关闭）。
+看一张图就知道是字太小、深色底、还是框选歪了，不用靠猜。留样只在本机，不会上传。
 
 ---
 
