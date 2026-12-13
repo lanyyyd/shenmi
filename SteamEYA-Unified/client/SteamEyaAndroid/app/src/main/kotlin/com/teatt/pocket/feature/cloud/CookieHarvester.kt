@@ -171,10 +171,13 @@ object CookieHarvester {
             .filter { it.isNotBlank() }
             .distinct()
         hosts.forEach { host ->
+            // 删除时路径要和旧 Cookie 对得上：/passport 下存的旧值用 path=/ 删不掉，
+            // 它会以更具体的路径盖过新写入的根路径 Cookie。
+            val path = Uri.parse(host).path?.takeIf { it.isNotBlank() } ?: "/"
             names.forEach { name ->
                 runCatching {
-                    manager.setCookie(host, "$name=deleted; Max-Age=0; path=/")
-                    manager.setCookie(host, "$name=deleted; Max-Age=0; domain=.$root; path=/")
+                    manager.setCookie(host, "$name=deleted; Max-Age=0; path=$path")
+                    manager.setCookie(host, "$name=deleted; Max-Age=0; domain=.$root; path=$path")
                 }
             }
         }
