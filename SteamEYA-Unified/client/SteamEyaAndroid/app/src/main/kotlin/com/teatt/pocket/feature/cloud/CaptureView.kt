@@ -301,8 +301,15 @@ fun CaptureView(
             ) {
                 TextButton(
                     onClick = {
-                        val domains = CookieHarvester.domainsFor(game.key, startUrl)
+                        val domains = CookieHarvester.domainsFor(game.key, startUrl).toMutableList()
                         val view = webView
+                        if (douyin) {
+                            // 当前页可能是带 path 的登录/云游戏页，按它的 URL 再抓一次，
+                            // 补上 Path 限定或某个子域 host-only 的 Cookie。
+                            view?.url?.takeIf {
+                                it.startsWith("http") && it.contains("douyin", ignoreCase = true)
+                            }?.let { if (it !in domains) domains.add(it) }
+                        }
                         if (view == null) {
                             val cookies = CookieHarvester.harvest(domains)
                             if (douyin) {
@@ -433,6 +440,15 @@ private fun douyinDesktopJs(scalePercent: Int): String {
   setGet(screen, Screen.prototype, 'availHeight', 1080);
   setGet(window, Window.prototype, 'outerWidth', 1280);
   setGet(window, Window.prototype, 'outerHeight', 800);
+  // 登录组件常直接读 innerWidth / clientWidth 判断桌面还是手机，光改 meta viewport 不够。
+  setGet(window, Window.prototype, 'innerWidth', 1024);
+  try {
+    var de = document.documentElement;
+    if (de) {
+      Object.defineProperty(de, 'clientWidth', {get: function () { return 1024; }, configurable: true});
+    }
+  } catch (e) {}
+  try { delete window.orientation; } catch (e) {}
   try {
     var vp = document.querySelector('meta[name="viewport"]');
     if (!vp) {

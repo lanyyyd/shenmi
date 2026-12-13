@@ -39,6 +39,11 @@ object CookieHarvester {
         "https://douyin.com",
         "https://passport.douyin.com",
         "https://www.douyin.com/passport",
+        "https://cloudgame.douyin.com",
+        "https://sso.douyin.com",
+        "https://webcast.douyin.com",
+        "https://live.douyin.com",
+        "https://m.douyin.com",
         "https://www-hj.douyin.com",
         "https://imapi.douyin.com"
     )
@@ -73,6 +78,14 @@ object CookieHarvester {
             val raw = runCatching { manager.getCookie(domainUrl) }.getOrNull()
             if (raw.isNullOrBlank()) return@forEach
             val host = runCatching { Uri.parse(domainUrl).host }.getOrNull().orEmpty()
+            // CookieManager 只能按 URL 问，拿不到 Cookie 的真实 domain；
+            // 抖音统一记成 .douyin.com，和电脑端 CDP 抓到的域保持一致，
+            // 避免 www/passport/cloudgame 各自一组、上号时带不全。
+            val cookieDomain = if (host == "douyin.com" || host.endsWith(".douyin.com")) {
+                ".douyin.com"
+            } else {
+                host
+            }
 
             raw.split(";").forEach { pair ->
                 val index = pair.indexOf('=')
@@ -82,7 +95,7 @@ object CookieHarvester {
                 if (name.isEmpty() || value.isEmpty()) return@forEach
                 if (!COOKIE_NAME.matches(name)) return@forEach
                 if (value.any { it == ';' || it == '\r' || it == '\n' }) return@forEach
-                collected.putIfAbsent(name, CookieDto(name = name, value = value, domain = host, path = "/"))
+                collected.putIfAbsent(name, CookieDto(name = name, value = value, domain = cookieDomain, path = "/"))
             }
         }
 

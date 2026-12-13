@@ -362,7 +362,12 @@ class CloudPlayActivity : ComponentActivity() {
                 ).show()
             }
             CookieHarvester.inject(game, startUrl, result.getOrNull()?.cookies.orEmpty())
-            if (!isFinishing) webView.loadUrl(startUrl)
+            // CookieManager.setCookie 是异步落库的：立刻 loadUrl 时首屏请求可能还没带上
+            // sessionid，抖音会先按未登录渲染，之后再补 Cookie 也不会自动刷新。
+            CookieManager.getInstance().flush()
+            webView.postDelayed({
+                if (!isFinishing) webView.loadUrl(startUrl)
+            }, 500)
         }
     }
 
