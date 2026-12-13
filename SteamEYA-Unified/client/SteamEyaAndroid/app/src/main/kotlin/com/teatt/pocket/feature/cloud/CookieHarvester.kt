@@ -153,8 +153,23 @@ object CookieHarvester {
         val origin = "https://$root/"
         // 每个具体域名删一次（清掉 host-only 的旧值），再按根域删一次（清掉 domain 级旧值）
         val hosts = domainsFor(game, url).ifEmpty { listOf(origin) }
+        // 抖音换号时旧账号可能留下这次没抓到的 Cookie 名（例如某个子域独有的票据），
+        // 只删「本次要写入的名字」会漏掉它们。先把抖音域下现有 Cookie 名全部读出来一起删，
+        // 等价于电脑端上号前的 profile 清理；其它游戏仍只删登录相关项。
+        val existing = if (root == "douyin.com") {
+            hosts.flatMap { host ->
+                runCatching { manager.getCookie(host) }.getOrNull()
+                    ?.split(";")
+                    ?.mapNotNull { it.substringBefore("=").trim().takeIf(String::isNotEmpty) }
+                    ?: emptyList()
+            }
+        } else {
+            emptyList()
+        }
         // 已知登录 Cookie + 本次要写入的 Cookie 名（异环/B站等非米哈游站点靠后半部分覆盖）
-        val names = (AUTH_COOKIE_NAMES + cookies.map { it.name }).filter { it.isNotBlank() }.distinct()
+        val names = (AUTH_COOKIE_NAMES + cookies.map { it.name } + existing)
+            .filter { it.isNotBlank() }
+            .distinct()
         hosts.forEach { host ->
             names.forEach { name ->
                 runCatching {
