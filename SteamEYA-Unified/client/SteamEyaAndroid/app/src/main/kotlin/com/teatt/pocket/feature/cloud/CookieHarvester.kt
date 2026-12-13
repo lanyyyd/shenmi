@@ -33,13 +33,18 @@ object CookieHarvester {
         "https://api.bilibili.com"
     )
 
-    /** 抖音登录票据分散在 www / passport / 裸域，逐个问一遍才不会漏 sessionid。 */
+    /** 抖音登录票据分散在 www / passport / 裸域 / 直播和 IM 域，逐个问一遍才不会漏 sessionid。 */
     private val DOUYIN = listOf(
         "https://www.douyin.com",
         "https://douyin.com",
         "https://passport.douyin.com",
-        "https://www.douyin.com/passport"
+        "https://www.douyin.com/passport",
+        "https://www-hj.douyin.com",
+        "https://imapi.douyin.com"
     )
+
+    /** Cookie 名和值里出现这些字符时 WebView / 服务端都会静默丢弃，抓了也没用。 */
+    private val COOKIE_NAME = Regex("^[!#$%&'*+.^_`|~\\w-]+$")
 
     /** 按游戏挑要遍历的域名；自定义游戏用它自己的地址推父域。 */
     fun domainsFor(game: String, url: String): List<String> = when (game) {
@@ -75,6 +80,8 @@ object CookieHarvester {
                 val name = pair.substring(0, index).trim()
                 val value = pair.substring(index + 1).trim()
                 if (name.isEmpty() || value.isEmpty()) return@forEach
+                if (!COOKIE_NAME.matches(name)) return@forEach
+                if (value.any { it == ';' || it == '\r' || it == '\n' }) return@forEach
                 collected.putIfAbsent(name, CookieDto(name = name, value = value, domain = host, path = "/"))
             }
         }
@@ -150,5 +157,48 @@ object CookieHarvester {
             }
         }
         manager.flush()
+    }
+}
+
+/**
+ * 抖音登录态判断，口径和 DouyinDataReview 的 sessionCookies() 对齐：
+ *  - 登录票据认 sessionid / sessionid_ss / sid_tt / sid_guard 任意一个；
+ *  - 能解析 sid_guard 时按「创建时间 + 有效秒数」判断过期；
+ *  - 其它平台的 Cookie 不参与这套判断。
+ */
+object DouyinAuth {
+
+    private val LOGIN_NAMES = setOf("sessionid", "sessionid_ss", "sid_tt", "sid_guard")
+
+    fun hasLogin(cookies: List<CookieDto>): Boolean =
+        cookies.any { it.name.lowercase() in LOGIN_NAMES && it.value.isNotBlank() }
+
+    /** sid_guard 形如 hash|创建时间戳|有效秒数|到期字符串；解析不了返回 0。 */
+    fun expiresAt(cookies: List<CookieDto>): Long {
+        val raw = cookies.firstOrNull { it.name == "sid_guard" }?.value
+            ?.replace("%7C", "|", ignoreCase = true)
+            ?: return 0L
+        val parts = raw.split("|")
+        if (parts.size < 3) return 0L
+        val created = parts[1].toLongOrNull() ?: return 0L
+        val ttl = parts[2].toDoubleOrNull()?.toLong() ?: return 0L
+        if (created <= 0L || ttl <= 0L) return 0L
+        return (created + ttl) * 1000L
+    }
+
+    fun isExpired(cookies: List<CookieDto>, now: Long = System.currentTimeMillis()): Boolean {
+        val expiresAt = expiresAt(cookies)
+        return expiresAt > 0L && now >= expiresAt
+    }
+
+    /** 返回 null 表示可以上传；否则是给用户看的原因。 */
+    fun check(cookies: List<CookieDto>): String? {
+        if (!hasLogin(cookies)) {
+            return "没检测到抖音登录状态，请先在页面完成登录（扫码 / 验证码 / 密码均可）"
+        }
+        if (isExpired(cookies)) {
+            return "抖音登录凭证已过期，请重新登录后再抓取"
+        }
+        return null
     }
 }

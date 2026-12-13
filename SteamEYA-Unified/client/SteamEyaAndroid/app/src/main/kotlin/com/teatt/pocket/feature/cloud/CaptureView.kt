@@ -1,6 +1,7 @@
 package com.teatt.pocket.feature.cloud
 
 import android.annotation.SuppressLint
+import android.content.Context
 import android.graphics.Color as AndroidColor
 import android.view.ViewGroup
 import android.webkit.CookieManager
@@ -43,6 +44,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -77,8 +79,14 @@ fun CaptureView(
     var webView by remember { mutableStateOf<WebView?>(null) }
     var progress by remember { mutableStateOf(0) }
     var comboHint by remember { mutableStateOf("") }
-    val startUrl = game.url.ifBlank { "https://ys.mihoyo.com/cloud/" }
+    val douyin = isDouyinGame(game)
+    // 抖音统一打开 www 首页：桌面版登录框才会默认展示扫码。
+    val startUrl = if (douyin) "https://www.douyin.com/" else game.url.ifBlank { "https://ys.mihoyo.com/cloud/" }
     val needCombo = game.key == "genshin" || game.key == "starrail"
+    // 手机屏幕按 1024 CSS px 的桌面视口渲染，再整体缩放回来；
+    // 否则即使伪装了 UA，响应式页面仍会按手机宽度把扫码入口换成手机号登录。
+    val desktopScale = ((LocalConfiguration.current.screenWidthDp / 1024f) * 100)
+        .toInt().coerceIn(25, 100)
 
     BackHandler {
         val view = webView
@@ -140,7 +148,8 @@ fun CaptureView(
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    "登录并进入云游戏后，点底部按钮抓取（协议会自动勾选）",
+                    if (douyin) "已按桌面版加载抖音网页，登录后点底部抓取"
+                    else "登录并进入云游戏后，点底部按钮抓取（协议会自动勾选）",
                     fontSize = 11.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -179,16 +188,23 @@ fun CaptureView(
                         setSupportMultipleWindows(false)
                         javaScriptCanOpenWindowsAutomatically = true
                         mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                        setSupportZoom(true)
+                        builtInZoomControls = true
+                        displayZoomControls = false
                         // 桌面 UA：部分云游戏登录页对移动端 UA 会跳转到下载 App 页。
-                        // 抖音固定用桌面 Edge UA，否则可能不渲染扫码/登录弹窗。
-                        userAgentString = if (
-                            game.url.contains("douyin", ignoreCase = true) ||
-                            game.name.contains("抖音")
-                        ) {
-                            DouyinDesktopUserAgent
+                        // 抖音必须用和当前 WebView 内核一致的桌面 Chrome UA：
+                        // 写死一个比内核新的版本（或带 Edg）会被判定成伪装，登录框退回手机号验证码。
+                        userAgentString = if (douyin) {
+                            douyinDesktopUserAgent(ctx)
                         } else {
                             userAgentString.replace("Mobile", "").replace("Android", "")
                         }
+                    }
+
+                    if (douyin) {
+                        // 先按桌面视口缩放，再把 UA-CH / 触摸能力伪装成桌面；
+                        // 只改 UA 不改 client hints，抖音仍会走移动端登录分支。
+                        setInitialScale(desktopScale)
                     }
 
                     CookieManager.getInstance().apply {
@@ -198,10 +214,14 @@ fun CaptureView(
 
                     // 在页面脚本执行前注入，才能拿到登录后第一次云游戏请求里的 combo_token；
                     // AGREE_ONLY_JS 负责自动勾选用户协议（登录页在 iframe 里也能生效）
+                    val desktopJs = if (douyin) douyinDesktopJs(desktopScale) else ""
                     val hooked = WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT) &&
                         runCatching {
                             WebViewCompat.addDocumentStartJavaScript(web, COMBO_HOOK_JS, setOf("*"))
                             WebViewCompat.addDocumentStartJavaScript(web, AGREE_ONLY_JS, setOf("*"))
+                            if (douyin) {
+                                WebViewCompat.addDocumentStartJavaScript(web, desktopJs, setOf("*"))
+                            }
                         }.isSuccess
 
                     webChromeClient = object : WebChromeClient() {
@@ -217,6 +237,20 @@ fun CaptureView(
                             if (!hooked) {
                                 runCatching { view.evaluateJavascript(COMBO_HOOK_JS, null) }
                                 runCatching { view.evaluateJavascript(AGREE_ONLY_JS, null) }
+                                if (douyin) runCatching { view.evaluateJavascript(desktopJs, null) }
+                            }
+                        }
+
+                        override fun onPageFinished(view: WebView, url: String?) {
+                            super.onPageFinished(view, url)
+                            if (douyin) {
+                                // 部分页面会在 hydration 时重写 meta viewport，加载完再压一次。
+                                runCatching { view.evaluateJavascript(desktopJs, null) }
+                                runCatching {
+                                    view.evaluateJavascript(
+                                        "window.dispatchEvent(new Event('resize'));true;", null
+                                    )
+                                }
                             }
                         }
 
@@ -270,8 +304,23 @@ fun CaptureView(
                         val domains = CookieHarvester.domainsFor(game.key, startUrl)
                         val view = webView
                         if (view == null) {
-                            onHarvest(CookieHarvester.harvest(domains), "")
+                            val cookies = CookieHarvester.harvest(domains)
+                            if (douyin) {
+                                DouyinAuth.check(cookies)?.let {
+                                    comboHint = it
+                                    return@TextButton
+                                }
+                            }
+                            onHarvest(cookies, "")
                             return@TextButton
+                        }
+                        val cookies = CookieHarvester.harvest(domains)
+                        if (douyin) {
+                            // 先按 DouyinDataReview 的口径确认登录票据，没登录就别上传空 Cookie。
+                            DouyinAuth.check(cookies)?.let {
+                                comboHint = it
+                                return@TextButton
+                            }
                         }
                         // 先向页面要 combo_token，再连 Cookie 一起交给上传流程
                         view.evaluateJavascript(COMBO_READ_JS) { raw ->
@@ -281,7 +330,7 @@ fun CaptureView(
                                     "然后重新点击下方抓取按钮。"
                             } else {
                                 comboHint = ""
-                                onHarvest(CookieHarvester.harvest(domains), combo)
+                                onHarvest(cookies, combo)
                             }
                         }
                     },
@@ -305,7 +354,95 @@ fun CaptureView(
     }
 }
 
-/** 抖音登录页固定使用桌面 Edge UA，否则可能不渲染扫码/登录弹窗。 */
-internal const val DouyinDesktopUserAgent =
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) " +
-        "Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0"
+/**
+ * 抖音登录页必须用「和当前 WebView 内核同版本」的桌面 Chrome UA。
+ * 写死更高版本、带 Edg、或保留 wv/Version 后缀，都会被抖音判成伪装而退回手机号登录。
+ * 口径参考 DouyinDataReview 的 AndroidProof：先从默认 UA 里取 Chrome 版本，再拼桌面 UA。
+ */
+private fun douyinDesktopUserAgent(context: Context): String {
+    val defaultUa = runCatching { WebSettings.getDefaultUserAgent(context) }.getOrDefault("")
+    val chrome = Regex("Chrome/([0-9.]+)").find(defaultUa)?.groupValues?.get(1)
+        ?: "131.0.0.0"
+    return "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) " +
+        "Chrome/$chrome Safari/537.36"
+}
+
+/**
+ * 抖音桌面化脚本：document-start 注入，尽量赶在登录组件初始化之前。
+ *  - 把 viewport 固定成 1024 CSS px 的桌面宽度；
+ *  - 把 maxTouchPoints / platform / userAgentData 伪装成桌面；
+ *  - 把 pointer/hover 媒体查询伪装成鼠标设备。
+ * 只改 JS 侧，不改请求头；抖音的登录分支是前端判断，这套足够让它默认显示扫码。
+ */
+private fun douyinDesktopJs(scalePercent: Int): String {
+    val scale = scalePercent / 100.0
+    return """
+(function () {
+  var scale = $scale;
+  function setGet(obj, proto, prop, value) {
+    try {
+      Object.defineProperty(obj, prop, {get: function () { return value; }, configurable: true});
+    } catch (e) {
+      try {
+        Object.defineProperty(proto, prop, {get: function () { return value; }, configurable: true});
+      } catch (e2) {}
+    }
+  }
+  setGet(navigator, Navigator.prototype, 'maxTouchPoints', 0);
+  setGet(navigator, Navigator.prototype, 'platform', 'Linux x86_64');
+  try {
+    var brands = (navigator.userAgentData && navigator.userAgentData.brands) || [];
+    var uaData = {
+      mobile: false,
+      platform: 'Linux',
+      brands: brands,
+      getHighEntropyValues: function () {
+        return Promise.resolve({
+          platform: 'Linux', platformVersion: '', architecture: 'x86',
+          model: '', uaFullVersion: ''
+        });
+      }
+    };
+    try {
+      Object.defineProperty(navigator, 'userAgentData', {get: function () { return uaData; }, configurable: true});
+    } catch (e) {
+      try {
+        Object.defineProperty(Navigator.prototype, 'userAgentData', {get: function () { return uaData; }, configurable: true});
+      } catch (e2) {}
+    }
+  } catch (e) {}
+  try {
+    var orig = window.matchMedia;
+    window.matchMedia = function (q) {
+      if (/pointer|hover/i.test(q)) {
+        var off = /none|coarse/i.test(q);
+        return {
+          matches: !off, media: q, onchange: null,
+          addListener: function () {}, removeListener: function () {},
+          addEventListener: function () {}, removeEventListener: function () {},
+          dispatchEvent: function () { return false; }
+        };
+      }
+      return orig.call(window, q);
+    };
+  } catch (e) {}
+  try { delete window.ontouchstart; } catch (e) {}
+  setGet(screen, Screen.prototype, 'width', 1920);
+  setGet(screen, Screen.prototype, 'height', 1080);
+  setGet(screen, Screen.prototype, 'availWidth', 1920);
+  setGet(screen, Screen.prototype, 'availHeight', 1080);
+  setGet(window, Window.prototype, 'outerWidth', 1280);
+  setGet(window, Window.prototype, 'outerHeight', 800);
+  try {
+    var vp = document.querySelector('meta[name="viewport"]');
+    if (!vp) {
+      vp = document.createElement('meta');
+      vp.setAttribute('name', 'viewport');
+      (document.head || document.documentElement).appendChild(vp);
+    }
+    vp.setAttribute('content',
+      'width=1024, initial-scale=' + scale + ', maximum-scale=5.0, user-scalable=yes');
+  } catch (e) {}
+})();
+""".trimIndent()
+}

@@ -248,6 +248,13 @@ fun CloudScreen(
             dialog = "没抓到 Cookie" to "可能还没登录完成，返回页面确认登录后再试一次。"
             return
         }
+        if (isDouyinGame(game)) {
+            // 抖音的本地登录态判断：四件套存在且 sid_guard 未过期才值得上传。
+            DouyinAuth.check(cookies)?.let {
+                dialog = "抖音登录态不可用" to it
+                return
+            }
+        }
         busyKey = game.key
         scope.launch {
             try {
@@ -1363,5 +1370,5 @@ private fun ShareDialog(
 }
 
 /** 自定义游戏 key 是 custom_xxx，用名称/地址判断是不是抖音。 */
-private fun isDouyinGame(game: CloudGameDto): Boolean =
+internal fun isDouyinGame(game: CloudGameDto): Boolean =
     game.name.contains("抖音") || game.url.contains("douyin", ignoreCase = true)
