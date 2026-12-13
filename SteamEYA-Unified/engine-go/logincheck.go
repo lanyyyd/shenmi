@@ -86,10 +86,13 @@ func checkDouyinLoginStatus(s *session, timeout int) bool {
 
 	var hasLoginPanel bool
 	js := `(function(){` +
+		`function vis(e){if(!e)return false;` +
+		`for(var p=e;p;p=p.parentElement){var ps=getComputedStyle(p);` +
+		`if(ps.display==='none'||ps.visibility==='hidden'||parseFloat(ps.opacity||'1')===0)return false;}` +
+		`var r=e.getBoundingClientRect();` +
+		`return r.width>0&&r.height>0&&r.bottom>0&&r.right>0&&r.top<innerHeight&&r.left<innerWidth;}` +
 		`var ids=['douyin_login_comp_flat_panel','animate_qrcode_container'];` +
-		`for(var i=0;i<ids.length;i++){var e=document.getElementById(ids[i]);if(!e)continue;` +
-		`var s=getComputedStyle(e),r=e.getBoundingClientRect();` +
-		`if(s.display!=='none'&&s.visibility!=='hidden'&&r.width>0&&r.height>0)return true;}return false;})()`
+		`for(var i=0;i<ids.length;i++){if(vis(document.getElementById(ids[i])))return true;}return false;})()`
 	if err := s.eval(js, &hasLoginPanel); err != nil {
 		return false
 	}

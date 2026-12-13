@@ -92,6 +92,13 @@
                             Click="OnFullscreenRecordClick" />
                     </Grid>
 
+                    <!-- 解锁任务管理器：清理「删除任务管理器」策略，等价于 gpedit 里先禁用再未配置 -->
+                    <Button
+                        x:Name="UnlockTaskMgrButton"
+                        Style="{StaticResource AuroraGlassButtonStyle}"
+                        HorizontalAlignment="Left"
+                        Click="OnUnlockTaskMgrClick" />
+
                     <!-- 老板键：把当前广播窗口拉成全屏并激活，可选同时隐藏茶π -->
                     <ToggleSwitch x:Name="BossHotkeySwitch" Toggled="OnBossHotkeyToggled" />
                     <Grid ColumnSpacing="8">

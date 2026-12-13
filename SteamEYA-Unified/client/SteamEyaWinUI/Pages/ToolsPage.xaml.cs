@@ -3,6 +3,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Navigation;
+using Microsoft.Win32;
 using SteamEyaWinUI.Localization;
 using SteamEyaWinUI.Services;
 using Windows.UI.Core;
@@ -99,6 +100,7 @@ public sealed partial class ToolsPage : Page
         BossRecordButton.Content = Loc.T(
             _recordingBoss ? "Tools_Hotkey_Recording" : "Tools_Hotkey_Record");
         BossTestButton.Content = Loc.T("Tools_Hotkey_Test");
+        UnlockTaskMgrButton.Content = Loc.T("Tools_UnlockTaskMgr_Button");
         UpdateHotkeyText();
 
         InjectionTitle.Text = Loc.T("Tools_Injection_Title");
@@ -660,6 +662,64 @@ public sealed partial class ToolsPage : Page
         {
             ModeToOnlineButton.IsEnabled = true;
             ModeToOfflineButton.IsEnabled = true;
+        }
+    }
+
+    /// <summary>
+    /// 解锁任务管理器：等价于组策略「用户配置 → 管理模板 → 系统 → Ctrl+Alt+Del 选项 →
+    /// 删除任务管理器」先设为「已禁用」再设为「未配置」。
+    /// 注册表里「已禁用」是 DisableTaskMgr=0，「未配置」是值不存在；
+    /// 只删不写时部分机器会残留策略缓存，所以这里两步都做。
+    /// </summary>
+    private void OnUnlockTaskMgrClick(object sender, RoutedEventArgs e)
+    {
+        var changed = false;
+        var denied = false;
+
+        var targets = new (RegistryKey Hive, string Path)[]
+        {
+            (Registry.CurrentUser, @"Software\Microsoft\Windows\CurrentVersion\Policies\System"),
+            (Registry.LocalMachine, @"Software\Microsoft\Windows\CurrentVersion\Policies\System"),
+        };
+
+        foreach (var (hive, path) in targets)
+        {
+            try
+            {
+                using var key = hive.OpenSubKey(path, writable: true);
+                if (key is null)
+                {
+                    // 策略键不存在本来就是「未配置」，不用为了解锁去新建。
+                    changed = true;
+                    continue;
+                }
+
+                key.SetValue("DisableTaskMgr", 0, RegistryValueKind.DWord);
+                key.DeleteValue("DisableTaskMgr", throwOnMissingValue: false);
+                key.Flush();
+                changed = true;
+            }
+            catch (UnauthorizedAccessException)
+            {
+                denied = true;
+            }
+            catch (System.Security.SecurityException)
+            {
+                denied = true;
+            }
+        }
+
+        if (changed)
+        {
+            ShowStatus(Loc.T("Tools_UnlockTaskMgr_Done"), InfoBarSeverity.Success);
+        }
+        else if (denied)
+        {
+            ShowStatus(Loc.T("Tools_UnlockTaskMgr_Denied"), InfoBarSeverity.Warning);
+        }
+        else
+        {
+            ShowStatus(Loc.T("Tools_UnlockTaskMgr_Failed"), InfoBarSeverity.Error);
         }
     }
 

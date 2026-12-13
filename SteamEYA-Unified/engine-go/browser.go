@@ -205,7 +205,7 @@ func (e *engine) getLogin(game, browserType string) (*session, bool, error) {
 	if entry, ok := e.registry.get(game); ok {
 		// 只认固定 profile 的注册记录；v1.0.103 产生的时间戳 profile 不再复用，
 		// 否则会继续用丢失设备指纹的新 profile 上号。
-		expected := loginProfileDir(e.dataDir, game)
+		expected := loginProfileDirFor(e.dataDir, game, "")
 		if !strings.EqualFold(filepath.Clean(entry.Profile), filepath.Clean(expected)) {
 			e.registry.remove(game)
 		} else if cdpAlive(entry.Port) {
@@ -287,7 +287,7 @@ func launchSession(dataDir, game, kind, browserType string, detach bool, initial
 	// 表现为 Cookie 注入成功但页面仍未登录。单窗口改由「启动前清理 + 失败重试」保证。
 	profile := filepath.Join(dataDir, "capture_profile_"+game)
 	if kind == kindLogin {
-		profile = filepath.Join(dataDir, "login_profile_"+game)
+		profile = loginProfileDirFor(dataDir, game, initialURL)
 	}
 	if err := os.MkdirAll(profile, 0o755); err != nil {
 		return nil, fmt.Errorf("创建浏览器 profile 失败：%w", err)
@@ -407,6 +407,17 @@ func loginProfileDir(dataDir, game string) string {
 	return filepath.Join(dataDir, "login_profile_"+game)
 }
 
+// loginProfileDirFor 返回登录浏览器应使用的 profile。
+// 自定义游戏（抖音等）必须和抓取浏览器共用 capture_profile_<game>：
+// 登录时换到另一个 profile，Cookie 虽然注入成功，但设备指纹对不上，
+// 站点仍会按未登录/新设备处理。
+func loginProfileDirFor(dataDir, game, rawURL string) string {
+	if cfgFor(game, rawURL).Vendor == "custom" {
+		return filepath.Join(dataDir, "capture_profile_"+game)
+	}
+	return loginProfileDir(dataDir, game)
+}
+
 // readDevToolsPort 读取 profile 里上一次运行留下的调试端口。
 func readDevToolsPort(profile string) int {
 	data, err := os.ReadFile(filepath.Join(profile, "DevToolsActivePort"))
@@ -427,7 +438,7 @@ func readDevToolsPort(profile string) int {
 // attachAnyProfile 没有注册表记录时，尝试接管固定 profile 里还活着的浏览器。
 // 不再扫描 v1.0.103 产生的时间戳 profile：那些 profile 没有站点设备指纹。
 func attachAnyProfile(dataDir, game, browserType string) (*session, error) {
-	profile := loginProfileDir(dataDir, game)
+	profile := loginProfileDirFor(dataDir, game, "")
 	port := readDevToolsPort(profile)
 	if port <= 0 || !cdpAlive(port) {
 		return nil, errors.New("没有可接管的调试端口")
