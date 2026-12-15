@@ -131,9 +131,42 @@ func setCookieParams(name, value, domain, url string, cookie map[string]any) *ne
 	return withFlags(params, cookie)
 }
 
+// douyinVolatileCookies 是抖音当前浏览器的设备/风控票据。它们和浏览器指纹、
+// msToken 签名绑定，从手机端或旧会话原样搬到桌面端，登录可能成功，但搜索等
+// 风控更严的接口会一直失败。注入时跳过，让页面按当前浏览器重新生成。
+var douyinVolatilePrefixes = []string{
+	"bd_ticket_guard_",
+	"__ac_",
+}
+
+var douyinVolatileNames = map[string]struct{}{
+	"mstoken":    {},
+	"ms_token":   {},
+	"s_v_web_id": {},
+	"webid":      {},
+	"uifid":      {},
+	"ttwid":      {},
+	"tt_scid":    {},
+	"odin_tt":    {},
+}
+
+func isDouyinVolatileCookie(name string) bool {
+	n := strings.ToLower(strings.TrimSpace(name))
+	if _, ok := douyinVolatileNames[n]; ok {
+		return true
+	}
+	for _, prefix := range douyinVolatilePrefixes {
+		if strings.HasPrefix(n, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 // injectCookies is inject_cookies. reset=true clears the profile's previous
 // cookies/localStorage (the login flow), matching the Python service.
-func injectCookies(s *session, cookies []map[string]any, game, rawURL string, reset bool) error {
+// skipVolatile 只对抖音生效：跳过设备/风控 Cookie，由页面重新生成。
+func injectCookies(s *session, cookies []map[string]any, game, rawURL string, reset, skipVolatile bool) error {
 	cfg := cfgFor(game, rawURL)
 	home := cfg.Home
 	if home == "" {
@@ -167,6 +200,11 @@ func injectCookies(s *session, cookies []map[string]any, game, rawURL string, re
 		if name == "" || value == "" {
 			skipped++
 			log.Printf("跳过 Cookie %q：缺少 name 或 value", name)
+			continue
+		}
+		if skipVolatile && isDouyinTarget(game, rawURL, "") && isDouyinVolatileCookie(name) {
+			skipped++
+			log.Printf("跳过抖音设备/风控 Cookie %s，交给页面按当前浏览器重新生成", name)
 			continue
 		}
 		names[name] = struct{}{}

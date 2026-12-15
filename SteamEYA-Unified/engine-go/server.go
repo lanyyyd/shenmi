@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -220,9 +221,16 @@ func (e *engine) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Clear the profile's previous account before injecting the new cookies.
-	if err := injectCookies(s, p.Cookies, p.Game, p.URL, true); err != nil {
+	// 抖音先只注入稳定登录票据，msToken/ttwid/s_v_web_id 等设备票据留给页面
+	// 按当前浏览器重新生成；否则登录能过，搜索会被风控挡。
+	if err := injectCookies(s, p.Cookies, p.Game, p.URL, true, true); err != nil {
 		writeJSON(w, jsonObj{"ok": false, "msg": err.Error()})
 		return
+	}
+	if isDouyinTarget(p.Game, p.URL, p.Name) {
+		// 让抖音页面自己跑一遍初始化，重新写 msToken/ttwid/s_v_web_id。
+		_ = s.navigate("https://www.douyin.com/")
+		time.Sleep(2 * time.Second)
 	}
 	if err := s.navigate(target); err != nil {
 		writeJSON(w, jsonObj{"ok": false, "msg": err.Error()})
@@ -231,7 +239,21 @@ func (e *engine) handleLogin(w http.ResponseWriter, r *http.Request) {
 	time.Sleep(3 * time.Second)
 
 	loggedIn := checkLoginStatus(s, 15, p.Game, p.URL, p.Name)
+
+	// 只注入稳定 Cookie 仍登录不了时，回退到完整注入，保证上号本身可用。
+	if !loggedIn && isDouyinTarget(p.Game, p.URL, p.Name) {
+		log.Printf("抖音仅注入稳定 Cookie 后仍未登录，回退注入全部 Cookie 重试")
+		if err := injectCookies(s, p.Cookies, p.Game, p.URL, true, false); err == nil {
+			_ = s.navigate("https://www.douyin.com/")
+			time.Sleep(2 * time.Second)
+			_ = s.navigate(target)
+			time.Sleep(3 * time.Second)
+			loggedIn = checkLoginStatus(s, 15, p.Game, p.URL, p.Name)
+		}
+	}
+
 	fresh, _ := captureCookies(s, p.Game, p.URL)
+	logDouyinCookieState(s, p.Game, p.URL, p.Name, fresh, loggedIn)
 	writeJSON(w, jsonObj{
 		"ok":        true,
 		"logged_in": loggedIn,
@@ -240,6 +262,24 @@ func (e *engine) handleLogin(w http.ResponseWriter, r *http.Request) {
 		"cookies":   fresh,
 		"count":     len(fresh),
 	})
+}
+
+// logDouyinCookieState 只写日志，不改变页面。搜索再出问题时，能直接看出
+// 页面有没有重新生成 msToken/ttwid，以及自动化标记是否还暴露着。
+func logDouyinCookieState(s *session, game, rawURL, name string, cookies []outCookie, loggedIn bool) {
+	if !isDouyinTarget(game, rawURL, name) {
+		return
+	}
+	present := make(map[string]bool, len(cookies))
+	for _, c := range cookies {
+		present[strings.ToLower(c.Name)] = true
+	}
+	var webdriver any
+	_ = s.eval("navigator.webdriver", &webdriver)
+	log.Printf("抖音登录诊断：logged_in=%v webdriver=%v sessionid=%v ttwid=%v msToken=%v s_v_web_id=%v webid=%v",
+		loggedIn, webdriver,
+		present["sessionid"], present["ttwid"], present["mstoken"],
+		present["s_v_web_id"], present["webid"])
 }
 
 // handleCookies 用固定的登录 profile 打开一次页面，检测登录态并返回最新 Cookie。
