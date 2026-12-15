@@ -131,9 +131,10 @@ func setCookieParams(name, value, domain, url string, cookie map[string]any) *ne
 	return withFlags(params, cookie)
 }
 
-// douyinVolatileCookies 是抖音当前浏览器的设备/风控票据。它们和浏览器指纹、
+// douyinVolatileCookies 是抖音当前浏览器的签名/指纹票据。它们和浏览器指纹、
 // msToken 签名绑定，从手机端或旧会话原样搬到桌面端，登录可能成功，但搜索等
 // 风控更严的接口会一直失败。注入时跳过，让页面按当前浏览器重新生成。
+// ttwid 不跳：部分账号的登录态初始化依赖它，保留它只让页面重写 msToken。
 var douyinVolatilePrefixes = []string{
 	"bd_ticket_guard_",
 	"__ac_",
@@ -145,7 +146,6 @@ var douyinVolatileNames = map[string]struct{}{
 	"s_v_web_id": {},
 	"webid":      {},
 	"uifid":      {},
-	"ttwid":      {},
 	"tt_scid":    {},
 	"odin_tt":    {},
 }
