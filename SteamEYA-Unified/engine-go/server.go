@@ -206,6 +206,14 @@ func (e *engine) handleLogin(w http.ResponseWriter, r *http.Request) {
 			} else {
 				_ = s.navigate(target)
 			}
+			if isDouyinTarget(p.Game, p.URL, p.Name) {
+				// 复用 profile 时也回首页让抖音重写一次 msToken，
+				// 避免 profile 里留着过期签名，登录正常但搜索被风控。
+				_ = s.navigate("https://www.douyin.com/")
+				time.Sleep(2 * time.Second)
+				_ = s.navigate(target)
+				time.Sleep(2 * time.Second)
+			}
 			if checkLoginStatus(s, 10, p.Game, p.URL, p.Name) {
 				writeJSON(w, jsonObj{
 					"ok":        true,
