@@ -697,8 +697,6 @@ func browserArgs(profile, initialURL string, port int) []string {
 		"--no-first-run",
 		"--no-default-browser-check",
 		"--disable-popup-blocking",
-		"--disable-blink-features=AutomationControlled",
-		"--exclude-switches=enable-automation",
 		"--start-maximized",
 		"--disable-extensions",
 		initialURL,
