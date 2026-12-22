@@ -35,19 +35,24 @@ jobs:
           echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
           echo "SDK=$SDK"
 
-          SM="$(find "$SDK/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -1)"
+          SM="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SM" ]; then
+            SM="$(find "$SDK/cmdline-tools" -name sdkmanager -type f 2>/dev/null | sort -V | tail -1)"
+          fi
           echo "sdkmanager=$SM"
           if [ -n "$SM" ]; then
             yes | "$SM" --licenses > /dev/null 2>&1 || true
-            "$SM" --install "platform-tools" "platforms;android-37" "build-tools;37.0.0" || true
+            "$SM" --install "platform-tools" "platforms;android-37.0" "build-tools;36.0.0" "build-tools;37.0.0"
           fi
           echo "=== 已装平台 ==="
           ls "$SDK/platforms" 2>/dev/null || true
           echo "=== 已装 build-tools ==="
           ls "$SDK/build-tools" 2>/dev/null || true
 
-      - name: Setup Gradle（仅用于缓存）
+      - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.9.4'
 
       - name: 确认 Gradle 版本
         run: gradle --version
@@ -75,16 +80,18 @@ jobs:
           # 版本号与桌面端一致：1.0.<构建序号偏移>，安卓独立计数
           PATCH=$(( GITHUB_RUN_NUMBER ))
           echo "版本 1.0.$PATCH (code=$PATCH)"
-          gradle :app:assembleRelease \
+          gradle :app:testDebugUnitTest :app:assembleRelease \
             -PappVersionName="1.0.$PATCH" \
             -PappVersionCode="$PATCH" \
             --no-daemon --stacktrace
 
-      - name: 收集产物
+      - name: 校验签名并收集产物
         run: |
+          set -euo pipefail
           mkdir -p out
-          find SteamEYA-Unified/client/SteamEyaAndroid/app/build/outputs/apk/release -name "*.apk" -exec cp {} out/ShenMi-android.apk \;
-          ls -lh out
+          cp SteamEYA-Unified/client/SteamEyaAndroid/app/build/outputs/apk/release/app-release.apk out/ShenMi-android.apk
+          "$ANDROID_HOME/build-tools/37.0.0/apksigner" verify out/ShenMi-android.apk
+          sha256sum out/ShenMi-android.apk
 
       # 只发 Release，不用 upload-artifact：Actions 存储免费额度只有 500MB，
       # 每个 artifact 十几 MB 且保留 90 天，攒几次就把额度吃光、构建会被直接锁停。
@@ -100,6 +107,7 @@ jobs:
             gh release upload "$TAG" "ShenMi-1.0.$PATCH-android.apk" --clobber
           else
             gh release create "$TAG" "ShenMi-1.0.$PATCH-android.apk" \
+              --target "$GITHUB_SHA" \
               --title "神·魔法武器 安卓 1.0.$PATCH" \
               --prerelease \
               --notes "安卓客户端构建产物（直接安装 APK，固定签名可覆盖升级）。"
