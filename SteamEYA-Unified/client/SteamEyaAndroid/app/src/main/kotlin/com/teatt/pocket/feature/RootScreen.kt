@@ -7,7 +7,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.ime
-import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.Forum
@@ -49,7 +48,13 @@ import com.teatt.pocket.ui.LocalBarInset
 import com.teatt.pocket.ui.LocalOverlayHost
 import com.teatt.pocket.ui.OverlayHostState
 import com.teatt.pocket.ui.TabSpec
-import com.teatt.pocket.ui.WebPane
+import com.teatt.pocket.feature.chat.*
+import com.teatt.pocket.feature.chat.notification.ChatTarget
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.teatt.pocket.ui.rememberBarInset
 
 private val TABS = listOf(
@@ -59,22 +64,30 @@ private val TABS = listOf(
     TabSpec(Icons.Filled.Person, "我的")
 )
 
-/**
- * 主界面：底部液态玻璃功能栏 + 四个常驻页面。
- *
- * 关键约定（改之前先看这段）：
- * 1. 内容层铺满全屏、**不**为底部栏留 Compose padding——玻璃采样的是栏下方的像素，
- *    内容一旦让位，玻璃就退化成一块纯色磨砂。避让由各页面自己做：
- *    原生列表用 LocalBarInset 做 contentPadding，WebView 用 --tt-bar 交给网页。
- * 2. WebView 页面绝不能套 alpha / scale 动画，显隐只走 View.visibility，
- *    否则会触发离屏合成 + 两层 WebView 半透明叠加，就是肉眼可见的闪屏。
- * 3. 任何全屏覆盖页走 LocalOverlayHost，由这里画在底部栏之上，否则一定被栏压住。
- */
+/** 页面铺满屏幕供液态玻璃底栏采样，列表用 LocalBarInset 避让底栏。 */
 @Composable
 fun RootScreen(
-    onLoggedOut: () -> Unit
+    onLoggedOut: () -> Unit,
+    target: ChatTarget? = null,
+    consumeTarget: () -> Unit = {}
 ) {
     val state by Session.state.collectAsState()
+    if (!state.loggedIn || state.userId <= 0) return
+    val context = LocalContext.current
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val chat = remember(state.userId, state.token) { ChatModel(context, state) }
+    DisposableEffect(chat) {
+        chat.start()
+        onDispose { chat.close() }
+    }
+    DisposableEffect(chat, lifecycle) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) chat.lifecycle(true)
+            if (event == Lifecycle.Event.ON_PAUSE) chat.lifecycle(false)
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
+    }
     val backdrop = rememberLayerBackdrop()
     var tab by remember { mutableIntStateOf(0) }
 
@@ -88,27 +101,28 @@ fun RootScreen(
         }
     }
 
-    // 只记住"访问过的 tab"，没点过的 WebView 不创建：一进主界面就同时拉起两个 WebView
-    // 既吃内存也抢 GPU，是闪屏的放大器。
     var visited by remember { mutableStateOf(setOf(0)) }
     val known = visited + tab
-
-    val overlay = remember { OverlayHostState() }
+    val overlay = remember(chat) { OverlayHostState() }
     val barInset = rememberBarInset()
+    fun openChat(room: String, id: Long) {
+        overlay.clear()
+        tab = 0
+        chat.open(room, id)
+    }
+    LaunchedEffect(target, chat) {
+        target?.let {
+            if (it.uid == chat.me) openChat(it.room, it.message)
+            consumeTarget()
+        }
+    }
 
     val density = LocalDensity.current
     val imeVisible = WindowInsets.ime.getBottom(density) > 0
     val overlayOpen = overlay.content != null
-    val barHidden = imeVisible || overlayOpen
-
-    val chatUrl = remember(state.token) { Session.webUrl("/") }
-
-    // 网页 tab 的底部让位：直接在这层把 WebView 缩到玻璃栏之上。
-    // 之前靠 JS 给网页塞 --tt-bar + 兜底样式，网页 DOM 一改（聊天/吃什么的后端前端是独立演进的）
-    // 就对不上，表现就是输入框、列表尾部被栏压住。缩高是布局层面的事实，不依赖网页配合。
-    // 键盘弹出时 WebView 已被 adjustResize 压矮，这里必须归零，否则会多留一条空白。
-    val webBottomPad = if (imeVisible) 0.dp else barInset
-    val pageBg = MaterialTheme.colorScheme.background
+    val barHidden = imeVisible || overlayOpen || chat.room != null
+    val badge = chat.unread.badge(chat.prefs.muted)
+    val tabs = remember(badge) { listOf(TABS.first().copy(badge = badge)) + TABS.drop(1) }
 
     val barHide by animateFloatAsState(
         targetValue = if (barHidden) 1f else 0f,
@@ -129,18 +143,9 @@ fun RootScreen(
                     .fillMaxSize()
                     .layerBackdrop(backdrop)
             ) {
-                if (0 in known) {
-                    WebPageLayer(visible = tab == 0) {
-                        WebPane(
-                            url = chatUrl,
-                            visible = tab == 0,
-                            barInsetPx = 0,
-                            backgroundColor = pageBg,
-                            modifier = Modifier.fillMaxSize().padding(bottom = webBottomPad)
-                        )
-                    }
+                NativePage(visible = tab == 0) {
+                    key(chat) { ChatHomeScreen(chat, active = tab == 0 && chat.room == null && !overlayOpen) }
                 }
-                // 「吃什么」已改成原生页面，不再嵌 WebView
                 if (1 in known) {
                     NativePage(visible = tab == 1) {
                         EatScreen(token = state.token, modifier = Modifier.fillMaxSize())
@@ -155,6 +160,7 @@ fun RootScreen(
                     NativePage(visible = tab == 3) {
                         ProfileScreen(
                             state = state,
+                            chat = chat,
                             onLoggedOut = onLoggedOut,
                             modifier = Modifier.fillMaxSize()
                         )
@@ -165,7 +171,7 @@ fun RootScreen(
             LiquidBottomBar(
                 backdrop = backdrop,
                 selectedIndex = tab,
-                tabs = TABS,
+                tabs = tabs,
                 onSelect = { tab = it },
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
@@ -175,12 +181,23 @@ fun RootScreen(
                     }
             )
 
+            chat.room?.let { room ->
+                key(chat, room) {
+                    Box(Modifier.fillMaxSize().zIndex(9f)) {
+                        ConversationScreen(chat, room, covered = overlayOpen || AutoRefreshCenter.expanded ||
+                            AutoRefreshCenter.notice != null || UpdateCenter.dialog != null)
+                    }
+                }
+            }
+
             // 全屏覆盖页：必须画在底部栏之后（zIndex 更高），否则一定被栏压住
             overlay.content?.let { content ->
                 Box(Modifier.fillMaxSize().zIndex(10f)) {
                     content()
                 }
             }
+
+            ChatNotices(chat, ::openChat)
 
             // 云游戏静默续期：先在右侧显示 App 内悬浮窗（不需要悬浮窗权限），
             // 点一下才展开成完整 WebView 手动接管。画在最后，盖住底部栏和覆盖页。
@@ -217,29 +234,6 @@ fun RootScreen(
     }
 }
 
-/**
- * WebView 页容器：只做层级隔离，**不做任何透明度/缩放变换**。
- *
- * 层级必须"可见的高、隐藏的低"：隐藏层如果和可见层同高（曾经都固定 1f），
- * 后声明的那个 WebView 容器会压在聊天页之上，触摸被它接住 → 整页像卡死。
- * 隐藏时也不要再挂 pointerInput 去"吞事件"——那会在 Initial 阶段消费掉，
- * 可见层的按钮同样收不到。WebView 隐藏时是 INVISIBLE，本来就不接收触摸。
- */
-@Composable
-private fun WebPageLayer(
-    visible: Boolean,
-    content: @Composable () -> Unit
-) {
-    Box(
-        Modifier
-            .fillMaxSize()
-            .zIndex(if (visible) 1f else 0f)
-    ) {
-        content()
-    }
-}
-
-/** 原生页容器：淡入 + 轻微缩放，不涉及 WebView，随便动画。 */
 @Composable
 private fun NativePage(
     visible: Boolean,
@@ -259,7 +253,6 @@ private fun NativePage(
     Box(
         Modifier
             .fillMaxSize()
-            // 可见时必须压在 WebView 层（1f）之上
             .zIndex(if (visible) 2f else 0f)
             .graphicsLayer {
                 this.alpha = alpha

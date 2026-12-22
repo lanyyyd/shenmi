@@ -58,7 +58,7 @@ object Session {
         )
     }
 
-    /** 同步取 token：OkHttp 拦截器与 WebView URL 拼接都需要即时值。 */
+    /** 同步取 token：网络请求需要即时值。 */
     fun token(): String = _state.value.token
 
     suspend fun save(dto: LoginDto) {
@@ -109,16 +109,5 @@ object Session {
     suspend fun clear() {
         _state.value = SessionState()
         appContext.dataStore.edit { it.clear() }
-    }
-
-    /**
-     * WebView 复用登录态：/api/autologin 用 JWT 换聊天会话 cookie 再 302 到目标页。
-     * 服务端这个接口本来就是给客户端内嵌浏览器准备的（注释里写的是 WebView2）。
-     */
-    fun webUrl(path: String = "/"): String {
-        val token = token()
-        val redirect = java.net.URLEncoder.encode(path, "UTF-8")
-        val jwt = java.net.URLEncoder.encode(token, "UTF-8")
-        return "${Api.BASE}/api/autologin?jwt=$jwt&redirect=$redirect"
     }
 }

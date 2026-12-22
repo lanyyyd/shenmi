@@ -60,6 +60,8 @@ android {
         // 因此不引入 desugar_jdk_libs（避免与 AGP 9.x 的版本兼容问题）。
     }
 
+    testOptions.unitTests.isIncludeAndroidResources = true
+
     buildFeatures {
         compose = true
         buildConfig = true
@@ -95,6 +97,13 @@ dependencies {
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.coil.compose)
     implementation(libs.coil.network.okhttp)
+    implementation("io.coil-kt.coil3:coil-gif:${libs.versions.coil.get()}")
+
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.robolectric:robolectric:4.18.1")
+    testImplementation("androidx.compose.ui:ui-test-junit4")
+    testImplementation("com.squareup.okhttp3:mockwebserver3:${libs.versions.okhttp.get()}")
+    debugImplementation("androidx.compose.ui:ui-test-manifest")
 
     // 液态玻璃：底部功能栏的背景折射与高光
     implementation(libs.backdrop)

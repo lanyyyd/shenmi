@@ -22,6 +22,8 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -46,7 +48,8 @@ import com.kyant.shapes.Capsule
 
 data class TabSpec(
     val icon: ImageVector,
-    val label: String
+    val label: String,
+    val badge: Int = 0
 )
 
 /**
@@ -144,15 +147,21 @@ fun LiquidBottomBar(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.Center
                     ) {
-                        Icon(
-                            imageVector = tab.icon,
-                            contentDescription = tab.label,
-                            tint = if (active) activeColor else idleColor,
-                            modifier = Modifier
-                                .height(23.dp)
-                                .width(23.dp)
-                                .scale(iconScale)
-                        )
+                        BadgedBox(badge = {
+                            if (tab.badge > 0) Badge {
+                                Text(if (tab.badge > 99) "99+" else tab.badge.toString(), fontSize = 10.sp)
+                            }
+                        }) {
+                            Icon(
+                                imageVector = tab.icon,
+                                contentDescription = tab.label,
+                                tint = if (active) activeColor else idleColor,
+                                modifier = Modifier
+                                    .height(23.dp)
+                                    .width(23.dp)
+                                    .scale(iconScale)
+                            )
+                        }
                         Spacer(Modifier.height(3.dp))
                         Text(
                             text = tab.label,

@@ -66,6 +66,14 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import coil3.compose.AsyncImage
 import com.teatt.pocket.core.ApiException
+import android.content.Intent
+import androidx.core.net.toUri
+import androidx.compose.material.icons.filled.CardGiftcard
+import androidx.compose.material.icons.filled.AdminPanelSettings
+import com.teatt.pocket.core.Api
+import com.teatt.pocket.feature.chat.ChatModel
+import com.teatt.pocket.feature.chat.WelfareScreen
+import com.teatt.pocket.ui.LocalOverlayHost
 import com.teatt.pocket.core.AppVersion
 import com.teatt.pocket.core.Session
 import com.teatt.pocket.core.SessionState
@@ -86,9 +94,11 @@ import java.util.Locale
 @Composable
 fun ProfileScreen(
     state: SessionState,
+    chat: ChatModel,
     onLoggedOut: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val overlay = LocalOverlayHost.current
     var dialog by remember { mutableStateOf<ProfileDialog?>(null) }
     var message by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
@@ -237,6 +247,16 @@ fun ProfileScreen(
         item {
             Surface(shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surface) {
                 Column {
+                    SettingRow(Icons.Filled.CardGiftcard, "福利中心", "签到 · 积分 · 抽卡") {
+                        overlay?.show { WelfareScreen(chat) { overlay.clear() } }
+                    }
+                    if (chat.isAdmin) {
+                        SettingRow(Icons.Filled.AdminPanelSettings, "管理后台", "在浏览器打开") {
+                            runCatching {
+                                context.startActivity(Intent(Intent.ACTION_VIEW, Api.url("/admin.html").toUri()))
+                            }.onFailure { message = "未找到可用浏览器" }
+                        }
+                    }
                     SettingRow(Icons.Filled.Person, "修改昵称", state.nickname.ifBlank { state.username }) {
                         dialog = ProfileDialog.Nickname(state.nickname.ifBlank { state.username })
                     }

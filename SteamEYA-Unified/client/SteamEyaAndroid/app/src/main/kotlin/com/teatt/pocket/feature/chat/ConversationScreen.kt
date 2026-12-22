@@ -1,0 +1,295 @@
+package com.teatt.pocket.feature.chat
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.*
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import coil3.compose.AsyncImage
+import com.teatt.pocket.core.Api
+import com.teatt.pocket.data.chat.*
+import com.teatt.pocket.ui.BrandPink
+import com.teatt.pocket.ui.BrandViolet
+import kotlinx.coroutines.launch
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import kotlinx.coroutines.delay
+
+private enum class Overlay { DETAILS, SEARCH, MEMBERS, MENTIONS, SEND_PACKET }
+
+@Composable
+fun ConversationScreen(model: ChatModel, room: String, covered: Boolean) {
+    val hall = room == HALL
+    val peer = room.peer(model.me)?.let { model.directory.people[it] }
+    val subtitle = if (hall) "${model.directory.people.values.count { it.online }} 人在线"
+        else if (peer?.isAi == true || room.peer(model.me) == model.directory.aiId) "AI 助手"
+        else if (peer?.online == true) peer.activity.ifBlank { "在线" } else "离线"
+    var overlay by remember { mutableStateOf<Overlay?>(null) }
+    var contact by remember { mutableStateOf<Person?>(null) }
+    var menu by remember { mutableStateOf<ChatMessage?>(null) }
+    var media by remember { mutableStateOf<ChatMessage?>(null) }
+    var packet by remember { mutableLongStateOf(0) }
+    var panel by remember { mutableStateOf(Panel.NONE) }
+    var composerDialog by remember { mutableStateOf(false) }
+    val list = rememberLazyListState()
+    val focus = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    val ime = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+
+    val visible = !covered && overlay == null && contact == null && menu == null && media == null &&
+        packet == 0L && !composerDialog
+    DisposableEffect(visible) {
+        model.conversationVisible = visible
+        onDispose { model.conversationVisible = false }
+    }
+
+    fun hideInput() {
+        focus.clearFocus()
+        keyboard?.hide()
+        panel = Panel.NONE
+    }
+
+    fun back() {
+        if (panel != Panel.NONE || ime) hideInput()
+        else model.leave()
+    }
+
+    fun mention(person: Person?) {
+        val id = person?.id?.toString() ?: "all"
+        val name = person?.nickname ?: "所有人"
+        model.edit(room, model.draft(room).mention(id, name))
+    }
+
+    BackHandler(enabled = visible, onBack = ::back)
+    Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+        Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().imePadding()) {
+            Header(model.title(room), ::back, subtitle) {
+                IconButton(onClick = { hideInput(); overlay = Overlay.DETAILS }) {
+                    Icon(Icons.Filled.MoreHoriz, "聊天详情")
+                }
+            }
+            ConnectionBar(model)
+            if (model.firstUnread > 0 && !model.historyLoading) {
+                Row(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceVariant),
+                    horizontalArrangement = Arrangement.Center) {
+                    TextButton(onClick = { model.jump(-1) }) {
+                        Icon(Icons.Filled.KeyboardArrowUp, null, Modifier.size(18.dp))
+                        Text("定位首条未读 · ${model.firstUnread}", fontSize = 13.sp)
+                    }
+                    TextButton(onClick = { model.acceptLatest(); model.jump(0) }) { Text("看最新", fontSize = 13.sp) }
+                }
+            }
+            Box(Modifier.weight(1f).fillMaxWidth()) {
+                ChatTimeline(model, room, list, visible, onTap = ::hideInput, onLongPress = {
+                    menu = it
+                }, onMedia = { media = it }, onPacket = { packet = it }, onProfile = { contact = it },
+                    onMention = { if (hall && it.id != model.me) mention(it) })
+            }
+            Composer(model, room, panel, { panel = it }, onMention = {
+                hideInput()
+                overlay = Overlay.MENTIONS
+            }, onPacket = {
+                hideInput()
+                overlay = Overlay.SEND_PACKET
+            }, onDialog = { composerDialog = it })
+        }
+    }
+    when (overlay) {
+        Overlay.DETAILS -> ChatSheet({ overlay = null }) {
+            Text(model.title(room), Modifier.padding(18.dp), fontSize = 19.sp, fontWeight = FontWeight.Bold)
+            if (hall) ActionRow(Icons.Filled.People, "大厅成员", subtitle) { overlay = Overlay.MEMBERS }
+            else if (peer != null) ActionRow(Icons.Filled.AccountCircle, "查看资料和备注") {
+                overlay = null
+                contact = peer
+            }
+            ActionRow(Icons.Filled.Search, "查找聊天记录") { overlay = Overlay.SEARCH }
+            RoomActions(model, room) { overlay = null }
+        }
+        Overlay.SEARCH -> SearchDialog(model, room, "", { overlay = null }) {
+            overlay = null
+            model.jump(it.id)
+        }
+        Overlay.MEMBERS, Overlay.MENTIONS -> MemberDialog(model, overlay == Overlay.MENTIONS, { overlay = null }) {
+            if (overlay == Overlay.MENTIONS) mention(it) else contact = it
+            overlay = null
+        }
+        Overlay.SEND_PACKET -> SendPacketDialog(model) { overlay = null }
+        null -> Unit
+    }
+    contact?.let { who ->
+        ContactDialog(model, who, { contact = null }) {
+            contact = null
+            val target = privateRoom(model.me, who.id)
+            if (target != room) model.open(target)
+        }
+    }
+    menu?.let { message -> MessageActions(model, message, { menu = null }) { media = it } }
+    media?.let { item -> MediaDialog(model, item) { media = null } }
+    if (packet > 0) PacketDialog(model, packet) { packet = 0 }
+}
+
+private class Viewport {
+    var follow = true
+    var lastKey: String? = null
+    var lastSeen = 0L
+}
+
+@Composable
+private fun BoxScope.ChatTimeline(
+    model: ChatModel, room: String, list: LazyListState, visible: Boolean,
+    onTap: () -> Unit, onLongPress: (ChatMessage) -> Unit, onMedia: (ChatMessage) -> Unit,
+    onPacket: (Long) -> Unit, onProfile: (Person) -> Unit, onMention: (Person) -> Unit
+) {
+    val pending = model.queue.items.toMap()
+    val streaming = model.streams.toMap()
+    val messages = remember(model.timeline, pending, streaming, model.newer) {
+        val extras = if (model.newer) emptyList() else
+            (pending.values.map { it.message } + streaming.values).filter { it.room == room }.sortedWith(messageOrder)
+        (model.timeline + extras).asReversed()
+    }
+    val current by rememberUpdatedState(messages)
+    val scope = rememberCoroutineScope()
+    val view = remember { Viewport() }
+    val bottom by remember { derivedStateOf { !list.canScrollBackward && !model.newer } }
+    var added by remember { mutableIntStateOf(0) }
+    var highlight by remember { mutableLongStateOf(0) }
+    val latest = model.latest[room]
+    val anchor = model.anchor
+    val first = messages.firstOrNull()
+    // 未读带跨出当前窗口时，先让用户选择定位或阅读最新消息。
+    val blocked = model.firstUnread > 0 && !model.newer && model.anchor == null
+    val dragging by list.interactionSource.collectIsDraggedAsState()
+    LaunchedEffect(dragging) { if (dragging) onTap() }
+    LaunchedEffect(list, blocked, model.historyLoading, model.firstUnread) {
+        if (blocked && !model.historyLoading && model.firstUnread > 0) {
+            val firstUnread = messages.asSequence().filter { it.id > 0 && it.fromId != model.me && !it.recalled }
+                .drop(model.firstUnread - 1).firstOrNull()
+            if (firstUnread != null) {
+                snapshotFlow { list.layoutInfo.visibleItemsInfo.any { it.key == firstUnread.key } }
+                    .collect { if (it) model.acceptLatest() }
+            }
+        }
+    }
+
+    fun goToEnd() {
+        model.acceptLatest()
+        if (model.newer) model.jump(0)
+        else scope.launch { if (messages.isNotEmpty()) list.animateScrollToItem(0) }
+    }
+
+    DisposableEffect(list) {
+        onDispose {
+            val top = list.layoutInfo.visibleItemsInfo.firstOrNull { (it.key as? String)?.startsWith("id") == true }
+            val id = (top?.key as? String)?.removePrefix("id")?.toLongOrNull()
+            model.rememberPosition(room, if (view.follow || id == null) null else ChatAnchor(id, list.firstVisibleItemScrollOffset))
+        }
+    }
+    LaunchedEffect(list) {
+        snapshotFlow { list.isScrollInProgress }.collect { moving ->
+            if (!moving) {
+                view.follow = !list.canScrollBackward && !model.newer
+                if (view.follow) added = 0
+            }
+        }
+    }
+    LaunchedEffect(first?.key, latest?.id, anchor, model.newer) {
+        val old = view.lastKey
+        if (anchor != null) {
+            val index = if (anchor.id == 0L) 0 else messages.indexOfFirst { it.id == anchor.id }
+            if (index >= 0 && messages.isNotEmpty()) {
+                list.scrollToItem(index, anchor.offset)
+                view.follow = index == 0 && !model.newer
+                highlight = anchor.id
+            }
+            model.consumedAnchor()
+        } else if (old != first?.key && !model.newer && messages.isNotEmpty() &&
+            (view.follow || first?.let { it.fromId == model.me && it.id == 0L } == true)) {
+            list.scrollToItem(0)
+            view.follow = true
+            added = 0
+        } else if (latest != null && latest.id != view.lastSeen && view.lastSeen > 0 &&
+            !view.follow && latest.fromId != model.me) added++
+        view.lastSeen = latest?.id ?: 0
+        view.lastKey = first?.key
+    }
+    LaunchedEffect(highlight) { if (highlight > 0) { delay(2000); highlight = 0 } }
+
+    LaunchedEffect(list, visible, model.foreground, model.historyLoading, blocked, model.connection) {
+        if (!visible || !model.foreground || model.historyLoading || blocked) return@LaunchedEffect
+        snapshotFlow {
+            val layout = list.layoutInfo
+            val id = layout.visibleItemsInfo.firstOrNull {
+                (it.key as? String)?.startsWith("id") == true &&
+                    minOf(layout.viewportEndOffset, it.offset + it.size) - maxOf(layout.viewportStartOffset, it.offset) > 15
+            }?.key
+            Triple(current.firstOrNull { it.key == id }, !list.canScrollBackward, list.isScrollInProgress)
+        }.collect { (msg, atEnd, moving) ->
+            if (msg != null && !moving) model.markVisible(room, msg, atEnd)
+        }
+    }
+    LaunchedEffect(list, model.older, model.newer, model.historyError) {
+        snapshotFlow {
+            val layout = list.layoutInfo
+            val oldest = layout.visibleItemsInfo.lastOrNull()?.index ?: -1
+            when {
+                model.historyLoading || model.historyError.isNotEmpty() || current.isEmpty() -> 0
+                model.older && oldest >= layout.totalItemsCount - 2 && list.canScrollBackward -> -1
+                model.newer && list.firstVisibleItemIndex <= 1 -> 1
+                else -> 0
+            }
+        }.collect { direction -> if (direction != 0) model.page(direction > 0) }
+    }
+
+    LazyColumn(Modifier.fillMaxSize().pointerInput(Unit) { detectTapGestures { onTap() } },
+        state = list, reverseLayout = true, verticalArrangement = Arrangement.Top, contentPadding = PaddingValues(vertical = 10.dp)) {
+        if (model.newer) item("forward") {
+            TextButton(onClick = { model.page(true) }, modifier = Modifier.fillMaxWidth()) { Text("加载更新的消息") }
+        }
+        itemsIndexed(messages, key = { _, msg -> msg.key }, contentType = { _, msg -> msg.kind }) { index, msg ->
+            val previous = messages.getOrNull(index + 1)
+            val time = previous == null || msg.createdAt - previous.createdAt >= 300_000L
+            MessageBubble(model, msg, pending[msg.clientId], time, highlight > 0 && highlight == msg.id,
+                onLongPress, onMedia, onPacket, onProfile, onMention)
+        }
+        item("earlier") {
+            when {
+                model.historyLoading -> Box(Modifier.fillMaxWidth().padding(8.dp), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(Modifier.size(19.dp), strokeWidth = 2.dp)
+                }
+                model.historyError.isNotEmpty() -> TextButton(onClick = {
+                    if (model.timeline.isEmpty()) model.open(room) else model.page()
+                }, modifier = Modifier.fillMaxWidth()) { Text(model.historyError) }
+                messages.isEmpty() -> EmptyState("发条消息，开始聊天吧")
+                model.older -> TextButton(onClick = { model.page() }, modifier = Modifier.fillMaxWidth()) { Text("加载更早的消息") }
+                else -> Unit
+            }
+        }
+    }
+    if (!bottom && !blocked && messages.isNotEmpty()) {
+        ElevatedButton(onClick = ::goToEnd, modifier = Modifier.align(Alignment.BottomEnd).padding(10.dp)) {
+            Icon(Icons.Filled.KeyboardArrowDown, null, Modifier.size(19.dp))
+            Text(if (added > 0) "$added 条新消息" else "回到最新", fontSize = 13.sp)
+        }
+    }
+}

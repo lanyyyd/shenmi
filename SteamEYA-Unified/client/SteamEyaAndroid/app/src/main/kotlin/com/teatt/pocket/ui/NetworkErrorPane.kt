@@ -23,8 +23,6 @@ import androidx.compose.ui.unit.sp
 
 /**
  * 断网 / 加载失败时的整页占位：图标 + 提示语 + 重试按钮。
- *
- * 聊天（WebView 主文档加载失败）和云账号（接口拉取失败）共用，保证两处观感一致。
  */
 @Composable
 fun NetworkErrorPane(

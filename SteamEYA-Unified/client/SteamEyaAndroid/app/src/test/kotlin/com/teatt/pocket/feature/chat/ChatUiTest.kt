@@ -1,0 +1,265 @@
+package com.teatt.pocket.feature.chat
+
+import android.app.Application
+import android.graphics.Bitmap
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.Surface
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.test.*
+import androidx.compose.ui.test.junit4.createComposeRule
+import com.teatt.pocket.core.SessionState
+import com.teatt.pocket.data.chat.*
+import com.teatt.pocket.ui.PocketTheme
+import kotlinx.serialization.json.*
+import mockwebserver3.Dispatcher
+import mockwebserver3.MockResponse
+import mockwebserver3.MockWebServer
+import mockwebserver3.RecordedRequest
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import org.junit.*
+import org.junit.Assert.*
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import java.io.File
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
+
+/** Real Compose, SQLite, REST and WebSocket, entirely on a temporary loopback server. */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], application = Application::class, qualifiers = "zh-rCN-w390dp-h844dp-xxhdpi")
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+class ChatUiTest {
+    @get:Rule val screen = createComposeRule()
+    private val server = MockWebServer()
+    private val reads = CopyOnWriteArrayList<String>()
+    private val pointWrites = CopyOnWriteArrayList<String>()
+    private val sent = CopyOnWriteArrayList<JsonObject>()
+    private val id = AtomicInteger(7)
+    @Volatile private var channel: WebSocket? = null
+    private lateinit var model: ChatModel
+    private val now = System.currentTimeMillis()
+    private var dark by mutableStateOf(false)
+    private var covered by mutableStateOf(false)
+    private var welfare by mutableStateOf(false)
+    private val history = listOf(
+        frame(1, 12, "今晚一起玩生存吗？"),
+        frame(2, 11, "好呀，几点开？"),
+        frame(3, 13, "我来建世界，还是上次的地图。"),
+        frame(4, 15, "我也来！"),
+        frame(5, 12, "@我 晚上八点，老地方见～", mentions = listOf(11))
+    )
+    private val privateMessage = frame(6, 12, "太好了，等你上线！", "pm:11:12")
+    private val aiMessage = frame(7, 14, "在屋檐挂两盏灯，再铺一条石板路。", "pm:11:14")
+
+    private fun frame(
+        mid: Int, sender: Int, content: String, room: String = HALL, mentions: List<Int> = emptyList()
+    ) = buildJsonObject {
+        put("id", mid)
+        put("fromId", sender)
+        put("fromName", mapOf(11 to "小陈", 12 to "小雨", 13 to "木木", 14 to "小火人", 15 to "星野")[sender])
+        put("fromLevel", 8)
+        put("type", "text")
+        put("room", room)
+        put("content", content)
+        put("createdAt", now - (8 - mid) * 32_000L)
+        putJsonArray("mentions") { mentions.forEach { add(it) } }
+    }
+
+    private val ws = object : WebSocketListener() {
+        override fun onOpen(webSocket: WebSocket, response: Response) {
+            channel = webSocket
+            webSocket.send("""{"type":"ready","userId":11,"chatV2":true}""")
+        }
+        override fun onMessage(webSocket: WebSocket, text: String) {
+            val obj = text.asObject()
+            if (obj.str("type") != "chat") return
+            sent.add(obj)
+            val message = JsonObject(obj + mapOf(
+                "id" to JsonPrimitive(id.incrementAndGet()), "room" to JsonPrimitive(HALL),
+                "createdAt" to JsonPrimitive(System.currentTimeMillis()), "fromId" to JsonPrimitive(11)
+            ))
+            // ACK 可能比广播更早到。
+            webSocket.send("""{"type":"chat_ack","message":$message}""")
+            webSocket.send(message.toString())
+        }
+    }
+
+    @Before fun boot() {
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.method == "POST" && request.url.encodedPath.startsWith("/api/points/")) {
+                    pointWrites.add(request.url.encodedPath)
+                }
+                val body = when (request.url.encodedPath) {
+                    "/ws" -> return MockResponse.Builder().webSocketUpgrade(ws).build()
+                    "/api/auth/me" -> """{"user":{"isAdmin":false}}"""
+                    "/api/users" -> """{"users":[
+                        {"id":11,"nickname":"小陈","level":8,"online":true},
+                        {"id":12,"nickname":"小雨","level":8,"online":true},
+                        {"id":13,"nickname":"木木","level":6,"online":true},
+                        {"id":14,"nickname":"小火人","isAi":true},
+                        {"id":15,"nickname":"星野","level":12}
+                    ]}"""
+                    "/api/contacts" -> """{"pinned":[14],"aiId":14,"notes":{}}"""
+                    "/api/chat/conversations" -> """{"messages":[${history.last()},$privateMessage,$aiMessage],
+                        "maxId":7,"recallCursor":0,"unread":{"group":3,"pm:11:12":1},"mentionGroup":true}"""
+                    "/api/history" -> {
+                        val room = request.url.queryParameter("room")
+                        val items = if (room == HALL) history else listOf(privateMessage)
+                        """{"messages":${JsonArray(items)},"hasMore":false}"""
+                    }
+                    "/api/unread" -> if (reads.isEmpty()) """{"unread":{"group":3,"pm:11:12":1},"mentionGroup":true}"""
+                        else """{"unread":{}}"""
+                    "/api/read-state" -> """{"states":[]}"""
+                    "/api/read" -> {
+                        reads.add(request.body?.utf8().orEmpty())
+                        """{"lastReadId":5,"lastReadAt":$now,"unread":{}}"""
+                    }
+                    "/api/points/signin-week" -> """{"balance":260,"signedToday":false,"streak":3,"days":[]}"""
+                    "/api/level/me" -> """{"level":8,"exp":450,"ratio":0.6,"remain":80}"""
+                    else -> """{"ok":true}"""
+                }
+                return MockResponse.Builder().body(body).build()
+            }
+        }
+        server.start()
+        val session = SessionState("local", 11, "chen", "小陈", level = 8)
+        model = ChatModel(RuntimeEnvironment.getApplication(), session, ChatApi(session, server.url("/")))
+        screen.setContent {
+            PocketTheme(dark) {
+                DisposableEffect(Unit) {
+                    model.start()
+                    model.lifecycle(true)
+                    onDispose { model.close() }
+                }
+                Surface(Modifier.fillMaxSize()) {
+                    Box(Modifier.fillMaxSize()) {
+                        ChatHomeScreen(model, model.room == null)
+                        model.room?.let { ConversationScreen(model, it, covered = covered) }
+                        if (welfare) WelfareScreen(model) { welfare = false }
+                    }
+                }
+            }
+        }
+        waitForUi(10_000) { model.directory.people.size == 5 && model.connection == Connection.CONNECTED }
+        screen.waitForIdle()
+    }
+
+    private fun waitForUi(timeout: Long, ready: () -> Boolean) {
+        screen.waitUntil(timeout) {
+            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+            ready()
+        }
+    }
+
+    @After fun clean() {
+        screen.runOnIdle { model.close() }
+        channel?.close(1000, null)
+        server.close()
+    }
+
+    private fun snapshot(name: String) {
+        val directory = System.getProperty("chat.screenshots") ?: return
+        File(directory).mkdirs()
+        screen.onRoot().captureToImage().asAndroidBitmap().let { bitmap ->
+            File(directory, "$name.png").outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
+        }
+    }
+
+    @Test fun onlyVisibleMessagesAdvanceTheCursor() {
+        screen.runOnIdle {
+            covered = true
+            model.open(HALL)
+        }
+        waitForUi(10_000) { model.timeline.size == 5 && !model.historyLoading }
+        val main = org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper())
+        main.idleFor(1, java.util.concurrent.TimeUnit.SECONDS)
+        assertTrue(reads.isEmpty())
+        screen.runOnIdle {
+            model.lifecycle(false)
+            covered = false
+        }
+        screen.waitForIdle()
+        main.idleFor(1, java.util.concurrent.TimeUnit.SECONDS)
+        assertTrue(reads.isEmpty())
+        screen.runOnIdle { model.lifecycle(true) }
+        screen.waitForIdle()
+        waitForUi(10_000) {
+            main.idleFor(100, java.util.concurrent.TimeUnit.MILLISECONDS)
+            reads.isNotEmpty()
+        }
+        val read = reads.first().asObject()
+        assertEquals(HALL, read.str("room"))
+        assertEquals(5L, read.long("lastVisibleMessageId"))
+    }
+
+    @Test fun walletShowsRecordsWithoutPosting() {
+        screen.runOnIdle { welfare = true }
+        waitForUi(10_000) {
+            screen.onAllNodes(hasText("今日签到") and isEnabled()).fetchSemanticsNodes().isNotEmpty()
+        }
+        screen.onNodeWithText("260").assertIsDisplayed()
+        screen.onNodeWithText("距离升级还差 80 经验").assertExists()
+        screen.onNodeWithText("今日签到").assertIsEnabled()
+        screen.onNodeWithText("积分商城").assertExists()
+        snapshot("welfare")
+        screen.onNodeWithText("我的订单").performClick()
+        waitForUi(10_000) { screen.onAllNodesWithText("暂无记录").fetchSemanticsNodes().isNotEmpty() }
+        screen.onNodeWithText("我的订单").assertIsDisplayed()
+        screen.onNodeWithContentDescription("返回").performClick()
+        screen.onNodeWithText("福利中心").assertExists()
+        assertTrue(pointWrites.isEmpty())
+    }
+
+    @Test fun sendAndAckThenStream() {
+        screen.onNodeWithText("消息").assertExists()
+        assertTrue(reads.isEmpty())
+        snapshot("conversations")
+        screen.onNodeWithText("群聊大厅").performClick()
+        waitForUi(10_000) { model.timeline.size == 5 && !model.historyLoading }
+        screen.waitForIdle()
+        snapshot("group")
+        screen.onNode(hasSetTextAction()).performTextInput("走吧")
+        screen.onNodeWithText("发送").performClick()
+        waitForUi(10_000) { model.timeline.any { it.content == "走吧" } && model.queue.items.isEmpty() }
+        assertEquals(1, sent.size)
+        assertEquals(1, model.timeline.count { it.content == "走吧" })
+        assertTrue(sent.single().str("clientMessageId").isNotEmpty())
+        channel!!.send("""{"type":"ai_stream","phase":"start","room":"group","fromId":14,"streamId":"a","createdAt":$now}""")
+        channel!!.send("""{"type":"ai_stream","phase":"delta","streamId":"a","text":"收到"}""")
+        waitForUi(10_000) { model.streams["a"]?.content == "收到" }
+        val done = JsonObject(frame(9, 14, "收到") + mapOf("type" to JsonPrimitive("chat"),
+            "msgType" to JsonPrimitive("text"), "streamId" to JsonPrimitive("a")))
+        channel!!.send(done.toString())
+        waitForUi(10_000) { model.streams.isEmpty() && model.timeline.lastOrNull()?.id == 9L }
+        assertEquals(1, model.timeline.count { it.content == "收到" })
+        screen.runOnIdle { dark = true }
+        screen.waitForIdle()
+        snapshot("dark")
+    }
+
+    @Test @Config(qualifiers = "zh-rCN-w320dp-h640dp-xhdpi")
+    fun smallScreenAndDraft() {
+        screen.onNodeWithText("群聊大厅").performClick()
+        waitForUi(10_000) { model.timeline.size == 5 }
+        screen.onNodeWithContentDescription("更多功能").performClick()
+        screen.onNodeWithText("红包").assertExists()
+        snapshot("tools-small")
+        screen.onNodeWithContentDescription("返回").performClick()
+        screen.onNode(hasSetTextAction()).performTextInput("稍后再发")
+        screen.runOnIdle { model.leave() }
+        screen.waitForIdle()
+        assertEquals("稍后再发", model.draft(HALL).text)
+        assertEquals("", model.draft("pm:11:12").text)
+        screen.onNodeWithText("联系人").performClick()
+        screen.onNodeWithText("木木").assertExists()
+    }
+}

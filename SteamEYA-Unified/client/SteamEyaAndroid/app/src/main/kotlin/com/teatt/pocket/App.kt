@@ -7,6 +7,8 @@ import coil3.ImageLoader
 import coil3.PlatformContext
 import coil3.SingletonImageLoader
 import coil3.disk.DiskCache
+import coil3.gif.AnimatedImageDecoder
+import coil3.gif.GifDecoder
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
 import com.teatt.pocket.core.CloudCredentialStore
 import com.teatt.pocket.core.Session
@@ -50,7 +52,11 @@ class App : Application(), SingletonImageLoader.Factory {
 
     override fun newImageLoader(context: PlatformContext): ImageLoader =
         ImageLoader.Builder(context)
-            .components { add(OkHttpNetworkFetcherFactory(callFactory = { imageClient })) }
+            .components {
+                add(OkHttpNetworkFetcherFactory(callFactory = { imageClient }))
+                if (android.os.Build.VERSION.SDK_INT >= 28) add(AnimatedImageDecoder.Factory())
+                else add(GifDecoder.Factory())
+            }
             .diskCache {
                 DiskCache.Builder()
                     .directory(context.cacheDir.resolve("image_cache").toOkioPath())
@@ -60,7 +66,7 @@ class App : Application(), SingletonImageLoader.Factory {
             .build()
 
     companion object {
-        /** 只持有 Application，不会泄漏 Activity；WebView 资源缓存与更新下载要用。 */
+        /** 只持有 Application，不会泄漏 Activity；图片缓存与更新下载要用。 */
         lateinit var instance: App
             private set
     }

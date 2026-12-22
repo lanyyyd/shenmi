@@ -1,6 +1,9 @@
 package com.teatt.pocket
 
+import android.content.Intent
 import android.os.Bundle
+import androidx.compose.runtime.mutableStateOf
+import com.teatt.pocket.feature.chat.notification.ChatTarget
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.animation.AnimatedContent
@@ -21,8 +24,16 @@ import com.teatt.pocket.ui.PocketTheme
 
 class MainActivity : ComponentActivity() {
 
+    private val chatTarget = mutableStateOf<ChatTarget?>(null)
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        chatTarget.value = ChatTarget.parse(intent)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (savedInstanceState == null) chatTarget.value = ChatTarget.parse(intent)
 
         setContent {
             PocketTheme {
@@ -40,7 +51,11 @@ class MainActivity : ComponentActivity() {
                         label = "authSwitch"
                     ) { loggedIn ->
                         if (loggedIn) {
-                            RootScreen(onLoggedOut = { /* Session.clear() 已在页面内调用 */ })
+                            RootScreen(
+                                onLoggedOut = { chatTarget.value = null },
+                                target = chatTarget.value,
+                                consumeTarget = { chatTarget.value = null }
+                            )
                         } else {
                             LoginScreen(onLoggedIn = { /* Session.save 后 StateFlow 自动切换 */ })
                         }
