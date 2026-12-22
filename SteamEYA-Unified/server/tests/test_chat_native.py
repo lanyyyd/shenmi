@@ -109,6 +109,41 @@ class NativeChatTest(unittest.TestCase):
         self.assertEqual(sum(bool(item) for item in results), 1)
         self.assertTrue(self.add(sender=13, key="one"))
 
+    def test_handset_and_desktop_exchange_private_read_and_recall(self):
+        self.db.execute("INSERT INTO sessions(token,user_id,device_id,created_at,last_seen) VALUES('peer',12,'desktop',1,1)")
+        with patch("app.ws.push.maybe_push"), patch("app.ws.LV.grant"), self.client as client:
+            with client.websocket_connect("/ws") as phone:
+                self.assertEqual(phone.receive_json()["userId"], 11)
+                self.assertEqual(phone.receive_json()["type"], "online")
+                client.cookies.set("token", "peer")
+                with client.websocket_connect("/ws") as desktop:
+                    self.assertEqual(desktop.receive_json()["userId"], 12)
+                    self.assertEqual(desktop.receive_json()["type"], "online")
+                    self.assertEqual(phone.receive_json()["type"], "online")
+                    phone.send_json({"type": "chat", "msgType": "text", "content": "在吗",
+                                     "to": 12, "clientMessageId": "chat_001"})
+                    a = phone.receive_json()
+                    b = desktop.receive_json()
+                    self.assertEqual(a["room"], "pm:11:12")
+                    self.assertEqual(a["id"], b["id"])
+                    self.assertEqual(phone.receive_json()["type"], "chat_ack")
+                    self.assertEqual(client.get("/api/unread").json()["unread"], {a["room"]: 1})
+                    client.post("/api/read", json={"room": a["room"]}).raise_for_status()
+                    receipt = phone.receive_json()
+                    self.assertEqual((receipt["type"], receipt["userId"], receipt["lastReadId"]),
+                                     ("read", 12, a["id"]))
+                    self.assertEqual(desktop.receive_json()["type"], "read")
+                    desktop.send_json({"type": "chat", "content": "在", "to": 11})
+                    self.assertEqual(phone.receive_json()["content"], "在")
+                    desktop.receive_json()
+                    phone.send_json({"type": "recall", "id": a["id"]})
+                    self.assertEqual(desktop.receive_json()["type"], "recall")
+                    self.assertEqual(phone.receive_json()["type"], "recall")
+                    history = client.get("/api/history", params={"room": a["room"]}).json()["messages"]
+                    self.assertTrue(history[0]["recalled"])
+                    self.assertEqual(history[0]["content"], "")
+                    self.assertEqual(history[1]["content"], "在")
+
     def test_websocket_retry_and_legacy_send(self):
         with patch("app.ws.push.maybe_push"), patch("app.ws.LV.grant") as grant, \
                 self.client.websocket_connect("/ws") as ws:
