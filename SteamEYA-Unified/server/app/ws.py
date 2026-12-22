@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import uuid
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
@@ -56,7 +57,7 @@ async def ws_endpoint(ws: WebSocket):
     conn_id = str(uuid.uuid4())
     await hub.add(conn_id, ws, user, device_id or "web", _client_ip(ws))
     await ws.send_text(json.dumps({
-        "type": "ready", "userId": user["id"], "username": user["username"],
+        "type": "ready", "chatV2": True, "userId": user["id"], "username": user["username"],
         "nickname": user["nickname"], "avatar": user["avatar"] or "",
         "displayName": CL.display_name(user), "connId": conn_id,
     }, ensure_ascii=False))
@@ -121,6 +122,29 @@ async def ws_endpoint(ws: WebSocket):
             if m.get("type") != "chat":
                 continue
 
+            key = str(m.get("clientMessageId") or "")
+
+            async def reject(reason: str):
+                if key:
+                    await ws.send_json({"type": "chat_error", "clientMessageId": key, "reason": reason})
+
+            async def confirm_existing():
+                if not key:
+                    return False
+                saved = query_one(CL._MSG_SELECT + "WHERE m.from_id=? AND m.send_key=?",
+                                  (user["id"], key))
+                if not saved:
+                    return False
+                await ws.send_json({"type": "chat_ack", "clientMessageId": key,
+                                    "id": saved["id"], "createdAt": saved["created_at"],
+                                    "message": CL.shape_msg(saved, user)})
+                return True
+
+            if key and not re.fullmatch("[A-Za-z0-9_-]{1,80}", key):
+                await reject("无效的消息编号")
+                continue
+            if await confirm_existing():
+                continue
             me = query_one("SELECT * FROM users WHERE id = ?", (user["id"],)) or user
             msg_type = m.get("msgType") if m.get("msgType") in ("text", "image", "file", "video") else "text"
             content = str(m.get("content") or "")[:4000]
@@ -129,27 +153,39 @@ async def ws_endpoint(ws: WebSocket):
             if m.get("msgType") == "sticker":
                 s = query_one("SELECT * FROM stickers WHERE id = ?", (int(m.get("stickerId") or 0),))
                 if not s or not s["active"]:
+                    await reject("表情已下架")
                     continue
                 msg_type = "sticker"
                 content = ""
                 file = {"url": s["file_path"], "name": s["file_name"], "size": s["file_size"]}
-                execute("UPDATE stickers SET send_count = send_count + 1 WHERE id = ?", (s["id"],))
 
             if msg_type == "text" and not content.strip():
+                await reject("不能发送空消息")
                 continue
             if msg_type != "text" and not file:
+                await reject("缺少附件")
                 continue
 
             to_id = None
             if m.get("to"):
                 t = query_one("SELECT * FROM users WHERE id = ?", (int(m["to"]),))
                 if not t:
+                    await reject("联系人不存在")
                     continue
                 to_id = t["id"]
 
             mention_str = CL.norm_mentions(m.get("mentions")) if to_id is None else ""
-            payload = CL.insert_chat(me["id"], msg_type, content, file, to_id, mention_str)
+            payload = CL.insert_chat(me["id"], msg_type, content, file, to_id, mention_str, send_key=key)
+            if payload is None:
+                if not await confirm_existing():
+                    await reject("发送失败")
+                continue
+            if msg_type == "sticker":
+                execute("UPDATE stickers SET send_count = send_count + 1 WHERE id = ?", (s["id"],))
             await CL.broadcast_chat(payload)
+            if key:
+                await ws.send_json({"type": "chat_ack", "clientMessageId": key, "id": payload["id"],
+                                    "createdAt": payload["createdAt"], "message": payload})
             # 「小火人」AI 助手：私聊直接回；群聊被 @ 才回。失败静默，不阻塞聊天。
             try:
                 from . import aicore

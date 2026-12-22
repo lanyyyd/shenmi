@@ -176,7 +176,8 @@ func chatUnreadFor(userID int64) map[string]int64 {
 	// 未读按发送时间比较：离线补传的消息 id 更小但时间更新，按 id 会永远算已读。
 	rows := queryMaps(`SELECT m.room AS room, COUNT(*) AS c FROM messages m
 		LEFT JOIN read_state r ON r.user_id = ? AND r.room = m.room
-		WHERE m.from_id != ? AND m.created_at > COALESCE(r.last_read_at, 0) GROUP BY m.room`, userID, userID)
+		WHERE m.from_id != ? AND (m.room='group' OR m.to_id=?) AND m.recalled=0
+        AND (m.created_at,m.id)>(COALESCE(r.last_read_at,0),COALESCE(r.last_read_id,0)) GROUP BY m.room`, userID, userID, userID)
 	out := map[string]int64{}
 	for _, r := range rows {
 		c := asInt(r["c"])
@@ -194,7 +195,7 @@ func chatUnreadFor(userID int64) map[string]int64 {
 func chatMentionFor(userID int64) bool {
 	row := queryMap(`SELECT COUNT(*) AS c FROM messages m
 		LEFT JOIN read_state r ON r.user_id = ? AND r.room = m.room
-		WHERE m.room = 'group' AND m.from_id != ? AND m.created_at > COALESCE(r.last_read_at, 0)
+		WHERE m.room = 'group' AND m.from_id != ? AND m.recalled=0 AND (m.created_at,m.id)>(COALESCE(r.last_read_at,0),COALESCE(r.last_read_id,0))
 		AND (m.mentions LIKE ? OR m.mentions LIKE '%,all,%')`,
 		userID, userID, fmt.Sprintf("%%,%d,%%", userID))
 	return row != nil && asInt(row["c"]) > 0
@@ -362,6 +363,9 @@ func chatShapeMsg(a *App, r map[string]any, viewer User) map[string]any {
 		"recalled":   recalled,
 		"createdAt":  asInt(r["created_at"]),
 	}
+	if isSender && asStr(r["send_key"]) != "" {
+		out["clientMessageId"] = asStr(r["send_key"])
+	}
 	if asStr(r["type"]) == "redpacket" {
 		out["redpacketId"] = asInt(r["content"])
 	}
@@ -378,6 +382,11 @@ func chatGetMsg(msgID int64) map[string]any {
 // chatInsertChat 插入一条聊天消息并返回广播 payload。
 func chatInsertChat(a *App, fromID int64, msgType, content string, file map[string]any,
 	toID *int64, mentions string, createdAt int64) map[string]any {
+	return chatInsertWithKey(a, fromID, msgType, content, file, toID, mentions, createdAt, "")
+}
+
+func chatInsertWithKey(a *App, fromID int64, msgType, content string, file map[string]any,
+	toID *int64, mentions string, createdAt int64, key string) map[string]any {
 
 	me := queryMap("SELECT * FROM users WHERE id = ?", fromID)
 	room := "group"
@@ -417,10 +426,17 @@ func chatInsertChat(a *App, fromID int64, msgType, content string, file map[stri
 	if toID != nil {
 		toArg = *toID
 	}
-	mid := execSQL(`INSERT INTO messages (room, from_id, to_id, type, content, file_path, file_name, file_size,
-		mentions, created_at, install_id, client_msg_id, synced) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		room, fromID, toArg, msgType, content, fileURL, fileName, fileSize, mentions, ts, installID, clientMsgID, synced)
-
+	result, err := db.Exec(`INSERT INTO messages (room, from_id, to_id, type, content, file_path, file_name, file_size,
+        mentions, created_at, install_id, client_msg_id, synced,send_key) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(from_id,send_key) WHERE send_key<>'' DO NOTHING`,
+		room, fromID, toArg, msgType, content, fileURL, fileName, fileSize, mentions, ts, installID, clientMsgID, synced, key)
+	if err != nil {
+		return nil
+	}
+	if n, _ := result.RowsAffected(); n == 0 {
+		return nil
+	}
+	mid, _ := result.LastInsertId()
 	var toVal any
 	if toID != nil {
 		toVal = *toID
@@ -433,7 +449,7 @@ func chatInsertChat(a *App, fromID int64, msgType, content string, file map[stri
 	if me != nil {
 		fromAvatar = asStr(me["avatar"])
 	}
-	return map[string]any{
+	payload := map[string]any{
 		"type":       "chat",
 		"id":         mid,
 		"room":       room,
@@ -451,6 +467,10 @@ func chatInsertChat(a *App, fromID int64, msgType, content string, file map[stri
 		"fileSize":   fileSize,
 		"createdAt":  ts,
 	}
+	if key != "" {
+		payload["clientMessageId"] = key
+	}
+	return payload
 }
 
 func chatBroadcastChat(a *App, payload map[string]any) {
@@ -673,6 +693,7 @@ func chatCleanupStale(a *App) {
 
 // ---------- 路由注册 ----------
 func registerChatRoutes(a *App) {
+	registerConversationRoutes(a)
 	// 邀请码信息
 	a.mux.HandleFunc("GET /api/invite-info", func(w http.ResponseWriter, r *http.Request) {
 		chatOKJSON(w, map[string]any{
@@ -960,6 +981,9 @@ func registerChatRoutes(a *App) {
 		if limit > 500 {
 			limit = 500
 		}
+		if chatHistoryWindow(a, w, r, u, room, limit) {
+			return
+		}
 		before := parseIntSafe(r.URL.Query().Get("before"))
 		beforeTS := parseIntSafe(r.URL.Query().Get("before_ts"))
 
@@ -1031,21 +1055,31 @@ func registerChatRoutes(a *App) {
 		var body map[string]any
 		_ = readJSON(r, &body)
 		room := asStr(body["room"])
-		if room == "" {
-			chatErr(w, "缺少房间", 400)
+		if !chatInRoom(asInt(u["id"]), room) {
+			chatErr(w, "无权查看该会话", 403)
 			return
 		}
-		maxRow := queryMap("SELECT COALESCE(MAX(id),0) AS m, COALESCE(MAX(created_at),0) AS ts FROM messages WHERE room = ?", room)
-		maxID := int64(0)
-		maxTS := int64(0)
-		if maxRow != nil {
-			maxID = asInt(maxRow["m"])
-			maxTS = asInt(maxRow["ts"])
+		var target map[string]any
+		if id, ok := body["lastVisibleMessageId"]; ok {
+			target = queryMap("SELECT id,created_at FROM messages WHERE room=? AND id=?", room, asInt(id))
+			if target == nil {
+				chatErr(w, "消息不属于该会话", 400)
+				return
+			}
+		} else {
+			target = queryMap("SELECT id,created_at FROM messages WHERE room=? ORDER BY created_at DESC,id DESC LIMIT 1", room)
 		}
-		execSQL(`INSERT INTO read_state (user_id, room, last_read_id, last_read_at, updated_at) VALUES (?,?,?,?,?)
-			ON CONFLICT(user_id, room) DO UPDATE SET last_read_id=excluded.last_read_id,
-			last_read_at=excluded.last_read_at, updated_at=excluded.updated_at`,
-			asInt(u["id"]), room, maxID, maxTS, nowMs())
+		_, err := db.Exec(`INSERT INTO read_state (user_id,room,last_read_id,last_read_at,updated_at) VALUES(?,?,?,?,?)
+            ON CONFLICT(user_id,room) DO UPDATE SET last_read_id=excluded.last_read_id,
+            last_read_at=excluded.last_read_at,updated_at=excluded.updated_at
+            WHERE (excluded.last_read_at,excluded.last_read_id)>(read_state.last_read_at,read_state.last_read_id)`,
+			u["id"], room, asInt(target["id"]), asInt(target["created_at"]), nowMs())
+		if err != nil {
+			chatErr(w, "保存已读位置失败", 500)
+			return
+		}
+		stored := queryMap("SELECT last_read_id,last_read_at FROM read_state WHERE user_id=? AND room=?", u["id"], room)
+		maxID, maxTS := asInt(stored["last_read_id"]), asInt(stored["last_read_at"])
 		a.hub.broadcastRead(u, room, maxID, maxTS)
 		uid := asInt(u["id"])
 		chatOKJSON(w, map[string]any{"lastReadId": maxID, "lastReadAt": maxTS, "unread": chatUnreadFor(uid), "mentionGroup": chatMentionFor(uid)})
@@ -1059,6 +1093,10 @@ func registerChatRoutes(a *App) {
 			return
 		}
 		room := r.URL.Query().Get("room")
+		if !chatInRoom(asInt(u["id"]), room) {
+			chatErr(w, "无权查看该会话", 403)
+			return
+		}
 		rows := queryMaps(`SELECT r.user_id, r.last_read_id, r.last_read_at, r.updated_at,
 			COALESCE(NULLIF(w.nickname,''), w.username) AS username
 			FROM read_state r JOIN users w ON w.id = r.user_id WHERE r.room = ?`, room)
@@ -1095,7 +1133,12 @@ func registerChatRoutes(a *App) {
 		}
 		offset := parseIntSafe(r.URL.Query().Get("offset"))
 
-		where := []string{}
+		if room != "" && !chatInRoom(asInt(u["id"]), room) {
+			chatErr(w, "无权查看该会话", 403)
+			return
+		}
+		limit = max(int64(1), limit)
+		where := []string{"m.recalled=0"}
 		params := []any{}
 		uid := asInt(u["id"])
 		if room == "group" {
@@ -1107,7 +1150,7 @@ func registerChatRoutes(a *App) {
 			where = append(where, "(m.room='group' OR m.from_id=? OR m.to_id=?)")
 			params = append(params, uid, uid)
 		}
-		if typ == "text" || typ == "file" {
+		if typ == "text" || typ == "file" || typ == "image" || typ == "video" || typ == "redpacket" || typ == "sticker" {
 			where = append(where, "m.type=?")
 			params = append(params, typ)
 		} else if typ == "image" || typ == "video" || typ == "media" {
@@ -1453,13 +1496,14 @@ func registerChatRoutes(a *App) {
 			chatErr(w, "联系人无效", 400)
 			return
 		}
-		if queryMap("SELECT id FROM users WHERE id = ?", peer) == nil {
+		person := queryMap("SELECT is_ai FROM users WHERE id = ?", peer)
+		if person == nil {
 			chatErr(w, "用户不存在", 404)
 			return
 		}
-		execSQL(`INSERT INTO contact_notes (owner_id, peer_id, note, pinned, updated_at) VALUES (?, ?, ?, 0, ?)
+		execSQL(`INSERT INTO contact_notes (owner_id, peer_id, note, pinned, updated_at) VALUES (?, ?, ?, ?, ?)
 			ON CONFLICT(owner_id, peer_id) DO UPDATE SET note = excluded.note, updated_at = excluded.updated_at`,
-			uid, peer, note, nowMs())
+			uid, peer, note, asInt(person["is_ai"]), nowMs())
 		chatOKJSON(w, map[string]any{"note": note})
 	})
 

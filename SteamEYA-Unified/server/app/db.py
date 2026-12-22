@@ -218,13 +218,23 @@ CREATE TABLE IF NOT EXISTS messages (
     -- 离线同步：来源机器标识 + 本机消息号 + 是否已同步
     install_id   TEXT DEFAULT '',
     client_msg_id TEXT DEFAULT '',
+    send_key     TEXT DEFAULT '',
     synced       INTEGER DEFAULT 1
 );
 CREATE INDEX IF NOT EXISTS idx_msg_room ON messages(room, id);
 CREATE INDEX IF NOT EXISTS idx_msg_created ON messages(created_at);
--- 幂等去重：同一台机器的同一条本机消息只入库一次
-CREATE UNIQUE INDEX IF NOT EXISTS uq_msg_client ON messages(install_id, client_msg_id)
-    WHERE install_id <> '' AND client_msg_id <> '';
+CREATE INDEX IF NOT EXISTS idx_chat_room_time ON messages(room, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_chat_from_room ON messages(from_id, room);
+CREATE INDEX IF NOT EXISTS idx_chat_to_room ON messages(to_id, room);
+CREATE TABLE IF NOT EXISTS chat_recalls (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    message_id INTEGER NOT NULL UNIQUE
+);
+CREATE TRIGGER IF NOT EXISTS remember_chat_recall AFTER UPDATE OF recalled ON messages
+WHEN NEW.recalled = 1 AND COALESCE(OLD.recalled, 0) = 0
+BEGIN
+    INSERT OR IGNORE INTO chat_recalls(message_id) VALUES (NEW.id);
+END;
 
 CREATE TABLE IF NOT EXISTS online (
     conn_id      TEXT PRIMARY KEY,
@@ -807,6 +817,7 @@ def init_db() -> None:
     for col, ddl in (
         ("install_id", "ALTER TABLE messages ADD COLUMN install_id TEXT DEFAULT ''"),
         ("client_msg_id", "ALTER TABLE messages ADD COLUMN client_msg_id TEXT DEFAULT ''"),
+        ("send_key", "ALTER TABLE messages ADD COLUMN send_key TEXT DEFAULT ''"),
         ("synced", "ALTER TABLE messages ADD COLUMN synced INTEGER DEFAULT 1"),
     ):
         if msg_cols and col not in msg_cols:
@@ -814,6 +825,8 @@ def init_db() -> None:
                 cur.execute(ddl)
     if msg_cols:
         with cursor() as cur:
+            cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_chat_send ON messages(from_id, send_key) "
+                        "WHERE send_key <> ''")
             # 旧索引可能不存在；建成幂等形态，保证按 client_msg_id 标记已同步时走索引。
             cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_msg_client ON messages(install_id, client_msg_id) "
                         "WHERE install_id <> '' AND client_msg_id <> ''")

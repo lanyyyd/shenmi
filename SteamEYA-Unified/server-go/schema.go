@@ -128,12 +128,24 @@ CREATE TABLE IF NOT EXISTS messages (
     created_at   INTEGER NOT NULL,
     install_id   TEXT DEFAULT '',
     client_msg_id TEXT DEFAULT '',
+    send_key     TEXT DEFAULT '',
     synced       INTEGER DEFAULT 1
 );
 CREATE INDEX IF NOT EXISTS idx_msg_room ON messages(room, id);
 CREATE INDEX IF NOT EXISTS idx_msg_created ON messages(created_at);
-CREATE UNIQUE INDEX IF NOT EXISTS uq_msg_client ON messages(install_id, client_msg_id)
-    WHERE install_id <> '' AND client_msg_id <> '';
+CREATE INDEX IF NOT EXISTS idx_chat_room_time ON messages(room, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_chat_from_room ON messages(from_id, room);
+CREATE INDEX IF NOT EXISTS idx_chat_to_room ON messages(to_id, room);
+CREATE TABLE IF NOT EXISTS chat_recalls (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    message_id INTEGER NOT NULL UNIQUE
+);
+CREATE TRIGGER IF NOT EXISTS remember_chat_recall AFTER UPDATE OF recalled ON messages
+WHEN NEW.recalled = 1 AND COALESCE(OLD.recalled, 0) = 0
+BEGIN
+    INSERT OR IGNORE INTO chat_recalls(message_id) VALUES (NEW.id);
+END;
+
 CREATE TABLE IF NOT EXISTS online (
     conn_id      TEXT PRIMARY KEY,
     user_id      INTEGER NOT NULL,

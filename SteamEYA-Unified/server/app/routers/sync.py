@@ -95,8 +95,7 @@ def pull(request: Request, since: int = 0, limit: int = 200,
         return {"ok": False, "msg": "未登录"}
     limit = min(limit, 500)
     rows = query_all(
-        "SELECT m.*, COALESCE(NULLIF(w.nickname,''), w.username) AS from_name, COALESCE(w.avatar,'') AS from_avatar "
-        "FROM messages m JOIN users w ON w.id = m.from_id "
+        CL._MSG_SELECT +
         "WHERE m.id > ? AND (m.room='group' OR m.from_id=? OR m.to_id=?) "
         "ORDER BY m.id ASC LIMIT ?",
         (since, u["id"], u["id"], limit),

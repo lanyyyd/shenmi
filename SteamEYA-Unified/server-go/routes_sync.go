@@ -123,10 +123,7 @@ func registerSyncRoutes(a *App) {
 			limit = 500
 		}
 		uid := asInt(u["id"])
-		rows := queryMaps(`SELECT m.*, COALESCE(NULLIF(w.nickname,''), w.username) AS from_name,
-			COALESCE(w.avatar,'') AS from_avatar
-			FROM messages m JOIN users w ON w.id = m.from_id
-			WHERE m.id > ? AND (m.room='group' OR m.from_id=? OR m.to_id=?)
+		rows := queryMaps(chatSelect+`WHERE m.id > ? AND (m.room='group' OR m.from_id=? OR m.to_id=?)
 			ORDER BY m.id ASC LIMIT ?`, since, uid, uid, limit)
 		msgs := make([]map[string]any, 0, len(rows))
 		maxID := since

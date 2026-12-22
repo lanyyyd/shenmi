@@ -49,8 +49,15 @@ func initDB(cfg *Config) error {
 	ensureColumn("cloud_cookies", "paid_duration", "INTEGER")
 	for col, ddl := range map[string]string{
 		"install_id": "TEXT DEFAULT ''", "client_msg_id": "TEXT DEFAULT ''", "synced": "INTEGER DEFAULT 1",
+		"send_key": "TEXT DEFAULT ''",
 	} {
 		ensureColumn("messages", col, ddl)
+	}
+	// 先补齐旧库列，再为离线同步和在线发送分别建唯一索引。
+	if _, err := db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS uq_msg_client ON messages(install_id, client_msg_id)
+        WHERE install_id <> '' AND client_msg_id <> '';
+        CREATE UNIQUE INDEX IF NOT EXISTS uq_chat_send ON messages(from_id, send_key) WHERE send_key <> '';`); err != nil {
+		return fmt.Errorf("创建聊天索引失败: %w", err)
 	}
 	ensureColumn("point_redemptions", "source", "TEXT DEFAULT 'mall'")
 	ensureColumn("users", "is_ai", "INTEGER DEFAULT 0")

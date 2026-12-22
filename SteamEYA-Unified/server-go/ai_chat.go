@@ -162,6 +162,9 @@ func aiStreamReply(a *App, userID, aid int64, isPrivate bool) {
 		toPtr = &userID
 	}
 	rep := chatInsertChat(a, aid, "text", final, nil, toPtr, "", 0)
+	if rep == nil {
+		return
+	}
 	rep["streamId"] = sid
 	chatBroadcastChat(a, rep)
 }
@@ -248,6 +251,9 @@ func aiActiveSpeakOnce(a *App) {
 		return
 	}
 	rep := chatInsertChat(a, aid, "text", text, nil, nil, "", 0)
+	if rep == nil {
+		return
+	}
 	chatBroadcastChat(a, rep)
 }
 

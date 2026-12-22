@@ -431,31 +431,93 @@ def users(request: Request, authorization: Optional[str] = Header(default=None))
     return {"ok": True, "users": out}
 
 
-@router.get("/history")
-def history(request: Request, room: str = "group", limit: int = 500, before: int = 0,
-            before_ts: int = 0, authorization: Optional[str] = Header(default=None)):
+def _in_room(uid: int, room: str) -> bool:
+    match = re.fullmatch(r"pm:([0-9]{1,19}):([0-9]{1,19})", room)
+    return room == "group" or bool(match and uid in map(int, match.groups()))
+
+
+@router.get("/chat/conversations")
+def conversations(request: Request, cursor: int = 0, snapshot: int = 0, limit: int = 50,
+                  authorization: Optional[str] = Header(default=None)):
+    u = _me(None, request, authorization)
+    if not u:
+        return _err("请先登录", 401)
+    uid = u["id"]
+    cursor, limit = max(0, cursor), max(1, min(limit, 200))
+    # 用快照时的最大消息号固定跨页结果。新消息从该位置增量补拉。
+    bounds = query_one("SELECT COALESCE(MAX(id),0) AS mid, "
+                       "(SELECT COALESCE(MAX(seq),0) FROM chat_recalls) AS seq FROM messages")
+    high = min(snapshot, bounds["mid"]) if snapshot > 0 else bounds["mid"]
+    rows = query_all(
+        "WITH rooms(room) AS (SELECT 'group' UNION SELECT room FROM messages WHERE from_id=? AND id<=? "
+        "UNION SELECT room FROM messages WHERE to_id=? AND id<=?) " + CL._MSG_SELECT +
+        "JOIN rooms ON m.id=(SELECT z.id FROM messages z WHERE z.room=rooms.room AND z.id<=? "
+        "ORDER BY z.created_at DESC,z.id DESC LIMIT 1) "
+        "ORDER BY m.created_at DESC, m.id DESC LIMIT ? OFFSET ?",
+        (uid, high, uid, high, high, limit + 1, cursor))
+    items = [CL.shape_msg(r, u) for r in rows[:limit] if _in_room(uid, r["room"])]
+    _attach_redpackets(items, uid)
+    return {"ok": True, "messages": items, "maxId": high, "recallCursor": bounds["seq"],
+            "nextCursor": cursor + limit if len(rows) > limit else 0,
+            "unread": CL.unread_for(uid), "mentionGroup": CL.mention_for(uid)}
+
+
+@router.get("/chat/recalls")
+def recalls(request: Request, since: int = 0, limit: int = 200,
+            authorization: Optional[str] = Header(default=None)):
     u = _me(None, request, authorization)
     if not u:
         return _err("请先登录", 401)
     limit = max(1, min(limit, 500))
-    # LEFT JOIN：用户被后台删除后，其历史消息仍可正常显示（显示为“已注销用户”）
-    base = ("SELECT m.*, COALESCE(NULLIF(w.nickname,''), w.username, '已注销用户') AS from_name, "
-            "COALESCE(w.avatar,'') AS from_avatar, COALESCE(e.exp, 0) AS from_exp "
-            "FROM messages m LEFT JOIN users w ON w.id = m.from_id "
-            "LEFT JOIN user_exp e ON e.user_id = m.from_id ")
-    # 按「真实发送时间」排序：离线补传的消息入库晚、id 大，但发送时间可能更早。
-    # 分页游标用 (created_at, id) 组合，老客户端只传 before=id 时仍按 id 兜底。
+    rows = query_all(
+        "SELECT c.seq, m.id FROM chat_recalls c JOIN messages m ON m.id=c.message_id "
+        "WHERE c.seq>? AND (m.room='group' OR m.from_id=? OR m.to_id=?) ORDER BY c.seq LIMIT ?",
+        (since, u["id"], u["id"], limit))
+    return {"ok": True, "ids": [r["id"] for r in rows], "hasMore": len(rows) == limit,
+            "cursor": rows[-1]["seq"] if rows else since}
+
+
+@router.get("/history")
+def history(request: Request, room: str = "group", limit: int = 500, before: int = 0,
+            before_ts: int = 0, after: int = 0, after_ts: int = 0, around: int = 0,
+            authorization: Optional[str] = Header(default=None)):
+    u = _me(None, request, authorization)
+    if not u:
+        return _err("请先登录", 401)
+    if not _in_room(u["id"], room):
+        return _err("无权查看该会话", 403)
+    limit = max(1, min(limit, 500))
+    base = CL._MSG_SELECT
     order = "ORDER BY m.created_at DESC, m.id DESC"
-    if room == "group":
-        cond, args = "WHERE m.room='group'", ()
-    else:
-        m = re.match(r"^pm:(\d+):(\d+)$", room)
-        if not m:
-            return _err("房间参数错误")
-        a, b = int(m.group(1)), int(m.group(2))
-        if u["id"] not in (a, b):
-            return _err("无权查看该会话", 403)
-        cond, args = "WHERE m.room=?", (room,)
+    cond, args = "WHERE m.room=?", (room,)
+    if around:
+        # around=-1 表示第一条未读，正数表示搜索/通知定位的消息。
+        if around == -1:
+            anchor = query_one(
+                "SELECT m.created_at,m.id FROM messages m "
+                "LEFT JOIN read_state r ON r.user_id=? AND r.room=m.room "
+                "WHERE m.room=? AND m.recalled=0 AND m.from_id<>? "
+                "AND (m.created_at,m.id)>(COALESCE(r.last_read_at,0),COALESCE(r.last_read_id,0)) "
+                "ORDER BY m.created_at,m.id LIMIT 1", (u["id"], room, u["id"]))
+        else:
+            anchor = query_one("SELECT created_at,id FROM messages WHERE room=? AND id=?", (room, around))
+        if not anchor:
+            return _err("未找到该消息", 404)
+        args += (anchor["created_at"], anchor["id"])
+        left = query_all(base + cond + " AND (m.created_at,m.id)<(?,?) " + order + " LIMIT ?",
+                         args + (limit // 2,))
+        right = query_all(base + cond + " AND (m.created_at,m.id)>=(?,?) ORDER BY m.created_at,m.id LIMIT ?",
+                          args + (limit - len(left),))
+        lst = [CL.shape_msg(r, u) for r in left[::-1] + right]
+        _attach_redpackets(lst, u["id"])
+        return {"ok": True, "messages": lst, "anchorId": anchor["id"],
+                "hasMore": len(left) == limit // 2, "hasNewer": len(lst) == limit}
+    if after_ts:
+        rows = query_all(base + cond + " AND (m.created_at,m.id)>(?,?) ORDER BY m.created_at,m.id LIMIT ?",
+                         args + (after_ts, after, limit))
+        lst = [CL.shape_msg(r, u) for r in rows]
+        _attach_redpackets(lst, u["id"])
+        return {"ok": True, "messages": lst, "hasNewer": len(rows) == limit}
     if before_ts:
         cond += " AND (m.created_at < ? OR (m.created_at = ? AND m.id < ?))"
         args = args + (before_ts, before_ts, before or 9223372036854775807)
@@ -483,16 +545,24 @@ async def read(request: Request, payload: dict = Body(...), authorization: Optio
     if not u:
         return _err("请先登录", 401)
     room = str(payload.get("room") or "")
-    if not room:
-        return _err("缺少房间")
-    max_row = query_one("SELECT COALESCE(MAX(id),0) AS m, COALESCE(MAX(created_at),0) AS ts "
-                        "FROM messages WHERE room = ?", (room,))
-    max_id = max_row["m"]
-    max_ts = max_row["ts"]
+    if not _in_room(u["id"], room):
+        return _err("无权查看该会话", 403)
+    if "lastVisibleMessageId" in payload:
+        target = query_one("SELECT id,created_at FROM messages WHERE room=? AND id=?",
+                           (room, str(payload["lastVisibleMessageId"])))
+        if not target:
+            return _err("消息不属于该会话")
+    else:
+        target = query_one("SELECT id,created_at FROM messages WHERE room=? "
+                           "ORDER BY created_at DESC,id DESC LIMIT 1", (room,))
     execute("INSERT INTO read_state (user_id, room, last_read_id, last_read_at, updated_at) VALUES (?,?,?,?,?) "
             "ON CONFLICT(user_id, room) DO UPDATE SET last_read_id=excluded.last_read_id, "
-            "last_read_at=excluded.last_read_at, updated_at=excluded.updated_at",
-            (u["id"], room, max_id, max_ts, _now()))
+            "last_read_at=excluded.last_read_at, updated_at=excluded.updated_at "
+            "WHERE (excluded.last_read_at,excluded.last_read_id)>(read_state.last_read_at,read_state.last_read_id)",
+            (u["id"], room, target["id"] if target else 0, target["created_at"] if target else 0, _now()))
+    stored = query_one("SELECT last_read_id,last_read_at FROM read_state WHERE user_id=? AND room=?",
+                       (u["id"], room))
+    max_id, max_ts = stored["last_read_id"], stored["last_read_at"]
     await hub.broadcast_read(u, room, max_id, max_ts)
     return {"ok": True, "lastReadId": max_id, "lastReadAt": max_ts,
             "unread": CL.unread_for(u["id"]), "mentionGroup": CL.mention_for(u["id"])}
@@ -503,6 +573,8 @@ def read_state(request: Request, room: str = "", authorization: Optional[str] = 
     u = _me(None, request, authorization)
     if not u:
         return _err("请先登录", 401)
+    if not _in_room(u["id"], room):
+        return _err("无权查看该会话", 403)
     rows = query_all(
         "SELECT r.user_id, r.last_read_id, r.last_read_at, r.updated_at, "
         "COALESCE(NULLIF(w.nickname,''), w.username) AS username "
@@ -520,8 +592,10 @@ def search(request: Request, q: str = "", type: str = "", sender: str = "", room
     u = _me(None, request, authorization)
     if not u:
         return _err("请先登录", 401)
-    limit = min(limit, 200)
-    where, params = [], []
+    if room and not _in_room(u["id"], room):
+        return _err("无权查看该会话", 403)
+    limit = max(1, min(limit, 200))
+    where, params = ["m.recalled=0"], []
     if room == "group":
         where.append("m.room='group'")
     elif re.match(r"^pm:\d+:\d+$", room):
@@ -530,7 +604,7 @@ def search(request: Request, q: str = "", type: str = "", sender: str = "", room
     else:
         where.append("(m.room='group' OR m.from_id=? OR m.to_id=?)")
         params += [u["id"], u["id"]]
-    if type in ("text", "file"):
+    if type in ("text", "file", "image", "video", "sticker", "redpacket"):
         where.append("m.type=?")
         params.append(type)
     elif type in ("image", "video", "media"):
@@ -730,12 +804,14 @@ def set_contact_note(request: Request, payload: dict = Body(...),
     note = str(payload.get("note") or "").strip()[:30]
     if peer <= 0 or peer == u["id"]:
         return _err("联系人无效")
-    if not query_one("SELECT id FROM users WHERE id = ?", (peer,)):
+    person = query_one("SELECT is_ai FROM users WHERE id = ?", (peer,))
+    if not person:
         return _err("用户不存在", 404)
+    # 初次修改小火人备注时沿用默认置顶，已有记录则不动置顶状态。
     execute(
-        "INSERT INTO contact_notes (owner_id, peer_id, note, pinned, updated_at) VALUES (?, ?, ?, 0, ?) "
+        "INSERT INTO contact_notes (owner_id, peer_id, note, pinned, updated_at) VALUES (?, ?, ?, ?, ?) "
         "ON CONFLICT(owner_id, peer_id) DO UPDATE SET note = excluded.note, updated_at = excluded.updated_at",
-        (u["id"], peer, note, security.now_ms()))
+        (u["id"], peer, note, int(person["is_ai"] or 0), security.now_ms()))
     return {"ok": True, "note": note}
 
 

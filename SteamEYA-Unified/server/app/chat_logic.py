@@ -5,7 +5,7 @@ import uuid
 from typing import Any, Optional
 
 from . import config, levelcore, media, security
-from .db import execute, query_all, query_one
+from .db import cursor, query_all, query_one
 from .hub import hub
 
 
@@ -75,6 +75,8 @@ def shape_msg(r, viewer) -> dict:
         "fileSize": None if hide else r["file_size"],
         "recalled": recalled, "createdAt": r["created_at"],
     }
+    if is_sender and "send_key" in r.keys() and r["send_key"]:
+        out["clientMessageId"] = r["send_key"]
     # 红包消息：内容即红包 id，前端据此渲染红包卡片
     if r["type"] == "redpacket":
         try:
@@ -98,7 +100,7 @@ def get_msg(msg_id: int):
 
 def insert_chat(from_id: int, msg_type: str, content: str, file: Optional[dict],
                 to_id: Optional[int], mentions: str, created_at: Optional[int] = None,
-                install_id: str = "", client_msg_id: str = "") -> dict:
+                install_id: str = "", client_msg_id: str = "", send_key: str = "") -> Optional[dict]:
     """插入一条聊天消息并返回广播 payload。"""
     me = query_one("SELECT * FROM users WHERE id = ?", (from_id,))
     room = "group" if not to_id else pm_room(from_id, to_id)
@@ -108,14 +110,21 @@ def insert_chat(from_id: int, msg_type: str, content: str, file: Optional[dict],
         install_id = config.INSTALL_ID or "local"
         client_msg_id = client_msg_id or uuid.uuid4().hex
     synced = 1 if not install_id else 0
-    mid = execute(
-        "INSERT INTO messages (room, from_id, to_id, type, content, file_path, file_name, file_size, "
-        "mentions, created_at, install_id, client_msg_id, synced) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        (room, from_id, to_id, msg_type, content,
-         (file or {}).get("url"), (file or {}).get("name"), (file or {}).get("size"),
-         mentions, ts, install_id, client_msg_id, synced),
-    )
+    # 唯一约束也覆盖来自多个设备、进程的并发重试。重复请求不产生任何业务副作用。
+    with cursor() as cur:
+        cur.execute(
+            "INSERT INTO messages (room, from_id, to_id, type, content, file_path, file_name, file_size, "
+            "mentions, created_at, install_id, client_msg_id, synced, send_key) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+            "ON CONFLICT(from_id, send_key) WHERE send_key <> '' DO NOTHING",
+            (room, from_id, to_id, msg_type, content,
+             (file or {}).get("url"), (file or {}).get("name"), (file or {}).get("size"),
+             mentions, ts, install_id, client_msg_id, synced, send_key),
+        )
+        if not cur.rowcount:
+            return None
+        mid = cur.lastrowid
     return {
+        **({"clientMessageId": send_key} if send_key else {}),
         "type": "chat", "id": mid, "room": room, "fromId": from_id,
         "fromName": display_name(me), "fromAvatar": (me["avatar"] if me else "") or "",
         "fromLevel": levelcore.level_of(levelcore.exp_of(from_id)),
@@ -142,8 +151,9 @@ def unread_for(user_id: int) -> dict:
     rows = query_all(
         "SELECT m.room AS room, COUNT(*) AS c FROM messages m "
         "LEFT JOIN read_state r ON r.user_id = ? AND r.room = m.room "
-        "WHERE m.from_id != ? AND m.created_at > COALESCE(r.last_read_at, 0) GROUP BY m.room",
-        (user_id, user_id),
+        "WHERE m.from_id != ? AND (m.room='group' OR m.to_id=?) AND m.recalled=0 "
+        "AND (m.created_at,m.id) > (COALESCE(r.last_read_at,0),COALESCE(r.last_read_id,0)) GROUP BY m.room",
+        (user_id, user_id, user_id),
     )
     out: dict[str, int] = {}
     for r in rows:
@@ -160,7 +170,8 @@ def mention_for(user_id: int) -> bool:
     row = query_one(
         "SELECT COUNT(*) AS c FROM messages m "
         "LEFT JOIN read_state r ON r.user_id = ? AND r.room = m.room "
-        "WHERE m.room = 'group' AND m.from_id != ? AND m.created_at > COALESCE(r.last_read_at, 0) "
+        "WHERE m.room = 'group' AND m.from_id != ? AND m.recalled=0 "
+        "AND (m.created_at,m.id) > (COALESCE(r.last_read_at,0),COALESCE(r.last_read_id,0)) "
         "AND (m.mentions LIKE ? OR m.mentions LIKE '%,all,%')",
         (user_id, user_id, f"%,{user_id},%"),
     )

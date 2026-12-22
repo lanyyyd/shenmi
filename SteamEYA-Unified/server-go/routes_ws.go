@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
@@ -14,6 +15,8 @@ var wsUpgrader = websocket.Upgrader{
 	WriteBufferSize: 1024,
 	CheckOrigin:     func(r *http.Request) bool { return true },
 }
+
+var chatKeyRE = regexp.MustCompile(`^[A-Za-z0-9_-]{1,80}$`)
 
 // wsResolve 鉴权：cookie token / query token 会话，或 query jwt（统一账号）。
 func wsResolve(a *App, r *http.Request) (User, string) {
@@ -78,7 +81,7 @@ func registerWSRoutes(a *App) {
 		a.hub.add(client)
 
 		client.send(map[string]any{
-			"type": "ready", "userId": asInt(user["id"]), "username": asStr(user["username"]),
+			"type": "ready", "chatV2": true, "userId": asInt(user["id"]), "username": asStr(user["username"]),
 			"nickname": asStr(user["nickname"]), "avatar": asStr(user["avatar"]),
 			"displayName": displayNameOf(user), "connId": connID,
 		})
@@ -164,6 +167,33 @@ func registerWSRoutes(a *App) {
 			if me == nil {
 				me = user
 			}
+			key := asStr(m["clientMessageId"])
+			reject := func(reason string) {
+				if key != "" {
+					client.send(map[string]any{"type": "chat_error", "clientMessageId": key, "reason": reason})
+				}
+			}
+			confirm := func(msg map[string]any) {
+				client.send(map[string]any{"type": "chat_ack", "clientMessageId": key, "id": msg["id"], "createdAt": msg["createdAt"], "message": msg})
+			}
+			existing := func() bool {
+				if key == "" {
+					return false
+				}
+				saved := queryMap(chatSelect+"WHERE m.from_id=? AND m.send_key=?", me["id"], key)
+				if saved == nil {
+					return false
+				}
+				confirm(chatShapeMsg(a, saved, user))
+				return true
+			}
+			if key != "" && !chatKeyRE.MatchString(key) {
+				reject("无效的消息编号")
+				continue
+			}
+			if existing() {
+				continue
+			}
 			msgType := asStr(m["msgType"])
 			switch msgType {
 			case "text", "image", "file", "video":
@@ -179,6 +209,7 @@ func registerWSRoutes(a *App) {
 			if asStr(m["msgType"]) == "sticker" {
 				s := queryMap("SELECT * FROM stickers WHERE id = ?", asInt(m["stickerId"]))
 				if s == nil || !asBool(s["active"]) {
+					reject("表情已下架")
 					continue
 				}
 				msgType = "sticker"
@@ -186,13 +217,15 @@ func registerWSRoutes(a *App) {
 				file = map[string]any{
 					"url": asStr(s["file_path"]), "name": asStr(s["file_name"]), "size": asInt(s["file_size"]),
 				}
-				execUpdate("UPDATE stickers SET send_count = send_count + 1 WHERE id = ?", asInt(s["id"]))
+
 			}
 
 			if msgType == "text" && strings.TrimSpace(content) == "" {
+				reject("不能发送空消息")
 				continue
 			}
 			if msgType != "text" && file == nil {
+				reject("缺少附件")
 				continue
 			}
 
@@ -204,6 +237,7 @@ func registerWSRoutes(a *App) {
 						tid := asInt(t["id"])
 						toID = &tid
 					} else {
+						reject("联系人不存在")
 						continue
 					}
 				}
@@ -213,8 +247,20 @@ func registerWSRoutes(a *App) {
 			if toID == nil {
 				mentions = chatNormMentions(m["mentions"])
 			}
-			payload := chatInsertChat(a, asInt(me["id"]), msgType, content, file, toID, mentions, 0)
+			payload := chatInsertWithKey(a, asInt(me["id"]), msgType, content, file, toID, mentions, 0, key)
+			if payload == nil {
+				if !existing() {
+					reject("发送失败")
+				}
+				continue
+			}
+			if msgType == "sticker" {
+				execUpdate("UPDATE stickers SET send_count = send_count + 1 WHERE id = ?", asInt(m["stickerId"]))
+			}
 			chatBroadcastChat(a, payload)
+			if key != "" {
+				confirm(payload)
+			}
 			// 私聊发给小火人 / 群里 @ 小火人 → 异步流式回复
 			aiMaybeReply(a, asInt(me["id"]), toID, asStr(payload["room"]), mentions)
 
