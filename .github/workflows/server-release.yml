@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release 标签（留空自动生成 server-<时间>-<run>）'
+        description: '留空发布独立服务端，或输入已有 android-v1.0.N 标签为该版 APK 配套打包'
         required: false
         default: ''
 
@@ -18,6 +18,7 @@ concurrency:
 
 jobs:
   release:
+    if: ${{ !startsWith(inputs.tag, 'android-v') }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -25,9 +26,10 @@ jobs:
 
       - name: Package server + web
         id: pack
+        env:
+          TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          TAG="${{ inputs.tag }}"
           if [ -z "$TAG" ]; then
             TAG="server-$(date -u +%Y%m%d-%H%M)-${{ github.run_number }}"
           fi
@@ -61,3 +63,84 @@ jobs:
             - 本次包含：QuickAnswer V2 课程题库（课程权限、稳定选项、无序匹配、待核验复用、审核/反馈、V1 迁移脚本）
           files: dist/*.zip
           prerelease: false
+
+  # 使用 APK 已发布的标签，避免分支上的后续提交混入服务包。
+  android-gateways:
+    if: startsWith(inputs.tag, 'android-v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      TAG: ${{ inputs.tag }}
+    steps:
+      - name: 检查 Android Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^android-v1\.0\.[0-9]+$ ]]
+          version="${TAG#android-v}"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          mkdir dist
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" \
+            --pattern "ShenMi-$version-android.apk" -D dist
+          sha=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json targetCommitish -q .targetCommitish)
+          [[ "$sha" =~ ^[a-f0-9]{40}$ ]]
+          echo "RELEASE_SHA=$sha" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@v6
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          path: source
+          persist-credentials: false
+
+      - name: 核对源码提交
+        run: test "$(git -C source rev-parse HEAD)" = "$RELEASE_SHA"
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.26.x'
+          cache-dependency-path: source/SteamEYA-Unified/server-go/go.sum
+
+      - name: 构建并校验配套网关
+        working-directory: source/SteamEYA-Unified
+        run: |
+          set -euo pipefail
+          umask 022
+          dest="$GITHUB_WORKSPACE/dist"
+          stage="$RUNNER_TEMP/gateway"
+          mkdir -p "$stage/python" "$stage/go-linux-amd64"
+          common=(web docs/android-native-chat.md ':(exclude)web/*.bak*')
+          git archive HEAD -- "${common[@]}" 'server/app/*.py' server/static \
+            server/requirements.txt server/run_server.py server/run_local.py \
+            server/gateway_main.py server/tests/test_chat_native.py | tar -xC "$stage/python"
+          git archive HEAD -- "${common[@]}" 'server-go/*.go' server-go/go.mod server-go/go.sum \
+            | tar -xC "$stage/go-linux-amd64"
+          (
+            cd server-go
+            go test -mod=readonly ./...
+            CGO_ENABLED=0 go build -mod=readonly -trimpath -ldflags="-s -w" \
+              -o "$stage/go-linux-amd64/shenmi-gateway" .
+          )
+          for variant in python go-linux-amd64; do
+            (
+              cd "$stage/$variant"
+              printf '%s\n%s\n' "$VERSION" "$RELEASE_SHA" > VERSION.txt
+              touch -r docs/android-native-chat.md VERSION.txt
+              if [ -f shenmi-gateway ]; then touch -r VERSION.txt shenmi-gateway; fi
+              path="$dest/ShenMi-$VERSION-server-$variant.zip"
+              find . -type f -printf '%P\n' | LC_ALL=C sort | zip -qX "$path" -@
+              unzip -tq "$path"
+            )
+          done
+          cd "$dest"
+          sha256sum "ShenMi-$VERSION-android.apk" ShenMi-"$VERSION"-server-*.zip > SHA256SUMS
+          sha256sum -c SHA256SUMS
+
+      - name: 添加服务包与校验清单
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" -q .object.sha)" = "$RELEASE_SHA"
+          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" ShenMi-"$VERSION"-server-*.zip SHA256SUMS
