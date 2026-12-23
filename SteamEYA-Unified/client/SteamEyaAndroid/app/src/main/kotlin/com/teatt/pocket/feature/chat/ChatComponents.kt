@@ -1,5 +1,8 @@
 package com.teatt.pocket.feature.chat
 
+import com.teatt.pocket.ui.motion.*
+import androidx.compose.animation.*
+import androidx.compose.animation.core.tween
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
@@ -66,7 +69,7 @@ internal fun Avatar(
     online: Boolean = false, size: Dp = 48.dp, modifier: Modifier = Modifier
 ) {
     val colors = when {
-        hall -> listOf(Color(0xFFF86DAF), Color(0xFF9A53E9))
+        hall -> listOf(BrandPink, BrandViolet)
         ai -> listOf(Color(0xFFFFEBD7), Color(0xFFFFDEAD))
         else -> when (id.mod(5)) {
             0 -> listOf(Color(0xFFB683DD), Color(0xFF6B57BD))
@@ -87,9 +90,14 @@ internal fun Avatar(
             }
             if (url.isNotBlank()) AsyncImage(Api.absolute(url), name, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
         }
-        if (online) Box(Modifier.align(Alignment.BottomEnd).size(13.dp)
+        val m = LocalMotion.current
+        androidx.compose.animation.AnimatedVisibility(online, Modifier.align(Alignment.BottomEnd),
+            enter = fadeIn(tween(m.ms(160))) + scaleIn(tween(m.ms(190)), initialScale = 1f - .45f * m.amount),
+            exit = fadeOut(tween(m.ms(125)))) {
+            Box(Modifier.size(13.dp)
             .background(Color(0xFF16AA85), CircleShape).border(2.dp, MaterialTheme.colorScheme.surface, CircleShape)
             .semantics { contentDescription = "在线" })
+        }
     }
 }
 
@@ -136,7 +144,7 @@ internal fun ConnectionBar(model: ChatModel) {
 
 @Composable
 internal fun ActionRow(icon: ImageVector, title: String, detail: String = "", danger: Boolean = false, action: () -> Unit) {
-    Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).clickable(onClick = action)
+    Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).pressMotion().clickable(onClick = action)
         .padding(horizontal = 18.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
         val tint = if (danger) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface
         Icon(icon, null, Modifier.size(22.dp), tint = tint)
@@ -159,8 +167,14 @@ internal fun EmptyState(label: String, icon: ImageVector = Icons.Filled.Forum) {
 internal fun BoxScope.ChatNotices(model: ChatModel, open: (String, Long) -> Unit) {
     val banner = model.banner
     val hint = model.hint
-    if (hint != null || banner != null) {
-        Surface(Modifier.align(Alignment.TopCenter).zIndex(20f).statusBarsPadding().padding(12.dp)
+    val m = LocalMotion.current
+    androidx.compose.animation.AnimatedContent(hint to banner, modifier = Modifier.align(Alignment.TopCenter).zIndex(20f),
+        transitionSpec = {
+            (fadeIn(tween(m.ms(170))) + slideInVertically(tween(m.ms(220))) { (-it * m.amount).toInt() })
+                .togetherWith(fadeOut(tween(m.ms(135)))).using(null)
+        }, label = "toast") { (hint, banner) ->
+        if (hint == null && banner == null) return@AnimatedContent
+        Surface(Modifier.statusBarsPadding().padding(12.dp)
             .widthIn(max = 480.dp), shape = RoundedCornerShape(18.dp), shadowElevation = 5.dp,
             color = if (hint != null) MaterialTheme.colorScheme.inverseSurface else MaterialTheme.colorScheme.surface) {
             if (hint != null) Text(hint, Modifier.padding(16.dp), color = MaterialTheme.colorScheme.inverseOnSurface)

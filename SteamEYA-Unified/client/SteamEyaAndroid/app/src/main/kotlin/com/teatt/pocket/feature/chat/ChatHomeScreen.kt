@@ -1,6 +1,11 @@
 package com.teatt.pocket.feature.chat
 
+import com.teatt.pocket.ui.motion.*
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.pager.*
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
@@ -96,11 +101,22 @@ fun ChatHomeScreen(model: ChatModel, active: Boolean) {
     var selected by remember { mutableStateOf<Conversation?>(null) }
     var contact by remember { mutableStateOf<Person?>(null) }
     var searchHistory by remember { mutableStateOf(false) }
-    val contacts = model.prefs.contacts
+    val motion = LocalMotion.current
+    val tick = tapFeedback()
+    val scope = rememberCoroutineScope()
+    val pager = rememberPagerState(if (model.prefs.contacts) 1 else 0) { 2 }
+    LaunchedEffect(model.prefs.contacts) {
+        val target = if (model.prefs.contacts) 1 else 0
+        if (pager.currentPage != target) pager.scrollToPage(target)
+    }
+    LaunchedEffect(pager.settledPage) {
+        val contacts = pager.settledPage == 1
+        if (!model.busy && contacts != model.prefs.contacts) model.settings(model.prefs.copy(contacts = contacts))
+    }
     val directory = model.directory
     val inset = LocalBarInset.current
     val latest = model.latest.toMap()
-    val pending = model.queue.items.toMap()
+    val pending = model.queue.items.toMap() + model.confirming
     val rows = remember(directory, model.unread, model.prefs, model.drafts, latest, pending) {
         conversations(model.me, directory, model.unread, model.prefs, model.drafts, latest, pending.values)
     }
@@ -129,18 +145,27 @@ fun ChatHomeScreen(model: ChatModel, active: Boolean) {
                 TextButton(onClick = ::closeSearch) { Text("取消") }
                 LaunchedEffect(Unit) { focus.requestFocus() }
             } else {
-                listOf("消息", "联系人").forEachIndexed { index, title ->
-                    val selectedTab = contacts == (index == 1)
-                    Column(Modifier.heightIn(min = 48.dp).clickable {
-                        model.settings(model.prefs.copy(contacts = index == 1))
-                    }.padding(end = 15.dp), verticalArrangement = Arrangement.Center,
-                        horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text(title, fontSize = if (selectedTab) 23.sp else 17.sp,
-                            color = if (selectedTab) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
-                            fontWeight = if (selectedTab) FontWeight.Bold else FontWeight.Normal)
-                        Spacer(Modifier.height(4.dp))
-                        Box(Modifier.size(24.dp, 3.dp).clip(CircleShape)
-                            .background(if (selectedTab) MaterialTheme.colorScheme.primary else Color.Transparent))
+                val colors = MaterialTheme.colorScheme
+                Box(Modifier.clip(CircleShape).background(colors.surfaceVariant).padding(3.dp)) {
+                    Box(Modifier.width(78.dp).height(44.dp).graphicsLayer {
+                        translationX = size.width * (pager.currentPage + pager.currentPageOffsetFraction)
+                    }.background(colors.surface, CircleShape))
+                    Row {
+                        listOf("消息", "联系人").forEachIndexed { index, title ->
+                            val selectedTab = pager.currentPage == index
+                            val ink by animateColorAsState(if (selectedTab) colors.primary else colors.onSurfaceVariant,
+                                tween(motion.ms(180)), label = "segment")
+                            Box(Modifier.width(78.dp).heightIn(min = 44.dp).clip(CircleShape)
+                                .clickable {
+                                    if (!selectedTab) tick()
+                                    scope.launch {
+                                        if (motion.full) pager.animateScrollToPage(index, animationSpec = tween(235))
+                                        else pager.scrollToPage(index)
+                                    }
+                                }, contentAlignment = Alignment.Center) {
+                                Text(title, fontSize = 16.sp, color = ink, fontWeight = FontWeight.Bold, maxLines = 1)
+                            }
+                        }
                     }
                 }
                 Spacer(Modifier.weight(1f))
@@ -150,27 +175,36 @@ fun ChatHomeScreen(model: ChatModel, active: Boolean) {
         }
         ConnectionBar(model)
         PullToRefreshBox(isRefreshing = model.busy, onRefresh = model::refresh, modifier = Modifier.weight(1f)) {
-            LazyColumn(Modifier.fillMaxSize(), state = if (contacts) contactList else list,
-                contentPadding = PaddingValues(start = 10.dp, end = 10.dp, bottom = inset + 16.dp)) {
-                if (search) item {
-                    ActionRow(Icons.AutoMirrored.Filled.ManageSearch, "搜索聊天记录") { searchHistory = true }
-                }
-                if (!contacts || search) {
-                    items(filtered, key = { it.room }) { row ->
-                        ConversationItem(row, onOpen = { model.open(row.room) }, onHold = { selected = row })
+            val searchList = rememberLazyListState()
+            val page: @Composable (Boolean) -> Unit = { contacts ->
+                LazyColumn(Modifier.fillMaxSize(), state = if (search) searchList else if (contacts) contactList else list,
+                    contentPadding = PaddingValues(start = 10.dp, end = 10.dp, bottom = inset + 16.dp)) {
+                    if (search) item {
+                        ActionRow(Icons.AutoMirrored.Filled.ManageSearch, "搜索聊天记录") { searchHistory = true }
                     }
-                }
-                if (contacts || search) {
-                    if (people.isNotEmpty()) item {
-                        Text("联系人  ${people.size}  ·  在线 ${people.count { it.online }}",
-                            Modifier.padding(12.dp), color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
+                    if (!contacts || search) {
+                        items(filtered, key = { it.room }) { row ->
+                            Column(if (motion.full && active) Modifier.animateItem(placementSpec = tween(245)) else Modifier) {
+                                ConversationItem(row, onOpen = {
+                                    if (active && model.room == null) model.open(row.room)
+                                }, onHold = { selected = row })
+                            }
+                        }
                     }
-                    items(people, key = { it.id }) { person ->
-                        ContactItem(person, directory) { contact = person }
+                    if (contacts || search) {
+                        if (people.isNotEmpty()) item {
+                            Text("联系人  ${people.size}  ·  在线 ${people.count { it.online }}",
+                                Modifier.padding(12.dp), color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
+                        }
+                        items(people, key = { it.id }) { person ->
+                            ContactItem(person, directory) { contact = person }
+                        }
+                        if (people.isEmpty() && (!search || filtered.isEmpty())) item { EmptyState("尚无匹配的联系人") }
                     }
-                    if (people.isEmpty() && (!search || filtered.isEmpty())) item { EmptyState("尚无匹配的联系人") }
                 }
             }
+            if (search) page(false)
+            else HorizontalPager(pager, Modifier.fillMaxSize(), userScrollEnabled = active) { page(it == 1) }
         }
     }
     if (!active) return
@@ -198,7 +232,7 @@ private fun ConversationItem(item: Conversation, onOpen: () -> Unit, onHold: () 
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
     val surface = MaterialTheme.colorScheme.surfaceVariant
     val hall = item.room == HALL
-    Row(Modifier.fillMaxWidth().padding(vertical = 1.dp).clip(RoundedCornerShape(18.dp))
+    Row(Modifier.fillMaxWidth().pressMotion().padding(vertical = 1.dp).clip(RoundedCornerShape(18.dp))
         .background(if (item.pinned) surface.copy(alpha = .65f) else Color.Transparent)
         .combinedClickable(onClick = onOpen, onLongClick = onHold, onLongClickLabel = "会话选项")
         .padding(horizontal = 11.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -227,12 +261,9 @@ private fun ConversationItem(item: Conversation, onOpen: () -> Unit, onHold: () 
         Column(Modifier.padding(start = 6.dp), horizontalAlignment = Alignment.End) {
             Text(timeLabel(item.time, true), fontSize = 11.sp, color = muted)
             Spacer(Modifier.height(5.dp))
-            if (item.unread > 0) {
-                Badge(containerColor = if (item.muted) muted else Color(0xFFD52A62), contentColor = Color.White) {
-                    Text(if (item.unread > 99) "99+" else item.unread.toString(),
-                        Modifier.semantics { contentDescription = "${item.unread} 条未读消息" })
-                }
-            } else Spacer(Modifier.height(16.dp))
+            Box(Modifier.heightIn(min = 16.dp)) {
+                UnreadDot(item.unread, if (item.muted) muted else Color(0xFFD52A62))
+            }
         }
     }
     HorizontalDivider(Modifier.padding(start = 72.dp, end = 10.dp), color = MaterialTheme.colorScheme.outline.copy(alpha = .25f))

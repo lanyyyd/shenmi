@@ -1,6 +1,9 @@
 package com.teatt.pocket.feature.chat
 
+import com.teatt.pocket.ui.motion.*
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
@@ -19,6 +22,8 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -68,12 +73,14 @@ internal fun MessageBubble(
                 ai = contact.isAi, size = 38.dp)
         }
     }
-    Column(Modifier.fillMaxWidth().background(if (highlighted) colors.secondary.copy(alpha = .12f)
+    Column(Modifier.fillMaxWidth().smoothSize().background(if (highlighted) colors.secondary.copy(alpha = .12f)
         else Color.Transparent).padding(horizontal = 8.dp, vertical = 6.dp)) {
         if (showTime) Text(timeLabel(message.createdAt), Modifier.align(Alignment.CenterHorizontally)
             .padding(top = 8.dp, bottom = 14.dp), fontSize = 11.sp, color = labelColor)
+        val wasRecalled = remember { message.recalled }
         if (message.recalled) {
-            Row(Modifier.align(Alignment.CenterHorizontally), verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.align(Alignment.CenterHorizontally).then(if (wasRecalled) Modifier else
+                Modifier.arrive(duration = 200, distance = 0f)), verticalAlignment = Alignment.CenterVertically) {
                 Text(if (mine) "你撤回了一条消息" else "$name 撤回了一条消息", color = labelColor, fontSize = 13.sp)
                 if (mine && message.kind == "text" && message.content.isNotBlank()) {
                     TextButton(onClick = {
@@ -99,10 +106,20 @@ internal fun MessageBubble(
                     mine -> colors.primaryContainer
                     else -> colors.surface
                 }
-                Box(Modifier.clip(shape).background(tint)
+                val sourceBounds = remember { BubbleOrigin() }
+                val cardOrigin = LocalBubbleOrigin.current
+                val card = packet || message.kind == "file" || message.kind == "video"
+                val measure = if (card) Modifier.onGloballyPositioned {
+                    sourceBounds.bounds = it.boundsInWindow()
+                } else Modifier
+                Box(Modifier.then(measure).pressMotion().clip(shape).background(tint)
                     .combinedClickable(
-                        onLongClickLabel = "消息选项", onLongClick = { onMenu(message) },
+                        onLongClickLabel = "消息选项", onLongClick = {
+                            cardOrigin?.bounds = sourceBounds.bounds
+                            onMenu(message)
+                        },
                         onClick = {
+                            cardOrigin?.bounds = sourceBounds.bounds
                             when {
                                 outgoing != null -> onMenu(message)
                                 packet -> onPacket(message.packetId)
@@ -118,9 +135,12 @@ internal fun MessageBubble(
                             val source = if (image.isNotBlank()) Api.absolute(image)
                                 else outgoing?.localFile?.let { File(it) }
                             val size = if (message.kind == "sticker") 104.dp else minOf(limit - 8.dp, 192.dp)
-                            Box(Modifier.width(size).heightIn(min = 56.dp, max = 270.dp), contentAlignment = Alignment.Center) {
-                                AsyncImage(source, message.preview(), modifier = Modifier.fillMaxWidth(),
-                                    contentScale = ContentScale.Fit)
+                            var loaded by remember(source) { mutableStateOf(false) }
+                            val progress by smoothProgress(if (loaded) 1f else 0f)
+                            Box(Modifier.width(size).heightIn(min = 56.dp, max = 270.dp)
+                                .background(colors.surfaceVariant), contentAlignment = Alignment.Center) {
+                                AsyncImage(source, message.preview(), modifier = Modifier.fillMaxWidth().photoLink(message, false),
+                                    onSuccess = { loaded = true }, alpha = progress, contentScale = ContentScale.Fit)
                             }
                         }
                         message.kind == "video" || message.kind == "file" -> {
@@ -161,7 +181,14 @@ internal fun MessageBubble(
                         SendState.FAILED -> "发送失败 · 重试"
                         null -> if (!hall && model.peerReads[message.room]?.covers(message) == true) "已读" else "已发送"
                     }
-                    Text(status, Modifier.then(if (outgoing == null) Modifier else Modifier.clickable {
+                    if (outgoing?.state == SendState.UPLOADING) {
+                        val fraction by smoothProgress((model.queue.progress[outgoing.key] ?: 0) / 100f)
+                        LinearProgressIndicator(progress = { fraction }, modifier = Modifier.width(118.dp))
+                    }
+                    val state = outgoing?.state?.name ?: status
+                    val initial = remember { state }
+                    val entry = if (state != initial) Modifier.arrive(state, 155, 4f, if (failed) .18f else 0f) else Modifier
+                    Text(if (failed) "❗ $status" else status, entry.then(if (outgoing == null) Modifier else Modifier.clickable {
                         onMenu(message)
                     }.padding(vertical = 6.dp)).padding(top = 3.dp), fontSize = 11.sp,
                         color = if (failed) colors.error else labelColor)
@@ -177,10 +204,10 @@ private fun PacketBubble(packet: JsonObject?) {
     val claimed = packet?.str("myAmount")?.isNotBlank() == true
     val done = packet?.str("status").orEmpty().let { it.isNotBlank() && it != "active" }
     val title = if (packet?.str("asset") == "exp") "经验红包" else "积分红包"
-    Column(Modifier.background(Brush.linearGradient(
-        if (done || claimed) listOf(Color(0xFFC88371), Color(0xFFB96255))
-        else listOf(Color(0xFFFA8A47), Color(0xFFE54839))
-    )).padding(15.dp)) {
+    val duration = LocalMotion.current.ms(250)
+    val start by animateColorAsState(if (done || claimed) Color(0xFFC88371) else Color(0xFFFA8A47), tween(duration))
+    val end by animateColorAsState(if (done || claimed) Color(0xFFB96255) else Color(0xFFE54839), tween(duration))
+    Column(Modifier.background(Brush.linearGradient(listOf(start, end))).padding(15.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Icon(Icons.Filled.CardGiftcard, "红包", tint = Color(0xFFFFE6A8), modifier = Modifier.size(28.dp))
             Text(packet?.str("remark").orEmpty().ifBlank { "恭喜发财，大吉大利" }, Modifier.padding(start = 10.dp),

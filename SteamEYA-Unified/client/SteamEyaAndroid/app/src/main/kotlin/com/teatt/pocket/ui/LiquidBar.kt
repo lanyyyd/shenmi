@@ -1,5 +1,9 @@
 package com.teatt.pocket.ui
 
+import com.teatt.pocket.ui.motion.*
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -67,6 +71,8 @@ fun LiquidBottomBar(
     onSelect: (Int) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val motion = LocalMotion.current
+    val tick = tapFeedback()
     val dark = MaterialTheme.colorScheme.background.luminanceIsDark()
     val tint = if (dark) Color.Black.copy(alpha = 0.42f) else Color.White.copy(alpha = 0.46f)
     val borderColor = if (dark) Color.White.copy(alpha = 0.12f) else Color.White.copy(alpha = 0.55f)
@@ -80,7 +86,7 @@ fun LiquidBottomBar(
             .padding(bottom = BarBottomGap)
             .fillMaxWidth()
             .height(BarCoreHeight)
-            .drawBackdrop(
+            .then(if (motion.prefs.saver) Modifier.background(MaterialTheme.colorScheme.surface, Capsule()) else Modifier.drawBackdrop(
                 backdrop = backdrop,
                 shape = { Capsule() },
                 effects = {
@@ -89,21 +95,25 @@ fun LiquidBottomBar(
                     lens(22.dp.toPx(), 26.dp.toPx())
                 },
                 onDrawSurface = { drawRect(tint) }
-            )
+            ))
             .border(1.dp, borderColor, Capsule())
     ) {
         BoxWithConstraints(Modifier.fillMaxSize()) {
             val tabWidth = maxWidth / tabs.size
             val indicator by animateDpAsState(
                 targetValue = tabWidth * selectedIndex,
-                animationSpec = spring(dampingRatio = 0.72f, stiffness = 380f),
+                animationSpec = if (motion.full) spring(dampingRatio = 0.77f, stiffness = 385f) else tween(motion.ms(160)),
                 label = "indicator"
             )
 
             // 选中胶囊：半透明高光 + 细边，叠在玻璃之上形成"凹槽"观感
             Box(
                 Modifier
-                    .offset(x = indicator)
+                    .graphicsLayer {
+                        translationX = indicator.toPx()
+                        val delta = ((tabWidth * selectedIndex - indicator).toPx() / size.width.coerceAtLeast(1f)).coerceIn(-1f,1f)
+                        scaleX = 1f + kotlin.math.abs(delta) * .12f * motion.amount
+                    }
                     .width(tabWidth)
                     .fillMaxHeight()
                     .padding(7.dp)
@@ -126,14 +136,16 @@ fun LiquidBottomBar(
             Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
                 tabs.forEachIndexed { index, tab ->
                     val active = index == selectedIndex
+                    val itemColor by animateColorAsState(if (active) activeColor else idleColor,
+                        tween(motion.ms(170)), label = "tabTint")
                     val iconScale by animateFloatAsState(
-                        targetValue = if (active) 1f else 0.94f,
-                        animationSpec = spring(dampingRatio = 0.6f, stiffness = 700f),
+                        targetValue = if (active) 1f + .1f * motion.amount else 1f,
+                        animationSpec = if (motion.full) spring(dampingRatio = 0.65f, stiffness = 700f) else tween(0),
                         label = "iconScale"
                     )
                     val labelAlpha by animateFloatAsState(
                         targetValue = if (active) 1f else 0.72f,
-                        label = "labelAlpha"
+                        animationSpec = tween(motion.ms(160)), label = "labelAlpha"
                     )
 
                     Column(
@@ -143,19 +155,17 @@ fun LiquidBottomBar(
                             .clickable(
                                 interactionSource = remember { MutableInteractionSource() },
                                 indication = null
-                            ) { onSelect(index) },
+                            ) { if (!active) tick(); onSelect(index) },
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.Center
                     ) {
                         BadgedBox(badge = {
-                            if (tab.badge > 0) Badge {
-                                Text(if (tab.badge > 99) "99+" else tab.badge.toString(), fontSize = 10.sp)
-                            }
+                            UnreadDot(tab.badge)
                         }) {
                             Icon(
                                 imageVector = tab.icon,
                                 contentDescription = tab.label,
-                                tint = if (active) activeColor else idleColor,
+                                tint = itemColor,
                                 modifier = Modifier
                                     .height(23.dp)
                                     .width(23.dp)
@@ -168,7 +178,7 @@ fun LiquidBottomBar(
                             fontSize = 10.sp,
                             maxLines = 1,
                             modifier = Modifier.alpha(labelAlpha),
-                            color = if (active) activeColor else idleColor,
+                            color = itemColor,
                             fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal
                         )
                     }

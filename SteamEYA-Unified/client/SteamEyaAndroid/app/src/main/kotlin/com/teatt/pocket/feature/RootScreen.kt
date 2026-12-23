@@ -1,7 +1,15 @@
 package com.teatt.pocket.feature
 
+import com.teatt.pocket.ui.motion.*
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.*
+import androidx.compose.animation.core.Animatable
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsets
@@ -120,13 +128,19 @@ fun RootScreen(
     val density = LocalDensity.current
     val imeVisible = WindowInsets.ime.getBottom(density) > 0
     val overlayOpen = overlay.content != null
-    val barHidden = imeVisible || overlayOpen || chat.room != null
+    val motion = LocalMotion.current
+    val barHidden = imeVisible || overlayOpen
+    val room = chat.room
+    val slide = remember(chat, room) { Animatable(if (room != null && !motion.enabled) 1f else 0f) }
+    LaunchedEffect(slide) {
+        if (room != null) slide.animateTo(1f, tween(motion.ms(300)))
+    }
     val badge = chat.unread.badge(chat.prefs.muted)
     val tabs = remember(badge) { listOf(TABS.first().copy(badge = badge)) + TABS.drop(1) }
 
     val barHide by animateFloatAsState(
         targetValue = if (barHidden) 1f else 0f,
-        animationSpec = tween(durationMillis = 220),
+        animationSpec = tween(motion.ms(220)),
         label = "barHide"
     )
 
@@ -141,7 +155,13 @@ fun RootScreen(
             Box(
                 Modifier
                     .fillMaxSize()
-                    .layerBackdrop(backdrop)
+                    .graphicsLayer { translationX = -size.width * .2f * motion.amount * slide.value }
+                    .drawWithContent {
+                        drawContent()
+                        if (slide.value > 0f && motion.full) drawRect(Color.Black.copy(alpha = .14f * slide.value))
+                    }
+                    .then(if (room != null || overlayOpen) Modifier.clearAndSetSemantics {} else Modifier)
+                    .then(if (motion.prefs.saver) Modifier else Modifier.layerBackdrop(backdrop))
             ) {
                 NativePage(visible = tab == 0) {
                     key(chat) { ChatHomeScreen(chat, active = tab == 0 && chat.room == null && !overlayOpen) }
@@ -172,28 +192,44 @@ fun RootScreen(
                 backdrop = backdrop,
                 selectedIndex = tab,
                 tabs = tabs,
-                onSelect = { tab = it },
+                onSelect = { if (room == null && !overlayOpen) tab = it },
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     // 键盘弹起 / 全屏页打开时整条滑出屏幕，避免压在键盘上挤压消息区
                     .graphicsLayer {
-                        translationY = barHide * (barInset + 24.dp).toPx()
+                        val hide = maxOf(barHide, slide.value)
+                        translationY = hide * (barInset + 24.dp).toPx()
+                        alpha = 1f - hide
                     }
             )
 
-            chat.room?.let { room ->
+            if (room != null) {
                 key(chat, room) {
-                    Box(Modifier.fillMaxSize().zIndex(9f)) {
-                        ConversationScreen(chat, room, covered = overlayOpen || AutoRefreshCenter.expanded ||
-                            AutoRefreshCenter.notice != null || UpdateCenter.dialog != null)
+                    Box(Modifier.fillMaxSize().zIndex(9f).pointerInput(Unit) {
+                        awaitPointerEventScope {
+                            while (true) {
+                                val event = awaitPointerEvent(PointerEventPass.Initial)
+                                if (slide.value < .99f) event.changes.forEach { it.consume() }
+                            }
+                        }
+                    }) {
+                        Box(Modifier.fillMaxSize().graphicsLayer {
+                            translationX = if (motion.full) (1f - slide.value) * size.width else 0f
+                            alpha = if (motion.full) 1f else slide.value
+                        }) {
+                            ConversationScreen(chat, room, slide = slide,
+                                covered = overlayOpen || AutoRefreshCenter.expanded ||
+                                    AutoRefreshCenter.notice != null || UpdateCenter.dialog != null)
+                        }
                     }
                 }
             }
 
             // 全屏覆盖页：必须画在底部栏之后（zIndex 更高），否则一定被栏压住
-            overlay.content?.let { content ->
-                Box(Modifier.fillMaxSize().zIndex(10f)) {
-                    content()
+            val overlayContent = overlay.content
+            if (overlayContent != null) {
+                Box(Modifier.fillMaxSize().zIndex(10f).arrive(overlayContent, 245, 34f)) {
+                    overlayContent()
                 }
             }
 
@@ -239,14 +275,17 @@ private fun NativePage(
     visible: Boolean,
     content: @Composable () -> Unit
 ) {
+    val motion = LocalMotion.current
+    var mounted by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { mounted = true }
     val alpha by animateFloatAsState(
-        targetValue = if (visible) 1f else 0f,
-        animationSpec = tween(durationMillis = 200),
+        targetValue = if (visible && (mounted || !motion.enabled)) 1f else 0f,
+        animationSpec = tween(motion.ms(200)),
         label = "paneAlpha"
     )
     val scale by animateFloatAsState(
         targetValue = if (visible) 1f else 0.985f,
-        animationSpec = tween(durationMillis = 260),
+        animationSpec = tween(motion.ms(220)),
         label = "paneScale"
     )
 
@@ -254,10 +293,12 @@ private fun NativePage(
         Modifier
             .fillMaxSize()
             .zIndex(if (visible) 2f else 0f)
+            .then(if (!visible) Modifier.clearAndSetSemantics {} else Modifier)
             .graphicsLayer {
                 this.alpha = alpha
-                scaleX = scale
-                scaleY = scale
+                translationX = (1f - alpha) * 24.dp.toPx() * motion.amount
+                scaleX = if (motion.full) scale else 1f
+                scaleY = scaleX
             }
             .background(MaterialTheme.colorScheme.background)
     ) {

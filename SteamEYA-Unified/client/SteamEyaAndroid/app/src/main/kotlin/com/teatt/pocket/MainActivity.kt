@@ -1,6 +1,7 @@
 package com.teatt.pocket
 
 import android.content.Intent
+import com.teatt.pocket.ui.motion.interactionRate
 import android.os.Bundle
 import androidx.compose.runtime.mutableStateOf
 import com.teatt.pocket.feature.chat.notification.ChatTarget
@@ -36,17 +37,19 @@ class MainActivity : ComponentActivity() {
         if (savedInstanceState == null) chatTarget.value = ChatTarget.parse(intent)
 
         setContent {
-            PocketTheme {
-                val state by Session.state.collectAsState()
+            val state by Session.state.collectAsState()
+            PocketTheme(userId = state.userId) {
+                val motion = com.teatt.pocket.ui.motion.LocalMotion.current
+                val pulse = com.teatt.pocket.ui.motion.LocalPulse.current
 
                 Surface(
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = Modifier.fillMaxSize().interactionRate(pulse),
                     color = MaterialTheme.colorScheme.background
                 ) {
                     AnimatedContent(
                         targetState = state.loggedIn,
                         transitionSpec = {
-                            fadeIn(tween(260)) togetherWith fadeOut(tween(180))
+                            fadeIn(tween(motion.ms(260))) togetherWith fadeOut(tween(motion.ms(180)))
                         },
                         label = "authSwitch"
                     ) { loggedIn ->

@@ -1,6 +1,12 @@
 package com.teatt.pocket.feature.chat
 
+import com.teatt.pocket.ui.motion.*
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.PredictiveBackHandler
+import androidx.compose.animation.*
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
+import kotlinx.coroutines.CancellationException
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
@@ -39,7 +45,27 @@ import kotlinx.coroutines.delay
 private enum class Overlay { DETAILS, SEARCH, MEMBERS, MENTIONS, SEND_PACKET }
 
 @Composable
-fun ConversationScreen(model: ChatModel, room: String, covered: Boolean) {
+fun ConversationScreen(model: ChatModel, room: String, covered: Boolean, slide: Animatable<Float, androidx.compose.animation.core.AnimationVector1D>? = null) {
+    var media by remember(room) { mutableStateOf<ChatMessage?>(null) }
+    val picture = media?.takeIf { it.kind == "image" || it.kind == "sticker" }
+    val m = LocalMotion.current
+    SharedTransitionLayout(Modifier.fillMaxSize()) {
+        CompositionLocalProvider(LocalPhotos provides PhotoTransition(this, picture?.key),
+            LocalBubbleOrigin provides remember(room) { BubbleOrigin() }) {
+            ConversationBody(model, room, covered, slide, media) { media = it }
+            androidx.compose.animation.AnimatedVisibility(picture != null,
+                enter = fadeIn(tween(m.ms(210))), exit = fadeOut(tween(m.ms(if (m.prefs.media) 315 else 130)))) {
+                val retained = remember { picture }
+                (picture ?: retained)?.let { MediaDialog(model, it) { media = null } }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ConversationBody(model: ChatModel, room: String, covered: Boolean,
+    slide: Animatable<Float, androidx.compose.animation.core.AnimationVector1D>?,
+    media: ChatMessage?, show: (ChatMessage?) -> Unit) {
     val hall = room == HALL
     val peer = room.peer(model.me)?.let { model.directory.people[it] }
     val subtitle = if (hall) "${model.directory.people.values.count { it.online }} 人在线"
@@ -48,7 +74,6 @@ fun ConversationScreen(model: ChatModel, room: String, covered: Boolean) {
     var overlay by remember { mutableStateOf<Overlay?>(null) }
     var contact by remember { mutableStateOf<Person?>(null) }
     var menu by remember { mutableStateOf<ChatMessage?>(null) }
-    var media by remember { mutableStateOf<ChatMessage?>(null) }
     var packet by remember { mutableLongStateOf(0) }
     var panel by remember { mutableStateOf(Panel.NONE) }
     var composerDialog by remember { mutableStateOf(false) }
@@ -57,7 +82,11 @@ fun ConversationScreen(model: ChatModel, room: String, covered: Boolean) {
     val keyboard = LocalSoftwareKeyboardController.current
     val ime = WindowInsets.ime.getBottom(LocalDensity.current) > 0
 
-    val visible = !covered && overlay == null && contact == null && menu == null && media == null &&
+    val motion = LocalMotion.current
+    val scope = rememberCoroutineScope()
+    var leaving by remember { mutableStateOf(false) }
+    var draggingBack by remember { mutableStateOf(false) }
+    val visible = !leaving && !draggingBack && !covered && overlay == null && contact == null && menu == null && media == null &&
         packet == 0L && !composerDialog
     DisposableEffect(visible) {
         model.conversationVisible = visible
@@ -71,8 +100,14 @@ fun ConversationScreen(model: ChatModel, room: String, covered: Boolean) {
     }
 
     fun back() {
-        if (panel != Panel.NONE || ime) hideInput()
-        else model.leave()
+        if (panel != Panel.NONE || ime) { hideInput(); return }
+        if (leaving || model.room != room) return
+        leaving = true
+        model.conversationVisible = false
+        scope.launch {
+            slide?.animateTo(0f, tween(motion.ms((250 * slide.value).toInt())))
+            if (model.room == room) model.leave()
+        }
     }
 
     fun mention(person: Person?) {
@@ -81,7 +116,26 @@ fun ConversationScreen(model: ChatModel, room: String, covered: Boolean) {
         model.edit(room, model.draft(room).mention(id, name))
     }
 
-    BackHandler(enabled = visible, onBack = ::back)
+    val inputOpen = ime || panel != Panel.NONE
+    BackHandler(enabled = visible && inputOpen, onBack = ::hideInput)
+    PredictiveBackHandler(enabled = (visible || draggingBack) && !inputOpen) { events ->
+        try {
+            events.collect { event ->
+                if (slide != null && motion.full) {
+                    draggingBack = true
+                    slide.snapTo(1f - event.progress.coerceIn(0f, 1f))
+                }
+            }
+            draggingBack = false
+            back()
+        } catch (cancel: CancellationException) {
+            if (draggingBack) scope.launch {
+                try { slide?.animateTo(1f, tween(motion.ms(185))) }
+                finally { draggingBack = false }
+            }
+        }
+    }
+    BackHandler(enabled = leaving) {}
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
         Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().imePadding()) {
             Header(model.title(room), ::back, subtitle) {
@@ -103,7 +157,7 @@ fun ConversationScreen(model: ChatModel, room: String, covered: Boolean) {
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 ChatTimeline(model, room, list, visible, onTap = ::hideInput, onLongPress = {
                     menu = it
-                }, onMedia = { media = it }, onPacket = { packet = it }, onProfile = { contact = it },
+                }, onMedia = { hideInput(); show(it) }, onPacket = { packet = it }, onProfile = { contact = it },
                     onMention = { if (hall && it.id != model.me) mention(it) })
             }
             Composer(model, room, panel, { panel = it }, onMention = {
@@ -144,12 +198,21 @@ fun ConversationScreen(model: ChatModel, room: String, covered: Boolean) {
             if (target != room) model.open(target)
         }
     }
-    menu?.let { message -> MessageActions(model, message, { menu = null }) { media = it } }
-    media?.let { item -> MediaDialog(model, item) { media = null } }
+    menu?.let { message -> MessageActions(model, message, { menu = null }) { hideInput(); show(it) } }
+    media?.takeUnless { it.kind == "image" || it.kind == "sticker" }?.let { item ->
+        MediaDialog(model, item) { show(null) }
+    }
     if (packet > 0) PacketDialog(model, packet) { packet = 0 }
 }
 
+internal fun ChatMessage.bubbleKey(me: Int): String = when {
+    fromId == me && clientId.isNotBlank() -> "out:$clientId"
+    streamId.isNotBlank() -> "stream:$fromId:$streamId"
+    else -> key
+}
+
 private class Viewport {
+    val opened = System.currentTimeMillis()
     var follow = true
     var lastKey: String? = null
     var lastSeen = 0L
@@ -161,7 +224,7 @@ private fun BoxScope.ChatTimeline(
     onTap: () -> Unit, onLongPress: (ChatMessage) -> Unit, onMedia: (ChatMessage) -> Unit,
     onPacket: (Long) -> Unit, onProfile: (Person) -> Unit, onMention: (Person) -> Unit
 ) {
-    val pending = model.queue.items.toMap()
+    val pending = model.queue.items.toMap() + model.confirming
     val streaming = model.streams.toMap()
     val messages = remember(model.timeline, pending, streaming, model.newer) {
         val extras = if (model.newer) emptyList() else
@@ -169,8 +232,12 @@ private fun BoxScope.ChatTimeline(
         (model.timeline + extras).asReversed()
     }
     val current by rememberUpdatedState(messages)
+    val byKey by rememberUpdatedState(remember(model.timeline) {
+        model.timeline.associateBy { it.bubbleKey(model.me) }
+    })
     val scope = rememberCoroutineScope()
     val view = remember { Viewport() }
+    val motion = LocalMotion.current
     val bottom by remember { derivedStateOf { !list.canScrollBackward && !model.newer } }
     var added by remember { mutableIntStateOf(0) }
     var highlight by remember { mutableLongStateOf(0) }
@@ -186,7 +253,7 @@ private fun BoxScope.ChatTimeline(
             val firstUnread = messages.asSequence().filter { it.id > 0 && it.fromId != model.me && !it.recalled }
                 .drop(model.firstUnread - 1).firstOrNull()
             if (firstUnread != null) {
-                snapshotFlow { list.layoutInfo.visibleItemsInfo.any { it.key == firstUnread.key } }
+                snapshotFlow { list.layoutInfo.visibleItemsInfo.any { it.key == firstUnread.bubbleKey(model.me) } }
                     .collect { if (it) model.acceptLatest() }
             }
         }
@@ -195,13 +262,14 @@ private fun BoxScope.ChatTimeline(
     fun goToEnd() {
         model.acceptLatest()
         if (model.newer) model.jump(0)
-        else scope.launch { if (messages.isNotEmpty()) list.animateScrollToItem(0) }
+        else scope.launch { if (messages.isNotEmpty()) {
+            if (motion.full) list.animateScrollToItem(0) else list.scrollToItem(0)
+        } }
     }
 
     DisposableEffect(list) {
         onDispose {
-            val top = list.layoutInfo.visibleItemsInfo.firstOrNull { (it.key as? String)?.startsWith("id") == true }
-            val id = (top?.key as? String)?.removePrefix("id")?.toLongOrNull()
+            val id = list.layoutInfo.visibleItemsInfo.firstNotNullOfOrNull { byKey[it.key as? String]?.id }
             model.rememberPosition(room, if (view.follow || id == null) null else ChatAnchor(id, list.firstVisibleItemScrollOffset))
         }
     }
@@ -213,17 +281,17 @@ private fun BoxScope.ChatTimeline(
             }
         }
     }
-    LaunchedEffect(first?.key, latest?.id, anchor, model.newer) {
+    LaunchedEffect(first?.bubbleKey(model.me), latest?.id, anchor, model.newer) {
         val old = view.lastKey
         if (anchor != null) {
             val index = if (anchor.id == 0L) 0 else messages.indexOfFirst { it.id == anchor.id }
             if (index >= 0 && messages.isNotEmpty()) {
-                list.scrollToItem(index, anchor.offset)
+                list.scrollToItem(index + if (model.newer && anchor.id != 0L) 1 else 0, anchor.offset)
                 view.follow = index == 0 && !model.newer
                 highlight = anchor.id
             }
             model.consumedAnchor()
-        } else if (old != first?.key && !model.newer && messages.isNotEmpty() &&
+        } else if (old != first?.bubbleKey(model.me) && !model.newer && messages.isNotEmpty() &&
             (view.follow || first?.let { it.fromId == model.me && it.id == 0L } == true)) {
             list.scrollToItem(0)
             view.follow = true
@@ -231,7 +299,7 @@ private fun BoxScope.ChatTimeline(
         } else if (latest != null && latest.id != view.lastSeen && view.lastSeen > 0 &&
             !view.follow && latest.fromId != model.me) added++
         view.lastSeen = latest?.id ?: 0
-        view.lastKey = first?.key
+        view.lastKey = first?.bubbleKey(model.me)
     }
     LaunchedEffect(highlight) { if (highlight > 0) { delay(2000); highlight = 0 } }
 
@@ -240,10 +308,10 @@ private fun BoxScope.ChatTimeline(
         snapshotFlow {
             val layout = list.layoutInfo
             val id = layout.visibleItemsInfo.firstOrNull {
-                (it.key as? String)?.startsWith("id") == true &&
+                byKey[it.key as? String] != null &&
                     minOf(layout.viewportEndOffset, it.offset + it.size) - maxOf(layout.viewportStartOffset, it.offset) > 15
             }?.key
-            Triple(current.firstOrNull { it.key == id }, !list.canScrollBackward, list.isScrollInProgress)
+            Triple(byKey[id as? String], !list.canScrollBackward, list.isScrollInProgress)
         }.collect { (msg, atEnd, moving) ->
             if (msg != null && !moving) model.markVisible(room, msg, atEnd)
         }
@@ -266,11 +334,22 @@ private fun BoxScope.ChatTimeline(
         if (model.newer) item("forward") {
             TextButton(onClick = { model.page(true) }, modifier = Modifier.fillMaxWidth()) { Text("加载更新的消息") }
         }
-        itemsIndexed(messages, key = { _, msg -> msg.key }, contentType = { _, msg -> msg.kind }) { index, msg ->
+        itemsIndexed(messages, key = { _, msg -> msg.bubbleKey(model.me) }, contentType = { _, msg -> msg.kind }) { index, msg ->
             val previous = messages.getOrNull(index + 1)
             val time = previous == null || msg.createdAt - previous.createdAt >= 300_000L
-            MessageBubble(model, msg, pending[msg.clientId], time, highlight > 0 && highlight == msg.id,
-                onLongPress, onMedia, onPacket, onProfile, onMention)
+            val incoming = remember(msg.bubbleKey(model.me)) {
+                (model.justArrived(msg.id) && view.follow) ||
+                    (msg.id == 0L && msg.fromId == model.me && msg.createdAt >= view.opened &&
+                        System.currentTimeMillis() - msg.createdAt in 0..600)
+            }
+            val mine = msg.fromId == model.me
+            val entry = if (incoming && motion.prefs.messages && motion.enabled)
+                Modifier.arrive(msg.bubbleKey(model.me), if (mine) 220 else 180, if (mine) 30f else 13f,
+                    if (msg.kind == "redpacket") .16f else .045f) else Modifier
+            Box(entry) {
+                MessageBubble(model, msg, pending[msg.clientId], time, highlight > 0 && highlight == msg.id,
+                    onLongPress, onMedia, onPacket, onProfile, onMention)
+            }
         }
         item("earlier") {
             when {
@@ -286,8 +365,11 @@ private fun BoxScope.ChatTimeline(
             }
         }
     }
-    if (!bottom && !blocked && messages.isNotEmpty()) {
-        ElevatedButton(onClick = ::goToEnd, modifier = Modifier.align(Alignment.BottomEnd).padding(10.dp)) {
+    androidx.compose.animation.AnimatedVisibility(!bottom && !blocked && messages.isNotEmpty(),
+        modifier = Modifier.align(Alignment.BottomEnd).padding(10.dp),
+        enter = fadeIn(tween(motion.ms(175))) + slideInVertically(tween(motion.ms(220))) { (it * motion.amount).toInt() },
+        exit = fadeOut(tween(motion.ms(135)))) {
+        ElevatedButton(onClick = ::goToEnd) {
             Icon(Icons.Filled.KeyboardArrowDown, null, Modifier.size(19.dp))
             Text(if (added > 0) "$added 条新消息" else "回到最新", fontSize = 13.sp)
         }

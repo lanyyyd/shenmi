@@ -1,5 +1,6 @@
 package com.teatt.pocket.feature.update
 
+import com.teatt.pocket.ui.motion.*
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -33,10 +34,11 @@ fun UpdateDialogHost(state: UpdateDialogState?, onDismiss: () -> Unit) {
             val dl = UpdateCenter.downloadState
             val running = dl is UpdateDownloadState.Running
             AlertDialog(
+                modifier = Modifier.arrive(),
                 onDismissRequest = onDismiss,
                 title = { Text("发现新版本 ${info.version}") },
                 text = {
-                    Column(Modifier.heightIn(max = 320.dp).verticalScroll(rememberScrollState())) {
+                    Column(Modifier.smoothSize().heightIn(max = 320.dp).verticalScroll(rememberScrollState())) {
                         Text(
                             "当前 ${AppVersion.current} · ${formatSize(info.fileSize)}",
                             fontSize = 12.sp,
@@ -49,8 +51,9 @@ fun UpdateDialogHost(state: UpdateDialogState?, onDismiss: () -> Unit) {
                         if (dl is UpdateDownloadState.Running) {
                             Spacer(Modifier.height(14.dp))
                             if (dl.total > 0) {
+                                val fraction = smoothProgress(dl.downloaded.toFloat() / dl.total)
                                 LinearProgressIndicator(
-                                    progress = { (dl.downloaded.toFloat() / dl.total).coerceIn(0f, 1f) },
+                                    progress = { fraction.value },
                                     modifier = Modifier.fillMaxWidth()
                                 )
                                 Spacer(Modifier.height(6.dp))

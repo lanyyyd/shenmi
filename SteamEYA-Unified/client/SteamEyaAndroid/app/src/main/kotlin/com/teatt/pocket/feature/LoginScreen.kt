@@ -1,5 +1,6 @@
 package com.teatt.pocket.feature
 
+import com.teatt.pocket.ui.motion.*
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
@@ -115,6 +116,7 @@ fun LoginScreen(
         Column(
             Modifier
                 .fillMaxSize()
+                .arrive(duration = 315, distance = 20f)
                 .verticalScroll(rememberScrollState())
                 .statusBarsPadding()
                 .navigationBarsPadding()
@@ -127,6 +129,7 @@ fun LoginScreen(
             // 品牌标志（文字版，和桌面端保持同一视觉语言）
             Text(
                 text = "茶π",
+                modifier = Modifier.arrive(duration = 380, distance = 0f, zoom = .12f),
                 fontSize = 46.sp,
                 fontWeight = FontWeight.Bold,
                 color = BrandPink
@@ -222,20 +225,20 @@ fun LoginScreen(
                     .fillMaxWidth()
                     .height(52.dp)
                     .clip(RoundedCornerShape(16.dp))
-                    .background(BrandPink)
+                    .pressMotion().background(BrandPink)
                     .clickable(enabled = !busy) { submit() },
                 contentAlignment = Alignment.Center
             ) {
                 if (busy) {
                     CircularProgressIndicator(
-                        color = Color.White,
+                        color = MaterialTheme.colorScheme.onPrimary,
                         strokeWidth = 2.dp,
                         modifier = Modifier.size(20.dp)
                     )
                 } else {
                     Text(
                         text = if (isRegister) "注 册" else "登 录",
-                        color = Color.White,
+                        color = MaterialTheme.colorScheme.onPrimary,
                         fontSize = 16.sp,
                         fontWeight = FontWeight.SemiBold
                     )
@@ -264,7 +267,7 @@ private fun SegmentButton(
     modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
-    val alpha by animateFloatAsState(if (selected) 1f else 0f, label = "seg")
+    val alpha by animateFloatAsState(if (selected) 1f else 0f, animationSpec = androidx.compose.animation.core.tween(LocalMotion.current.ms(175)), label = "seg")
     Box(
         modifier
             .fillMaxSize()

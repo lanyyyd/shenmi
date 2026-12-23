@@ -75,6 +75,12 @@ class ChatModel(
     var hint by mutableStateOf<String?>(null)
     var conversationVisible by mutableStateOf(false)
     val latest = mutableStateMapOf<String, ChatMessage>()
+    // 只给正在阅读的会话记录实时到达，历史、分页和补拉不会触发入场。
+    // 在待发队列与已落盘时间线之间保留同一个气泡，避免快速回执造成闪烁。
+    internal var confirming by mutableStateOf<Map<String, Outgoing>>(emptyMap())
+        private set
+    private val arrivals = linkedMapOf<Long, Long>()
+    fun justArrived(id: Long) = arrivals[id]?.let { android.os.SystemClock.uptimeMillis() - it in 0..450 } == true
     val streams = mutableStateMapOf<String, ChatMessage>()
     val packets = mutableStateMapOf<Long, JsonObject>()
     val tombstones = mutableStateMapOf<Long, Boolean>()
@@ -220,8 +226,10 @@ class ChatModel(
         messages: List<ChatMessage>, cursors: Map<String, Long> = emptyMap(),
         matchEcho: Boolean = false, merge: Boolean = true
     ): List<ChatMessage> = writes.withLock {
+        val before = queue.items.toMap()
         val mapped = messages.filter { it.room.visibleTo(me) && it.id > 0L }.map { queue.correlate(it, matchEcho) }
-        val saved = store.insert(mapped, cursors)
+        confirming = before.filterKeys { it !in queue.items }
+        val saved = try { store.insert(mapped, cursors) } finally { confirming = emptyMap() }
         saved.forEach { message ->
             if (message.streamId.isNotEmpty()) streams.remove(message.streamId)
             summarize(message)
@@ -251,6 +259,11 @@ class ChatModel(
                 val msg = ChatMessage.parse(if (ack) data.obj("message") else data)
                 if (msg.id <= 0 || !msg.room.visibleTo(me)) return
                 val seen = latest[msg.room]?.id == msg.id || msg.id in alerted || timeline.any { it.id == msg.id }
+                if (!ack && !seen && msg.fromId != me && msg.room == room && conversationVisible &&
+                    !msg.recalled && msg.streamId.isBlank()) {
+                    arrivals[msg.id] = android.os.SystemClock.uptimeMillis()
+                    if (arrivals.size > 32) arrivals.remove(arrivals.keys.first())
+                }
                 val saved = ingest(listOf(msg), matchEcho = !extended).firstOrNull() ?: return
                 if (!ack && !seen && msg.fromId != me && !saved.recalled) {
                     val counts = unread.counts.toMutableMap()
@@ -466,6 +479,7 @@ class ChatModel(
         alerts.dismiss(target)
         historyJob?.cancel()
         readJob?.cancel()
+        arrivals.clear()
         room = target
         firstUnread = if (message == 0L) unread.counts[target] ?: 0 else 0
         timeline = emptyList()

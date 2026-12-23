@@ -1,5 +1,6 @@
 package com.teatt.pocket.feature.eat
 
+import com.teatt.pocket.ui.motion.*
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -138,6 +139,8 @@ fun WheelPage(token: String, topInset: Dp, refreshTick: Int, onToast: (String) -
 
     val task = state?.task
 
+    val motion = LocalMotion.current
+    val tick = tapFeedback()
     suspend fun doSpin() {
         if (spinning) return
         val n = dishes.size
@@ -161,9 +164,10 @@ fun WheelPage(token: String, topInset: Dp, refreshTick: Int, onToast: (String) -
         val current = angle.value
         val currentMod = ((current % 360f) + 360f) % 360f
         val delta = ((base - currentMod) % 360f + 360f) % 360f + 360f * 5
+        tick()
         angle.animateTo(
             targetValue = current + delta,
-            animationSpec = tween(3600, easing = CubicBezierEasing(0.16f, 0.9f, 0.18f, 1f))
+            animationSpec = tween(if (motion.full) 2850 else 0, easing = CubicBezierEasing(0.16f, 0.9f, 0.18f, 1f))
         )
         state = result
         // 自己抽出来的任务记为已读，避免下次启动重复弹任务提醒
@@ -223,7 +227,7 @@ fun WheelPage(token: String, topInset: Dp, refreshTick: Int, onToast: (String) -
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 } else {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    Row(Modifier.arrive(task.id, 290, 13f, .1f), verticalAlignment = Alignment.CenterVertically) {
                         EatCover(
                             url = task.dishImage,
                             modifier = Modifier.size(56.dp).clip(RoundedCornerShape(12.dp))

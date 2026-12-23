@@ -1,6 +1,16 @@
 package com.teatt.pocket.feature.chat
 
+import com.teatt.pocket.ui.motion.*
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.*
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.constrainHeight
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.flow.first
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
@@ -88,6 +98,31 @@ internal fun Composer(
         switch(if (panel == next) Panel.NONE else next)
     }
 
+    val motion = LocalMotion.current
+    val tick = tapFeedback()
+    val density = LocalDensity.current
+    val ime = WindowInsets.ime
+    val nav = WindowInsets.navigationBars
+    fun keyboardHeight() = (ime.getBottom(density) - nav.getBottom(density)).coerceAtLeast(0)
+    val maxPanel = with(density) { (LocalConfiguration.current.screenHeightDp.dp * .36f).coerceAtMost(335.dp).toPx() }
+    val reservation = remember { Animatable(0f) }
+    var returningToIme by remember { mutableStateOf(false) }
+    LaunchedEffect(panel, maxPanel) {
+        if (panel == Panel.NONE) {
+            if (returningToIme && reservation.value > 0f) {
+                // 等系统开始上推键盘，切换期间只留一份底部空间。
+                withTimeoutOrNull(395L) {
+                    snapshotFlow { keyboardHeight() }.first { it >= reservation.value * .95f }
+                }
+            }
+            returningToIme = false
+            reservation.animateTo(0f, tween(motion.ms(185)))
+        } else {
+            returningToIme = false
+            if (keyboardHeight() > 0) reservation.snapTo(keyboardHeight().toFloat())
+            reservation.animateTo(maxPanel, tween(motion.ms(215)))
+        }
+    }
     val draft = model.draft(room)
     val colors = MaterialTheme.colorScheme
     val inputFocus = remember { FocusRequester() }
@@ -100,6 +135,7 @@ internal fun Composer(
         Row(Modifier.fillMaxWidth().padding(horizontal = 3.dp, vertical = 7.dp), verticalAlignment = Alignment.Bottom) {
             IconButton(onClick = {
                 if (panel == Panel.EMOJI || panel == Panel.STICKERS) {
+                    returningToIme = true
                     switch(Panel.NONE)
                     inputFocus.requestFocus()
                     keyboard?.show()
@@ -115,8 +151,11 @@ internal fun Composer(
                     model.edit(room, draft.edit(next.text))
                     if (showMentions) onMention()
                 },
-                modifier = Modifier.weight(1f).heightIn(min = 48.dp).focusRequester(inputFocus)
-                    .onFocusChanged { if (it.isFocused) switch(Panel.NONE) }
+                modifier = Modifier.weight(1f).smoothSize().heightIn(min = 48.dp).focusRequester(inputFocus)
+                    .onFocusChanged { if (it.isFocused && panel != Panel.NONE) {
+                        returningToIme = true
+                        switch(Panel.NONE)
+                    } }
                     .clip(RoundedCornerShape(18.dp)).background(colors.surfaceVariant),
                 textStyle = MaterialTheme.typography.bodyLarge.copy(color = colors.onSurface),
                 cursorBrush = SolidColor(colors.primary), maxLines = 5,
@@ -128,17 +167,34 @@ internal fun Composer(
                     }
                 }
             )
-            if (draft.text.isNotBlank()) {
-                Button(onClick = { model.sendText(room) }, Modifier.padding(start = 6.dp, end = 4.dp).heightIn(min = 48.dp),
-                    shape = RoundedCornerShape(15.dp), contentPadding = PaddingValues(horizontal = 14.dp)) {
-                    Text("发送", fontWeight = FontWeight.SemiBold)
+            Swap(draft.text.isNotBlank(), Modifier.smoothSize()) { ready ->
+                if (ready) {
+                    Button(onClick = {
+                        if (model.draft(room).text.isNotBlank()) {
+                            tick()
+                            model.sendText(room)
+                        }
+                    }, Modifier.padding(start = 6.dp, end = 4.dp).heightIn(min = 48.dp),
+                        shape = RoundedCornerShape(15.dp), contentPadding = PaddingValues(horizontal = 14.dp)) {
+                        Text("发送", fontWeight = FontWeight.SemiBold)
+                    }
+                } else IconButton(onClick = { toggle(Panel.TOOLS) }) {
+                    Icon(Icons.Filled.AddCircleOutline, "更多功能")
                 }
-            } else IconButton(onClick = { toggle(Panel.TOOLS) }) { Icon(Icons.Filled.AddCircleOutline, "更多功能") }
+            }
         }
-        if (panel != Panel.NONE) {
-            HorizontalDivider(color = colors.outline.copy(alpha = .32f))
-            Box(Modifier.fillMaxWidth().heightIn(max = (LocalConfiguration.current.screenHeightDp * .34f).dp)) {
+        Box(Modifier.fillMaxWidth().clipToBounds().layout { measurable, constraints ->
+            val h = constraints.constrainHeight((reservation.value.toInt() - keyboardHeight()).coerceAtLeast(0))
+            val child = measurable.measure(constraints.copy(minHeight = 0, maxHeight = maxPanel.toInt()))
+            layout(child.width, h) { child.placeRelative(0, 0) }
+        }) {
+            AnimatedContent(panel, transitionSpec = {
+                val direction = if (targetState.ordinal > initialState.ordinal) 1 else -1
+                (slideInHorizontally(tween(motion.ms(185))) { (it * .12f * motion.amount * direction).toInt() } +
+                    fadeIn(tween(motion.ms(160)))).togetherWith(fadeOut(tween(motion.ms(105)))).using(null)
+            }, label = "chatPanel") { panel ->
                 when (panel) {
+                    Panel.NONE -> Unit
                     Panel.TOOLS -> {
                         LazyVerticalGrid(GridCells.Adaptive(78.dp), contentPadding = PaddingValues(12.dp)) {
                             item { Tool("相册", Icons.Filled.PhotoLibrary, Color(0xFF30939C)) {
@@ -199,7 +255,7 @@ private val emoji = ("😀 😁 😂 🤣 😅 😊 🥰 😍 😘 😎 🥹 �
 
 @Composable
 private fun Tool(title: String, icon: ImageVector, color: Color, action: () -> Unit) {
-    Column(Modifier.clip(RoundedCornerShape(16.dp)).clickable(onClick = action).padding(vertical = 10.dp),
+    Column(Modifier.pressMotion().clip(RoundedCornerShape(16.dp)).clickable(onClick = action).padding(vertical = 10.dp),
         horizontalAlignment = Alignment.CenterHorizontally) {
         Box(Modifier.size(52.dp).background(color.copy(alpha = .13f), RoundedCornerShape(17.dp)), contentAlignment = Alignment.Center) {
             Icon(icon, null, tint = color, modifier = Modifier.size(27.dp))

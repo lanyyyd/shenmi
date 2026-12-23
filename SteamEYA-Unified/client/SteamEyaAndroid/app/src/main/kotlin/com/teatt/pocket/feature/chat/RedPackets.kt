@@ -1,6 +1,9 @@
 package com.teatt.pocket.feature.chat
 
+import com.teatt.pocket.ui.motion.*
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.*
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
@@ -121,6 +124,15 @@ internal fun AmountField(value: String, label: String, enabled: Boolean = true, 
 
 @Composable
 internal fun PacketDialog(model: ChatModel, id: Long, close: () -> Unit) {
+    val m = LocalMotion.current
+    val tick = tapFeedback()
+    var received by remember(id) { mutableStateOf(false) }
+    var grabbing by remember(id) { mutableStateOf(false) }
+    val spin = remember { Animatable(0f) }
+    LaunchedEffect(grabbing, m.full) {
+        if (grabbing && m.full) spin.animateTo(360f, infiniteRepeatable(tween(570, easing = LinearEasing)))
+        else spin.snapTo(0f)
+    }
     var detail by remember(id) { mutableStateOf<JsonObject?>(null) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf("") }
@@ -138,7 +150,7 @@ internal fun PacketDialog(model: ChatModel, id: Long, close: () -> Unit) {
             error = e.message ?: "红包暂不可用"
         } finally { busy = false }
     }
-    FullDialog({ if (!busy || detail == null) close() }) {
+    FullDialog({ if (!busy || detail == null) close() }, fromCard = true) {
         Header("红包详情", { if (!busy || detail == null) close() }) {
             IconButton(onClick = { refresh++ }, enabled = !busy) { Icon(Icons.Filled.Refresh, "刷新") }
         }
@@ -148,19 +160,28 @@ internal fun PacketDialog(model: ChatModel, id: Long, close: () -> Unit) {
             val unit = packet.str("assetName").ifBlank { if (packet.str("asset") == "exp") "经验" else "积分" }
             LazyColumn(Modifier.fillMaxWidth(), contentPadding = PaddingValues(16.dp)) {
                 item {
-                    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp))
+                    Column(Modifier.fillMaxWidth().arrive(id, 265, 8f, .15f).smoothSize()
+                        .clip(RoundedCornerShape(24.dp)).packetReveal(received)
                         .background(Brush.linearGradient(listOf(Color(0xFFDF573C), Color(0xFFBA332F)))).padding(22.dp),
                         horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Text("${packet.str("senderName")} 的${unit}红包", color = Color.White, fontSize = 17.sp)
                         Text(packet.str("remark").ifBlank { "恭喜发财，大吉大利" }, color = Color(0xFFFFE2AE), fontWeight = FontWeight.Bold)
-                        if (packet.str("myAmount").isNotBlank()) Text("已领取 ${packet.str("myAmount")} $unit",
-                            fontSize = 23.sp, color = Color.White, fontWeight = FontWeight.Bold)
+                        if (packet.str("myAmount").isNotBlank()) {
+                            val total = packet.int("myAmount")
+                            var shown by remember { mutableIntStateOf(if (received) 0 else total) }
+                            LaunchedEffect(total) { shown = total }
+                            val rolling by animateIntAsState(shown, tween(m.ms(610)), label = "packetAmount")
+                            Text("已领取 $rolling $unit", fontSize = 23.sp, color = Color.White, fontWeight = FontWeight.Bold)
+                        }
                         else if (packet.yes("canGrab")) Button(onClick = {
                             if (busy) return@Button
                             busy = true
+                            grabbing = true
+                            tick()
                             scope.launch {
                                 try {
                                     val result = model.api.post("/api/redpacket/$id/grab")
+                                    received = result.obj("packet").str("myAmount").isNotEmpty()
                                     detail = result.obj("packet")
                                     model.packets[id] = result.obj("packet")
                                     refresh++
@@ -168,10 +189,13 @@ internal fun PacketDialog(model: ChatModel, id: Long, close: () -> Unit) {
                                     ensureActive()
                                     error = e.message ?: "领取结果待确认，请刷新"
                                     detail = null
-                                } finally { busy = false }
+                                } finally { grabbing = false; busy = false }
                             }
                         }, enabled = !busy, colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFFFDA93),
-                            contentColor = Color(0xFF91331A)), shape = CircleShape, modifier = Modifier.size(82.dp)) {
+                            contentColor = Color(0xFF91331A)), shape = CircleShape, modifier = Modifier.size(82.dp).graphicsLayer {
+                                rotationY = spin.value
+                                cameraDistance = density * 12f
+                            }) {
                             Text("开", fontSize = 26.sp, fontWeight = FontWeight.Bold)
                         } else Text(when (packet.str("status")) {
                             "active" -> "等待领取"

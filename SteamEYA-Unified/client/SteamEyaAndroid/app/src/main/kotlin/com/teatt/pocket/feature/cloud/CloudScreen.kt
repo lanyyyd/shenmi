@@ -1,5 +1,10 @@
 package com.teatt.pocket.feature.cloud
 
+import com.teatt.pocket.ui.motion.*
+import androidx.compose.animation.core.*
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -428,59 +433,61 @@ fun CloudScreen(
                         }
                     }
                     items(list, key = { it.key }) { account ->
-                        AccountCard(
-                            account = account,
-                            busy = busyKey == account.game || busyKey == account.key,
-                            credential = creds[account.credentialKey],
-                            canPlay = playUrl(account).isNotBlank(),
-                            onCredential = { credTarget = account },
-                            onPlay = { play(account) },
-                            onShare = { shareTarget = account },
-                            onCheck = {
-                                busyKey = account.key
-                                scope.launch {
-                                    try {
-                                        val result = CloudApi.check(token, account.game, account.gameUid)
-                                        dialog = "检测完成" to buildString {
-                                            append("账号：").append(account.displayName)
-                                            if (account.gameUid.isNotBlank()) append(" · UID ${account.gameUid}")
-                                            append("\n有效性：").append(
-                                                when (result.valid) {
-                                                    true -> "通过"
-                                                    false -> "未通过"
-                                                    else -> "无法判定"
-                                                }
-                                            )
-                                            if (result.nickname.isNotBlank()) append("\n昵称：${result.nickname}")
-                                            // msg 已包含「剩余付费/免费时长」，Cookie 失效也会带上
-                                            if (result.msg.isNotBlank()) append("\n").append(result.msg)
+                        Box(if (LocalMotion.current.full) Modifier.animateItem() else Modifier) {
+                            AccountCard(
+                                account = account,
+                                busy = busyKey == account.game || busyKey == account.key,
+                                credential = creds[account.credentialKey],
+                                canPlay = playUrl(account).isNotBlank(),
+                                onCredential = { credTarget = account },
+                                onPlay = { play(account) },
+                                onShare = { shareTarget = account },
+                                onCheck = {
+                                    busyKey = account.key
+                                    scope.launch {
+                                        try {
+                                            val result = CloudApi.check(token, account.game, account.gameUid)
+                                            dialog = "检测完成" to buildString {
+                                                append("账号：").append(account.displayName)
+                                                if (account.gameUid.isNotBlank()) append(" · UID ${account.gameUid}")
+                                                append("\n有效性：").append(
+                                                    when (result.valid) {
+                                                        true -> "通过"
+                                                        false -> "未通过"
+                                                        else -> "无法判定"
+                                                    }
+                                                )
+                                                if (result.nickname.isNotBlank()) append("\n昵称：${result.nickname}")
+                                                // msg 已包含「剩余付费/免费时长」，Cookie 失效也会带上
+                                                if (result.msg.isNotBlank()) append("\n").append(result.msg)
+                                            }
+                                            reload()
+                                        } catch (e: Exception) {
+                                            dialog = "检测失败" to (e.message ?: "请稍后重试")
+                                        } finally {
+                                            busyKey = null
                                         }
-                                        reload()
-                                    } catch (e: Exception) {
-                                        dialog = "检测失败" to (e.message ?: "请稍后重试")
-                                    } finally {
-                                        busyKey = null
+                                    }
+                                },
+                                onRecapture = { captureTarget = games.firstOrNull { it.key == account.game } },
+                                onPaste = {
+                                    games.firstOrNull { it.key == account.game }?.let { pasteTarget = it }
+                                },
+                                onDelete = {
+                                    busyKey = account.key
+                                    scope.launch {
+                                        try {
+                                            CloudApi.delete(token, account.game, account.gameUid)
+                                            reload()
+                                        } catch (e: Exception) {
+                                            dialog = "删除失败" to (e.message ?: "请稍后重试")
+                                        } finally {
+                                            busyKey = null
+                                        }
                                     }
                                 }
-                            },
-                            onRecapture = { captureTarget = games.firstOrNull { it.key == account.game } },
-                            onPaste = {
-                                games.firstOrNull { it.key == account.game }?.let { pasteTarget = it }
-                            },
-                            onDelete = {
-                                busyKey = account.key
-                                scope.launch {
-                                    try {
-                                        CloudApi.delete(token, account.game, account.gameUid)
-                                        reload()
-                                    } catch (e: Exception) {
-                                        dialog = "删除失败" to (e.message ?: "请稍后重试")
-                                    } finally {
-                                        busyKey = null
-                                    }
-                                }
-                            }
-                        )
+                            )
+                        }
                     }
                 }
             }
@@ -1046,13 +1053,16 @@ private fun AccountCard(
     onPaste: () -> Unit,
     onDelete: () -> Unit
 ) {
+    var expanded by rememberSaveable(account.key) { mutableStateOf(true) }
+    val motion = LocalMotion.current
+    val rotation by animateFloatAsState(if (expanded) 180f else 0f, tween(motion.ms(190)), label = "accountDetails")
     Surface(
         shape = RoundedCornerShape(20.dp),
         color = MaterialTheme.colorScheme.surface,
-        modifier = Modifier.fillMaxWidth()
+        modifier = Modifier.fillMaxWidth().smoothSize()
     ) {
         Column(Modifier.padding(16.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable { expanded = !expanded }, verticalAlignment = Alignment.CenterVertically) {
                 Box(
                     Modifier
                         .size(9.dp)
@@ -1068,8 +1078,11 @@ private fun AccountCard(
                 Spacer(Modifier.size(9.dp))
                 Text(account.displayName, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
                 Spacer(Modifier.weight(1f))
-                Text(account.statusText, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Swap(account.statusText) { Text(it, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                Icon(Icons.Filled.ExpandMore, if (expanded) "收起账号" else "展开账号",
+                    Modifier.graphicsLayer { rotationZ = rotation })
             }
+            if (!expanded) return@Column
 
             Spacer(Modifier.height(8.dp))
 
@@ -1126,7 +1139,11 @@ private fun AccountCard(
                     if (!account.shared) {
                         TextButton(onClick = onCheck, enabled = !busy) {
                             if (busy) {
-                                CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(14.dp))
+                                val spin = remember { Animatable(0f) }
+                                LaunchedEffect(motion.full) {
+                                    if (motion.full) spin.animateTo(360f, infiniteRepeatable(tween(880, easing = LinearEasing)))
+                                }
+                                Icon(Icons.Filled.Refresh, "检测中", Modifier.size(16.dp).graphicsLayer { rotationZ = spin.value })
                             } else {
                                 Icon(Icons.Filled.Refresh, null, Modifier.size(15.dp))
                                 Spacer(Modifier.size(4.dp))

@@ -1,6 +1,9 @@
 package com.teatt.pocket.feature.profile
 
+import com.teatt.pocket.ui.motion.*
 import android.net.Uri
+import androidx.compose.material.icons.filled.Palette
+import androidx.compose.material.icons.filled.Settings
 import android.webkit.CookieManager
 import android.webkit.WebStorage
 import android.widget.Toast
@@ -177,7 +180,7 @@ fun ProfileScreen(
         }
 
         item {
-            Surface(shape = RoundedCornerShape(24.dp), color = Color.Transparent) {
+            Surface(modifier = Modifier.arrive(), shape = RoundedCornerShape(24.dp), color = Color.Transparent) {
                 Row(
                     Modifier
                         .fillMaxWidth()
@@ -191,7 +194,7 @@ fun ProfileScreen(
                 ) {
                     Box(
                         Modifier
-                            .size(64.dp)
+                            .size(64.dp).pressMotion()
                             .clip(CircleShape)
                             .background(Color.White.copy(alpha = 0.65f))
                             .clickable(enabled = !busy) {
@@ -247,6 +250,13 @@ fun ProfileScreen(
         item {
             Surface(shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surface) {
                 Column {
+                    val prefs = LocalMotion.current.prefs
+                    SettingRow(Icons.Filled.Palette, "主题颜色", hex(prefs.rgb)) {
+                        overlay?.show { AppearanceScreen(true) { overlay.clear() } }
+                    }
+                    SettingRow(Icons.Filled.Settings, "设置", "外观与动效") {
+                        overlay?.show { AppearanceScreen(false) { overlay.clear() } }
+                    }
                     SettingRow(Icons.Filled.CardGiftcard, "福利中心", "签到 · 积分 · 抽卡") {
                         overlay?.show { WelfareScreen(chat) { overlay.clear() } }
                     }
@@ -467,7 +477,7 @@ private fun SettingRow(
     Row(
         Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick)
+            .pressMotion().clickable(onClick = onClick)
             .padding(horizontal = 16.dp, vertical = 15.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {

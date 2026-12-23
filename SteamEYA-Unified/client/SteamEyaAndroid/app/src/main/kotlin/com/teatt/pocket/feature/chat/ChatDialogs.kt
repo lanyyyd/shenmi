@@ -1,5 +1,10 @@
 package com.teatt.pocket.feature.chat
 
+import com.teatt.pocket.ui.motion.*
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
@@ -45,15 +50,40 @@ internal fun ChatSheet(close: () -> Unit, content: @Composable ColumnScope.() ->
         onDismissRequest = close, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         containerColor = MaterialTheme.colorScheme.surface
     ) {
-        Column(Modifier.fillMaxWidth().navigationBarsPadding().imePadding().padding(bottom = 10.dp), content = content)
+        Column(Modifier.fillMaxWidth().arrive(duration = 175, distance = 5f).navigationBarsPadding().imePadding().padding(bottom = 10.dp), content = content)
+    }
+}
+
+// Dialog 与聊天列表不在同一窗口。只在点击时获取原卡片的窗口坐标。
+internal class BubbleOrigin {
+    var bounds: Rect? = null
+}
+internal val LocalBubbleOrigin = staticCompositionLocalOf<BubbleOrigin?> { null }
+
+@Composable
+private fun Modifier.fromBubble(enabled: Boolean): Modifier {
+    val motion = LocalMotion.current
+    val anchor = LocalBubbleOrigin.current
+    val origin = remember { anchor?.bounds }
+    if (!enabled || origin == null || origin.isEmpty || !motion.full)
+        return arrive(duration = 220, distance = 26f)
+    val scale = remember { Animatable(0f) }
+    LaunchedEffect(Unit) { scale.animateTo(1f, tween(300)) }
+    return graphicsLayer {
+        val left = 1f - scale.value
+        translationX = (origin.center.x - size.width / 2f) * left
+        translationY = (origin.center.y - size.height / 2f) * left
+        scaleX = 1f - left * (1f - (origin.width / size.width.coerceAtLeast(1f)).coerceIn(.15f, 1f))
+        scaleY = 1f - left * (1f - (origin.height / size.height.coerceAtLeast(1f)).coerceIn(.15f, 1f))
+        alpha = (scale.value * 2f).coerceAtMost(1f)
     }
 }
 
 @Composable
-internal fun FullDialog(close: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
+internal fun FullDialog(close: () -> Unit, fromCard: Boolean = false, content: @Composable ColumnScope.() -> Unit) {
     Dialog(onDismissRequest = close, properties = DialogProperties(usePlatformDefaultWidth = false,
         decorFitsSystemWindows = false)) {
-        Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+        Surface(Modifier.fillMaxSize().fromBubble(fromCard), color = MaterialTheme.colorScheme.background) {
             Column(Modifier.fillMaxSize().safeDrawingPadding().imePadding(), content = content)
         }
     }

@@ -2,6 +2,9 @@ package com.teatt.pocket.feature.chat
 
 import android.app.Application
 import android.graphics.Bitmap
+import androidx.compose.animation.core.Animatable
+import com.teatt.pocket.feature.profile.AppearanceScreen
+import com.teatt.pocket.ui.motion.*
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.Surface
@@ -48,6 +51,7 @@ class ChatUiTest {
     private val now = System.currentTimeMillis()
     private var dark by mutableStateOf(false)
     private var covered by mutableStateOf(false)
+    private var appearance by mutableStateOf(false)
     private var welfare by mutableStateOf(false)
     private val history = listOf(
         frame(1, 12, "今晚一起玩生存吗？"),
@@ -134,7 +138,7 @@ class ChatUiTest {
         val session = SessionState("local", 11, "chen", "小陈", level = 8)
         model = ChatModel(RuntimeEnvironment.getApplication(), session, ChatApi(session, server.url("/")))
         screen.setContent {
-            PocketTheme(dark) {
+            PocketTheme(dark, userId = 11) {
                 DisposableEffect(Unit) {
                     model.start()
                     model.lifecycle(true)
@@ -143,7 +147,11 @@ class ChatUiTest {
                 Surface(Modifier.fillMaxSize()) {
                     Box(Modifier.fillMaxSize()) {
                         ChatHomeScreen(model, model.room == null)
-                        model.room?.let { ConversationScreen(model, it, covered = covered) }
+                        model.room?.let { room ->
+                            val slide = remember(room) { Animatable(1f) }
+                            ConversationScreen(model, room, covered = covered, slide = slide)
+                        }
+                        if (appearance) AppearanceScreen(false) { appearance = false }
                         if (welfare) WelfareScreen(model) { welfare = false }
                     }
                 }
@@ -261,5 +269,76 @@ class ChatUiTest {
         assertEquals("", model.draft("pm:11:12").text)
         screen.onNodeWithText("联系人").performClick()
         screen.onNodeWithText("木木").assertExists()
+    }
+
+    @Test fun configureMotionAndPreviewCustomColor() {
+        screen.runOnIdle { appearance = true }
+        screen.onNodeWithText("外观与动效").performClick()
+        screen.onNodeWithText("90").performScrollTo().performClick()
+        screen.waitForIdle()
+        snapshot("motion")
+        val store = AppearanceStore(RuntimeEnvironment.getApplication(), 11)
+        assertEquals(90, store.read().hz)
+        screen.onNodeWithText("主题颜色").performScrollTo().performClick()
+        screen.onNode(hasSetTextAction()).performTextReplacement("#00G2FF")
+        screen.onNodeWithText("应用主题色").assertIsNotEnabled()
+        screen.onNode(hasSetTextAction()).performTextReplacement("#2563B8")
+        screen.waitForIdle()
+        snapshot("palette")
+        assertEquals(Rose, store.read().rgb)
+        screen.onNodeWithText("应用主题色").performScrollTo().performClick()
+        screen.waitForIdle()
+        assertEquals(0x2563B8, store.read().rgb)
+        screen.onNodeWithText("深色").performScrollTo().performClick()
+        screen.onNodeWithText("低性能模式").performScrollTo().performClick()
+        screen.waitForIdle()
+        assertTrue(store.read().saver)
+        assertEquals(2, store.read().night)
+        screen.onNodeWithContentDescription("返回").performClick()
+        screen.onNodeWithContentDescription("返回").performClick()
+        screen.waitForIdle()
+        snapshot("custom-dark")
+        screen.runOnIdle { appearance = true }
+        screen.onNodeWithText("外观与动效").performClick()
+        screen.onNodeWithText("重置").performClick()
+        screen.onNodeWithText("恢复默认").performClick()
+        screen.waitForIdle()
+        assertEquals(Appearance(), store.read())
+    }
+
+    @Test fun chatBackKeepsTimelineUntilAnimationCompletes() {
+        screen.onNodeWithText("群聊大厅").performClick()
+        waitForUi(10_000) { model.timeline.size == 5 && !model.historyLoading }
+        screen.waitForIdle()
+        screen.mainClock.autoAdvance = false
+        try {
+            screen.onNodeWithContentDescription("返回").performClick()
+            screen.mainClock.advanceTimeBy(90)
+            assertEquals(HALL, model.room)
+            assertEquals(5, model.timeline.size)
+            screen.mainClock.advanceTimeBy(350)
+        } finally { screen.mainClock.autoAdvance = true }
+        waitForUi(5000) { model.room == null }
+        assertTrue(model.timeline.isEmpty())
+        screen.onNodeWithText("消息").assertIsDisplayed()
+    }
+
+    @Test fun previewReturnsToSameConversation() {
+        screen.onNodeWithText("群聊大厅").performClick()
+        waitForUi(10_000) { model.timeline.size == 5 && !model.historyLoading }
+        val image = buildJsonObject {
+            put("type","chat"); put("msgType","image"); put("id",18); put("room",HALL)
+            put("fromId",12); put("fromName","小雨"); put("createdAt",now)
+            put("filePath",server.url("/sample.png").toString()); put("fileName","示例图.png")
+        }
+        channel!!.send(image.toString())
+        waitForUi(10_000) { model.timeline.any { it.id == 18L } }
+        screen.onNodeWithContentDescription("[图片]").performClick()
+        screen.onNodeWithText("示例图.png").assertIsDisplayed()
+        screen.onAllNodesWithContentDescription("返回").onLast().performClick()
+        screen.waitForIdle()
+        screen.onNodeWithText("示例图.png").assertDoesNotExist()
+        assertEquals(HALL, model.room)
+        assertTrue(model.conversationVisible)
     }
 }

@@ -1,5 +1,6 @@
 package com.teatt.pocket.feature.eat
 
+import com.teatt.pocket.ui.motion.*
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -145,7 +146,7 @@ fun EatScreen(
 
     Box(modifier.fillMaxSize()) {
         // 内容层：打上 layerBackdrop，供顶部玻璃采样
-        Box(Modifier.fillMaxSize().layerBackdrop(backdrop)) {
+        Box(Modifier.fillMaxSize().layerBackdrop(backdrop).arrive(detail?.id to tab)) {
             val store = detail
             when {
                 store != null -> StoreDetailPage(
@@ -196,10 +197,11 @@ fun EatScreen(
         )
 
         // 轻量 toast：和网页端一样，1.9 秒后自动消失
+        val duration = LocalMotion.current.ms(170)
         AnimatedVisibility(
             visible = toastText != null,
-            enter = fadeIn(),
-            exit = fadeOut(),
+            enter = fadeIn(androidx.compose.animation.core.tween(duration)),
+            exit = fadeOut(androidx.compose.animation.core.tween(duration)),
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .padding(bottom = LocalBarInset.current + 24.dp, start = 32.dp, end = 32.dp)
@@ -318,7 +320,7 @@ private fun EatGlassHeader(
                         label,
                         fontSize = 13.sp,
                         fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                        color = if (selected) Color.White else MaterialTheme.colorScheme.onSurfaceVariant
+                        color = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             }
@@ -380,7 +382,7 @@ private fun StoreCard(store: EatStore, onClick: () -> Unit) {
     Surface(
         shape = RoundedCornerShape(20.dp),
         color = MaterialTheme.colorScheme.surface,
-        modifier = Modifier.fillMaxWidth().clickable(onClick = onClick)
+        modifier = Modifier.fillMaxWidth().pressMotion().clickable(onClick = onClick)
     ) {
         Row(Modifier.padding(12.dp)) {
             EatCover(
@@ -607,7 +609,7 @@ private fun StoreDetailPage(
 @Composable
 private fun DishCard(dish: EatDish, modifier: Modifier = Modifier, onClick: () -> Unit) {
     Surface(
-        modifier = modifier.clickable(onClick = onClick),
+        modifier = modifier.pressMotion().clickable(onClick = onClick),
         shape = RoundedCornerShape(16.dp),
         color = MaterialTheme.colorScheme.surface
     ) {
@@ -692,11 +694,11 @@ fun PrimaryButton(
             .fillMaxWidth()
             .height(48.dp)
             .clip(RoundedCornerShape(15.dp))
-            .background(if (enabled) BrandPink else BrandPink.copy(alpha = .5f))
+            .pressMotion().background(if (enabled) BrandPink else BrandPink.copy(alpha = .5f))
             .clickable(enabled = enabled, onClick = onClick),
         contentAlignment = Alignment.Center
     ) {
-        Text(text, color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+        Text(text, color = MaterialTheme.colorScheme.onPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
     }
 }
 

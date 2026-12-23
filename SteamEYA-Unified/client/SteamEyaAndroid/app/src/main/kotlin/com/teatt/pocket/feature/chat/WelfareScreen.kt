@@ -1,5 +1,6 @@
 package com.teatt.pocket.feature.chat
 
+import com.teatt.pocket.ui.motion.*
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
@@ -62,6 +63,7 @@ fun WelfareScreen(model: ChatModel, close: () -> Unit) {
     var offset by remember { mutableIntStateOf(0) }
     var refresh by remember { mutableIntStateOf(0) }
     var confirm by remember { mutableStateOf<Purchase?>(null) }
+    var reward by remember { mutableStateOf("") }
     var results by remember { mutableStateOf(listOf<JsonObject>()) }
     var media by remember { mutableStateOf<ChatMessage?>(null) }
     var uncertain by remember { mutableStateOf<String?>(null) }
@@ -69,7 +71,7 @@ fun WelfareScreen(model: ChatModel, close: () -> Unit) {
 
     fun visit(target: Benefit) {
         if (sending) return
-        rows = emptyList()
+        if (page != Benefit.RANK || target != page) rows = emptyList()
         offset = 0
         data = buildJsonObject {}
         error = ""
@@ -94,15 +96,15 @@ fun WelfareScreen(model: ChatModel, close: () -> Unit) {
                 sending = false
                 when (order.path) {
                     "points/signin" -> {
-                        model.notice(if (reply.yes("already")) "今天已签到" else "签到成功，获得 ${reply.long("points")} 积分")
+                        reward = if (reply.yes("already")) "今天已签到" else "签到成功  +${reply.long("points")} 积分"
                         visit(Benefit.HOME)
                     }
                     "points/redeem" -> {
-                        model.notice("兑换成功，请在订单中查看")
+                        reward = "兑换成功，请在订单中查看"
                         visit(Benefit.ORDERS)
                     }
                     "points/transfer" -> {
-                        model.notice("转赠成功")
+                        reward = "转赠成功"
                         visit(Benefit.POINTS)
                     }
                     "gacha/draw" -> {
@@ -130,7 +132,12 @@ fun WelfareScreen(model: ChatModel, close: () -> Unit) {
                 rows = if (offset == 0) more else (rows + more).distinctBy { it.str("id") }
             }
             if (page == Benefit.HOME) {
-                runCatching { model.api.get("/api/level/me") }.onSuccess { level = it }
+                runCatching { model.api.get("/api/level/me") }.onSuccess {
+                    if (level.isNotEmpty() && it.int("level") > level.int("level")) {
+                        reward = "升级至 Lv.${it.int("level")}  $reward"
+                    }
+                    level = it
+                }
             }
         } catch (e: Exception) {
             ensureActive()
@@ -143,10 +150,11 @@ fun WelfareScreen(model: ChatModel, close: () -> Unit) {
             Header(page.title, ::back, if (page == Benefit.HOME || balance == null) "" else "余额 $balance 积分") {
                 IconButton(onClick = { visit(page) }, enabled = !sending && !loading) { Icon(Icons.Filled.Refresh, "刷新") }
             }
+            if (reward.isNotEmpty()) RewardFeedback(reward) { reward = "" }
             if (loading || sending) LinearProgressIndicator(Modifier.fillMaxWidth())
             if (error.isNotEmpty()) Text(error, Modifier.padding(14.dp), color = MaterialTheme.colorScheme.error)
             key(page) {
-                LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(14.dp),
+                LazyColumn(Modifier.weight(1f).arrive(page, 215), contentPadding = PaddingValues(14.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     when (page) {
                         Benefit.HOME -> {
@@ -178,18 +186,20 @@ fun WelfareScreen(model: ChatModel, close: () -> Unit) {
                         Benefit.POINTS, Benefit.LEVEL -> items(rows) { line ->
                             BenefitCard { LedgerRow(line, page == Benefit.POINTS) }
                         }
-                        Benefit.RANK -> items(rows) { person ->
-                            BenefitCard {
-                                Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
-                                    Text("#${person.int("rank")}", Modifier.widthIn(min = 42.dp),
-                                        fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.secondary)
-                                    Avatar(person.str("nickname"), person.str("avatar"), person.int("userId"), size = 40.dp)
-                                    Column(Modifier.weight(1f).padding(horizontal = 10.dp)) {
-                                        Text(person.str("nickname"), fontWeight = FontWeight.SemiBold,
-                                            color = if (person.yes("isMe")) MaterialTheme.colorScheme.primary else LocalContentColor.current)
-                                        Text("${person.long("exp")} 经验", fontSize = 12.sp)
+                        Benefit.RANK -> items(rows, key = { it.long("userId") }) { person ->
+                            Box(if (LocalMotion.current.full) Modifier.animateItem() else Modifier) {
+                                BenefitCard {
+                                    Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                                        Text("#${person.int("rank")}", Modifier.widthIn(min = 42.dp),
+                                            fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.secondary)
+                                        Avatar(person.str("nickname"), person.str("avatar"), person.int("userId"), size = 40.dp)
+                                        Column(Modifier.weight(1f).padding(horizontal = 10.dp)) {
+                                            Text(person.str("nickname"), fontWeight = FontWeight.SemiBold,
+                                                color = if (person.yes("isMe")) MaterialTheme.colorScheme.primary else LocalContentColor.current)
+                                            Text("${person.long("exp")} 经验", fontSize = 12.sp)
+                                        }
+                                        Text("Lv.${person.int("level")}", fontWeight = FontWeight.Bold)
                                     }
-                                    Text("Lv.${person.int("level")}", fontWeight = FontWeight.Bold)
                                 }
                             }
                         }
@@ -232,8 +242,7 @@ fun WelfareScreen(model: ChatModel, close: () -> Unit) {
             confirmButton = { TextButton(onClick = ::check) { Text("核对记录") } })
     }
     if (results.isNotEmpty()) ChatSheet({ results = emptyList() }) {
-        Text("抽卡结果", Modifier.padding(16.dp), fontSize = 20.sp, fontWeight = FontWeight.Bold)
-        LazyColumn { items(results) { PrizeRow(it, log = false) } }
+        DrawResults(results)
     }
     media?.let { MediaDialog(model, it) { media = null } }
 }
@@ -241,7 +250,7 @@ fun WelfareScreen(model: ChatModel, close: () -> Unit) {
 @Composable
 private fun BenefitCard(content: @Composable ColumnScope.() -> Unit) {
     Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surface) {
-        Column(content = content)
+        Column(Modifier.smoothSize(), content = content)
     }
 }
 
@@ -254,8 +263,12 @@ private fun WalletCard(data: JsonObject, level: JsonObject, balance: Long?, enab
         .padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Text("可用积分", fontSize = 14.sp)
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(balance?.toString() ?: "—", fontSize = 33.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-            Button(enabled = enabled && !signed, onClick = sign) { Text(if (signed) "已签到" else "今日签到") }
+            Counter(balance?.toString() ?: "—", Modifier.weight(1f)) {
+                Text(it, fontSize = 33.sp, fontWeight = FontWeight.Bold)
+            }
+            Button(enabled = enabled && !signed, onClick = sign, modifier = Modifier.pressMotion()) {
+                Swap(signed) { Text(if (it) "已签到" else "今日签到") }
+            }
         }
         Text("连续签到 ${data.int("streak")} 天", fontWeight = FontWeight.SemiBold)
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
@@ -270,7 +283,8 @@ private fun WalletCard(data: JsonObject, level: JsonObject, balance: Long?, enab
         if (level.isNotEmpty()) {
             HorizontalDivider(color = colors.outline.copy(alpha = .4f))
             Text("Lv.${level.int("level")}   ${level.long("exp")} 经验", fontWeight = FontWeight.SemiBold)
-            LinearProgressIndicator(progress = { level.str("ratio").toFloatOrNull() ?: 0f }, modifier = Modifier.fillMaxWidth())
+            val ratio by smoothProgress(level.str("ratio").toFloatOrNull() ?: 0f)
+            LinearProgressIndicator(progress = { ratio }, modifier = Modifier.fillMaxWidth())
             Text(if (level.yes("isMax")) "已满级" else "距离升级还差 ${level.long("remain")} 经验", fontSize = 13.sp)
         }
     }
@@ -320,12 +334,16 @@ private fun ProductCard(item: JsonObject, balance: Long?, sending: Boolean, conf
     val title = item.str("name")
     val price = item.long("price")
     val stock = item.int("stock")
+    var details by remember(item.long("id")) { mutableStateOf(false) }
     BenefitCard {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
             if (item.str("image").isNotEmpty()) AsyncImage(Api.absolute(item.str("image")), title,
                 Modifier.fillMaxWidth().heightIn(max = 180.dp).clip(RoundedCornerShape(14.dp)), contentScale = ContentScale.Fit)
             Text(title, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-            if (item.str("description").isNotBlank()) Text(item.str("description"), fontSize = 14.sp)
+            if (item.str("description").isNotBlank()) {
+                TextButton(onClick = { details = !details }) { Text(if (details) "收起详情" else "商品详情") }
+                if (details) Text(item.str("description"), Modifier.arrive(), fontSize = 14.sp)
+            }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("$price 积分" + if (stock >= 0) " · 剩余 $stock" else "", Modifier.weight(1f))
                 val enough = balance == null || balance >= price
@@ -419,7 +437,7 @@ private fun PoolCard(pool: JsonObject, rates: JsonObject, balance: Long?, sendin
 }
 
 @Composable
-private fun PrizeRow(item: JsonObject, log: Boolean) {
+internal fun PrizeRow(item: JsonObject, log: Boolean) {
     val label = item.str("label").ifBlank {
         when (item.str("kind")) {
             "points" -> "${item.long("value")} 积分"
