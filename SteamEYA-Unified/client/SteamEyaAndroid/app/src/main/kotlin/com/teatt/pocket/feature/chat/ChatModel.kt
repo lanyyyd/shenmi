@@ -69,6 +69,12 @@ class ChatModel(
         private set
     var anchor by mutableStateOf<ChatAnchor?>(null)
         private set
+    private var batch = UnreadBatch(0)
+    internal var waitingForUnread by mutableStateOf(true)
+        private set
+    private var unreadLoaded = false
+    internal var viewportAtBottom = false
+    private var readTarget: Pair<String, ChatMessage>? = null
     var firstUnread by mutableIntStateOf(0)
         private set
     var banner by mutableStateOf<Banner?>(null)
@@ -81,6 +87,12 @@ class ChatModel(
         private set
     private val arrivals = linkedMapOf<Long, Long>()
     fun justArrived(id: Long) = arrivals[id]?.let { android.os.SystemClock.uptimeMillis() - it in 0..450 } == true
+    internal val ai = PrivateAi(api)
+    internal val compressing = mutableStateMapOf<String, String>()
+    internal val streamOrder = mutableStateMapOf<String, Long>()
+    private var nextStream = 0L
+    private val finishedStreams = linkedSetOf<String>()
+    private val quizRequests = mutableSetOf<Long>()
     val streams = mutableStateMapOf<String, ChatMessage>()
     val packets = mutableStateMapOf<Long, JsonObject>()
     val tombstones = mutableStateMapOf<Long, Boolean>()
@@ -183,7 +195,7 @@ class ChatModel(
         connection = value
         queue.connection(value == Connection.CONNECTED, extended)
         if (value == Connection.RETRYING || value == Connection.EXPIRED) {
-            streams.clear()
+            streams.clear(); compressing.clear(); streamOrder.clear()
             if (value == Connection.EXPIRED) notice("登录已过期，请重新登录")
         }
     }
@@ -231,7 +243,11 @@ class ChatModel(
         confirming = before.filterKeys { it !in queue.items }
         val saved = try { store.insert(mapped, cursors) } finally { confirming = emptyMap() }
         saved.forEach { message ->
-            if (message.streamId.isNotEmpty()) streams.remove(message.streamId)
+            if (message.streamId.isNotEmpty()) {
+                streams.remove(message.streamId); streamOrder.remove(message.streamId); compressing.remove(message.streamId)
+                finishedStreams.add(message.streamId)
+                if (finishedStreams.size > 200) finishedStreams.remove(finishedStreams.first())
+            }
             summarize(message)
         }
         if (merge && room != null && !newer) {
@@ -245,6 +261,11 @@ class ChatModel(
     private suspend fun revoke(ids: List<Long>, cursor: Long?) = writes.withLock {
         store.recall(ids, cursor)
         val removed = ids.toSet()
+        val active = room
+        if (active != null && batch.total > 0) {
+            batch.recalled(timeline, me, mine[active], removed)
+            firstUnread = batch.remaining
+        }
         removed.forEach { tombstones[it] = true }
         timeline = timeline.map { if (it.id in removed) it.recalledFor(me) else it }
         latest.values.toList().filter { it.id in removed }.forEach { latest[it.room] = it.recalledFor(me) }
@@ -266,11 +287,17 @@ class ChatModel(
                 }
                 val saved = ingest(listOf(msg), matchEcho = !extended).firstOrNull() ?: return
                 if (!ack && !seen && msg.fromId != me && !saved.recalled) {
+                    val inView = room == msg.room && foreground && conversationVisible && !newer
+                    val following = inView && viewportAtBottom && firstUnread == 0
+                    if (room == msg.room && !following) {
+                        batch.total++
+                        firstUnread = batch.remaining
+                    }
                     val counts = unread.counts.toMutableMap()
-                    counts[msg.room] = (counts[msg.room] ?: 0) + 1
-                    unread = Unread(counts, unread.mentionGroup || msg.mentions(me))
+                    if (!following) counts[msg.room] = (counts[msg.room] ?: 0) + 1
+                    unread = Unread(counts, unread.mentionGroup || (!following && msg.mentions(me)))
                     notify(saved)
-                    refreshCounts()
+                    if (!following) refreshCounts()
                 }
             }
             "chat_error" -> queue.reject(data.str("clientMessageId"), data.str("reason"))
@@ -295,10 +322,19 @@ class ChatModel(
 
     private fun stream(data: JsonObject) {
         val key = data.str("streamId")
+        if (key.isBlank() || key in finishedStreams) return
         when (data.str("phase")) {
+            "compress" -> {
+                val target = data.str("room")
+                if (target.peer(me) == null) return
+                if (data.str("stage") == "start") compressing[key] = target else compressing.remove(key)
+            }
             "start" -> {
                 val m = ChatMessage.parse(data)
-                if (m.room.visibleTo(me)) streams[key] = m
+                if (m.room.visibleTo(me) && key !in streams) {
+                    streamOrder[key] = ++nextStream
+                    streams[key] = m
+                }
             }
             "delta", "error" -> {
                 val old = streams[key] ?: return
@@ -343,7 +379,8 @@ class ChatModel(
     private fun presence(data: JsonObject) {
         val online = data.objects("users").map(Person::parse).associateBy { it.id }
         val people = directory.people.mapValues { (id, person) ->
-            person.copy(online = id in online, activity = online[id]?.activity.orEmpty())
+            person.copy(online = id in online, activity = online[id]?.activity.orEmpty(),
+                title = online[id]?.title ?: person.title, titleColor = online[id]?.titleColor ?: person.titleColor)
         }.toMutableMap()
         online.values.forEach { if (it.id !in people) people[it.id] = it.copy(online = true) }
         directory = directory.copy(people = people)
@@ -387,6 +424,13 @@ class ChatModel(
 
     private fun setCounts(value: Unread) {
         val old = unread
+        unreadLoaded = true
+        val target = room
+        // Only install a server snapshot once per opening. A stale reply must not re-grow a consumed batch.
+        if (target != null && waitingForUnread) {
+            resetBatch(value.counts[target] ?: 0)
+            waitingForUnread = false
+        }
         unread = value
         old.counts.keys.filter { (value.counts[it] ?: 0) == 0 }.forEach { alerts.dismiss(it) }
         scope.launch { store.save("unread", Api.format.encodeToString(value)) }
@@ -405,7 +449,7 @@ class ChatModel(
         val user = data.int("userId")
         if (user == me) {
             mine[target] = maxOf(mine[target] ?: ReadPosition(), pos)
-            if (target == room && latest[target]?.let { pos.covers(it) } == true) firstUnread = 0
+            if (target == room && latest[target]?.let { pos.covers(it) } == true) resetBatch(0)
         } else if (user == target.peer(me)) {
             peerReads[target] = maxOf(peerReads[target] ?: ReadPosition(), pos)
         }
@@ -419,7 +463,10 @@ class ChatModel(
     fun markVisible(target: String, message: ChatMessage, atBottom: Boolean) {
         if (target != room || message.room != target || message.id == 0L || !foreground ||
             !conversationVisible || historyLoading || (!extended && (!atBottom || newer))) return
-        if (mine[target]?.covers(message) == true) return
+        if (waitingForUnread || firstUnread > 0 || mine[target]?.covers(message) == true) return
+        val sending = readTarget
+        if (readJob?.isActive == true && sending?.first == target && sending.second.position >= message.position) return
+        readTarget = target to message
         readJob?.cancel()
         readJob = scope.launch {
             delay(320)
@@ -432,7 +479,7 @@ class ChatModel(
                 })
                 mine[target] = maxOf(mine[target] ?: ReadPosition(), ReadPosition.parse(result))
                 setCounts(Unread.parse(result, me))
-                if (room == target && unread.counts[target] == null) firstUnread = 0
+                if (room == target && latest[target]?.let { mine[target]?.covers(it) } == true) resetBatch(0)
             }
         }
     }
@@ -451,7 +498,27 @@ class ChatModel(
         scope.launch { store.save("drafts", Api.format.encodeToString(saved)) }
     }
 
+    fun canQuizAction(message: ChatMessage): Boolean {
+        val peer = message.room.peer(me) ?: return false
+        return message.room == room && peer == message.fromId &&
+            (peer == directory.aiId || directory.people[peer]?.isAi == true) &&
+            ai.enabled && ai.error.isBlank() && ai.data?.yes("quizEnabled") == true && ai.data?.yes("quizMode") == true &&
+            message.id > 0 && !message.recalled && message.kind == "text" && message.content.isNotBlank()
+    }
+    fun quizAction(message: ChatMessage, action: String) {
+        if (!canQuizAction(message) || action !in setOf("shorten", "regenerate") || !quizRequests.add(message.id)) return
+        scope.launch {
+            try {
+                api.post("/api/ai/quiz/action", buildJsonObject { put("messageId", message.id); put("action", action) })
+                notice("已提交，请在当前私聊查看回复")
+            } catch (e: Exception) { ensureActive(); notice(e.message ?: "提交失败") }
+            finally { quizRequests.remove(message.id) }
+        }
+    }
+
     fun sendText(target: String) {
+        if (ai.writing && target.peer(me)?.let { it == directory.aiId || directory.people[it]?.isAi == true } == true)
+            return notice("正在保存 AI 设置，请稍后发送")
         val draft = draft(target)
         if (draft.text.isBlank()) return
         if (draft.text.length > 4000) return notice("单条消息最多 4000 字")
@@ -481,7 +548,9 @@ class ChatModel(
         readJob?.cancel()
         arrivals.clear()
         room = target
-        firstUnread = if (message == 0L) unread.counts[target] ?: 0 else 0
+        resetBatch(if (message == 0L) unread.counts[target] ?: 0 else 0)
+        waitingForUnread = message == 0L && !unreadLoaded
+        viewportAtBottom = false
         timeline = emptyList()
         anchor = null
         newer = false
@@ -492,7 +561,7 @@ class ChatModel(
             historyError = ""
             try {
                 loaded.await()
-                firstUnread = if (message == 0L) unread.counts[target] ?: 0 else 0
+                if (waitingForUnread && batch.total == 0) resetBatch(unread.counts[target] ?: 0)
                 val cached = store.recent(target)
                 if (cached.isNotEmpty()) timeline = mergeMessages(timeline, cached)
                 launch { refreshReads(target) }
@@ -521,7 +590,20 @@ class ChatModel(
     }
 
     fun consumedAnchor() { anchor = null }
-    fun acceptLatest() { firstUnread = 0 }
+    private fun resetBatch(count: Int) { batch = UnreadBatch(count); firstUnread = count }
+
+    fun acceptLatest() { waitingForUnread = false; resetBatch(0) }
+
+    internal fun observeUnread(target: String, visibleIds: Set<Long>, towardsOlder: Boolean, bottom: Boolean) {
+        if (room != target || !foreground || !conversationVisible || historyLoading) return
+        viewportAtBottom = bottom
+        if (waitingForUnread || firstUnread == 0 || newer) return
+        val last = batch.observe(timeline, me, mine[target], visibleIds, towardsOlder)
+        if (last != null) {
+            resetBatch(0)
+            markVisible(target, last, bottom)
+        } else firstUnread = batch.remaining
+    }
 
     private suspend fun loadLatest(target: String, reset: Boolean = false) {
         val result = api.history(target)
@@ -542,6 +624,7 @@ class ChatModel(
     }
 
     private suspend fun locate(target: String, requested: ChatAnchor) {
+        val batchEnd = latest[target]
         val result = try {
             api.history(target, around = requested.id)
         } catch (e: ApiException) {
@@ -565,7 +648,7 @@ class ChatModel(
             var data = result
             var page = data.messages()
             var attempts = 0
-            val count = firstUnread
+            val count = batch.total
             while (data.yes("hasMore") && attempts++ < 8 && page.isNotEmpty() &&
                 (if (requested.id < 0) page.count { it.fromId != me && !it.recalled } < count else page.none { it.id == requested.id })) {
                 data = api.history(target, before = page.first().position, limit = 150)
@@ -580,7 +663,15 @@ class ChatModel(
             if (hit != null) anchor = requested.copy(id = hit.id)
             else notice("当前网关暂时无法定位该消息")
         }
-        if (requested.id == -1L) firstUnread = 0
+        if (requested.id == -1L) {
+            val end = batchEnd
+            acceptLatest()
+            if (end != null && extended) scope.launch {
+                // locate() is still marked loading until its caller returns.
+                yield()
+                if (room == target) markVisible(target, end, false)
+            }
+        }
     }
 
     fun jump(id: Long) {

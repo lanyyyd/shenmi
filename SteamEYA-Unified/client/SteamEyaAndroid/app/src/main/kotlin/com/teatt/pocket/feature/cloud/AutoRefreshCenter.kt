@@ -7,6 +7,10 @@ import com.teatt.pocket.core.CloudAccountDto
 import com.teatt.pocket.core.CloudCredential
 import com.teatt.pocket.core.CloudCredentialStore
 import com.teatt.pocket.core.CloudGameDto
+import com.teatt.pocket.core.Session
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import com.teatt.pocket.data.CloudApi
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -37,6 +41,8 @@ object AutoRefreshCenter {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private var started = false
+    private var ownerToken: String? = null
+    private var worker: Job? = null
     private var running = false
     private var waiter: CompletableDeferred<SilentOutcome>? = null
 
@@ -78,20 +84,40 @@ object AutoRefreshCenter {
 
     /** 冷启动只触发一次。 */
     fun startIfNeeded(token: String) {
-        if (started || token.isBlank()) return
+        if (token.isBlank() || Session.token() != token) return
+        if (ownerToken != token) { ownerToken?.let(::stop); ownerToken = token }
+        if (started) return
         started = true
-        scope.launch { run(token, force = false, only = null) }
+        worker = scope.launch { run(token, force = false, only = null) }
+    }
+
+    /** Do not leave a previous login's silent WebView/results running under a new account. */
+    fun stop(token: String) {
+        if (ownerToken != token) return
+        ownerToken = null
+        worker?.cancel()
+        worker = null
+        waiter?.cancel()
+        waiter = null
+        started = false
+        running = false
+        job = null
+        expanded = false
+        notice = null
     }
 
     /** 云账号页手动触发（保存凭据后点「立即更新」）。 */
     fun refreshNow(token: String, account: CloudAccountDto) {
+        if (token.isBlank() || Session.token() != token) return
+        if (ownerToken != token) { ownerToken?.let(::stop); ownerToken = token }
         if (running) return
         started = true
-        scope.launch { run(token, force = true, only = listOf(account)) }
+        worker = scope.launch { run(token, force = true, only = listOf(account)) }
     }
 
     /** SilentLoginView 结束后回调。 */
-    fun finish(outcome: SilentOutcome) {
+    fun finish(id: Long, outcome: SilentOutcome) {
+        if (job?.id != id) return
         val target = waiter
         waiter = null
         target?.complete(outcome)
@@ -100,6 +126,7 @@ object AutoRefreshCenter {
     private suspend fun fetchAccounts(token: String): List<CloudAccountDto> {
         // 静默续期只处理自己的账号，别人分享过来的不参与自动登录。
         runCatching { CloudApi.my(token, includeShared = false) }.getOrNull()?.let { return it }
+        currentCoroutineContext().ensureActive()
         // 冷启动时网络可能还没就绪，退避 3 秒再试一次
         delay(3_000)
         return runCatching { CloudApi.my(token, includeShared = false) }.getOrNull().orEmpty()
@@ -115,16 +142,21 @@ object AutoRefreshCenter {
         running = true
         try {
             val accounts = only ?: fetchAccounts(token)
+            currentCoroutineContext().ensureActive()
+            if (Session.token() != token || ownerToken != token) return
             // 测试模式不等网络：立刻用兜底地址打开页面，让操作过程马上可见
             val games = if (debug) emptyList()
             else runCatching { CloudApi.games(token) }.getOrNull().orEmpty()
             val credentials = runCatching { CloudCredentialStore.list() }.getOrNull().orEmpty()
+            currentCoroutineContext().ensureActive()
             val targets = accounts.filter {
                 it.game in setOf("genshin", "starrail") && it.gameUid.isNotBlank()
             }
             val messages = mutableListOf<String>()
 
             for (account in targets) {
+                currentCoroutineContext().ensureActive()
+                if (Session.token() != token || ownerToken != token) return
                 val credential = credentials.firstOrNull {
                     it.game == account.game && it.gameUid == account.gameUid && (it.enabled || debug)
                 }
@@ -140,6 +172,7 @@ object AutoRefreshCenter {
                     val checkResult = runCatching {
                         CloudApi.check(token, account.game, account.gameUid)
                     }
+                    currentCoroutineContext().ensureActive()
                     if (checkResult.isFailure) continue
                     if (!force && checkResult.getOrNull()?.valid == true) continue
                 }
@@ -158,6 +191,8 @@ object AutoRefreshCenter {
                 job = SilentJob(System.nanoTime(), game, credential, debug)
                 expanded = debug
                 val outcome = deferred.await()
+                currentCoroutineContext().ensureActive()
+                if (Session.token() != token || ownerToken != token) return
                 // 正式静默流程拿到结果就收掉页面；测试模式留在原地，方便看日志
                 if (!debug) job = null
 
@@ -166,6 +201,8 @@ object AutoRefreshCenter {
                         val uploaded = runCatching {
                             CloudApi.upload(token, game.key, outcome.cookies, outcome.comboToken)
                         }
+                        currentCoroutineContext().ensureActive()
+                        if (Session.token() != token || ownerToken != token) return
                         val result = uploaded.getOrNull()
                         // msg 在上传接口里固定是「上传成功」，失败原因要用 detail
                         val detail = result?.detail?.takeIf { it.isNotBlank() }
@@ -205,11 +242,13 @@ object AutoRefreshCenter {
                 revision++
             }
         } finally {
-            running = false
-            waiter = null
-            if (!debug) {
-                job = null
-                expanded = false
+            if (ownerToken == token) {
+                running = false
+                waiter = null
+                if (!debug) {
+                    job = null
+                    expanded = false
+                }
             }
         }
     }

@@ -45,13 +45,15 @@ data class Person(
     val online: Boolean = false,
     val activity: String = "",
     val isAi: Boolean = false,
-    val lastSeen: Long = 0
+    val lastSeen: Long = 0,
+    val title: String = "",
+    val titleColor: String = ""
 ) {
     companion object {
         fun parse(j: JsonObject) = Person(
             j.int("id"), j.str("displayName").ifBlank { j.str("nickname").ifBlank { j.str("username") } },
             j.str("username"), j.str("avatar"), j.int("level"), j.yes("online"),
-            j.str("activity"), j.yes("isAi"), j.long("lastSeen")
+            j.str("activity"), j.yes("isAi"), j.long("lastSeen"), j.str("title"), j.str("titleColor")
         )
     }
 }

@@ -199,23 +199,6 @@ object EatApi {
 
     suspend fun task(token: String): EatTaskState = Api.decode(Api.get("$BASE/task", token))
 
-    suspend fun spin(token: String): EatTaskState =
-        Api.decode(Api.postJson("$BASE/spin", "{}", token))
-
-    suspend fun pick(token: String, storeId: Int): EatTaskState =
-        Api.decode(
-            Api.postJson("$BASE/pick", buildJsonObject { put("storeId", JsonPrimitive(storeId)) }.toString(), token)
-        )
-
-    suspend fun choose(token: String, dishId: Int): EatTaskState =
-        Api.decode(
-            Api.postJson("$BASE/choose", buildJsonObject { put("dishId", JsonPrimitive(dishId)) }.toString(), token)
-        )
-
-    suspend fun eatOther(token: String) {
-        Api.postJson("$BASE/task/other", "{}", token)
-    }
-
     suspend fun like(token: String, reviewId: Int): Boolean =
         Api.decode<EatLikeDto>(Api.postJson("$BASE/reviews/$reviewId/like", "{}", token)).liked
 
@@ -295,6 +278,21 @@ object EatApi {
         }.toString()
         Api.postJson("$BASE/dishes", body, token)
     }
+
+    suspend fun editStore(token: String, id: Int, name: String, location: String, image: String?) {
+        Api.putJson("$BASE/stores/$id", buildJsonObject {
+            put("name", JsonPrimitive(name)); put("location", JsonPrimitive(location))
+            image?.let { put("image", JsonPrimitive(it)) }
+        }.toString(), token)
+    }
+    suspend fun editDish(token: String, id: Int, storeId: Int, name: String, price: Double, image: String?) {
+        Api.putJson("$BASE/dishes/$id", buildJsonObject {
+            put("name", JsonPrimitive(name)); put("price", JsonPrimitive(price)); put("storeId", JsonPrimitive(storeId))
+            image?.let { put("image", JsonPrimitive(it)) }
+        }.toString(), token)
+    }
+    suspend fun deleteStore(token: String, id: Int) { Api.delete("$BASE/stores/$id", token = token) }
+    suspend fun deleteDish(token: String, id: Int) { Api.delete("$BASE/dishes/$id", token = token) }
 
     /** 评价配图上传，返回 /uploads/eat/xxx.jpg 这样的相对地址。 */
     suspend fun upload(token: String, bytes: ByteArray, fileName: String, mime: String): String =

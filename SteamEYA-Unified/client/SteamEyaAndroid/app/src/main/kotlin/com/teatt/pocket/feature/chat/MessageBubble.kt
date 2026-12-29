@@ -96,7 +96,16 @@ internal fun MessageBubble(
             Column(Modifier.widthIn(max = limit).padding(horizontal = 3.dp),
                 horizontalAlignment = if (mine) Alignment.End else Alignment.Start) {
                 if (hall && !mine) {
-                    Text("$name  ·  Lv.${maxOf(contact.level, message.fromLevel)}", color = labelColor, fontSize = 11.sp,
+                    Text(buildAnnotatedString {
+                        append("$name  ·  Lv.${maxOf(contact.level, message.fromLevel)}")
+                        if (contact.title.isNotBlank()) {
+                            val start = length
+                            append("  ·  " + contact.title)
+                            val raw = contact.titleColor.removePrefix("#")
+                            val tint = raw.takeIf { it.length == 6 }?.toLongOrNull(16)?.let { Color((0xff000000L or it).toInt()) }
+                            addStyle(SpanStyle(color = tint ?: colors.secondary, fontWeight = FontWeight.SemiBold), start, length)
+                        }
+                    }, color = labelColor, fontSize = 11.sp,
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Spacer(Modifier.height(4.dp))
                 }
@@ -233,6 +242,10 @@ internal fun MessageActions(model: ChatModel, msg: ChatMessage, close: () -> Uni
         if (msg.kind == "text" && msg.content.isNotEmpty()) ActionRow(Icons.Filled.ContentCopy, "复制文字") {
             context.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText("消息", msg.content))
             close()
+        }
+        if (model.canQuizAction(msg)) {
+            ActionRow(Icons.Filled.Edit, "简写这条回答") { model.quizAction(msg, "shorten"); close() }
+            ActionRow(Icons.Filled.Refresh, "重新回答原题") { model.quizAction(msg, "regenerate"); close() }
         }
         if (msg.filePath.isNotBlank()) ActionRow(Icons.Filled.Download, "预览或保存附件") { close(); media(msg) }
         if (allowed) ActionRow(Icons.AutoMirrored.Filled.Undo, "撤回消息", "2 分钟内", danger = true) {

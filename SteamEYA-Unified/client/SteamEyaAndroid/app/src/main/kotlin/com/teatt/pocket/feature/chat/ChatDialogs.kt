@@ -141,7 +141,7 @@ internal fun ContactDialog(model: ChatModel, person: Person, close: () -> Unit, 
 }
 
 @Composable
-internal fun MemberDialog(model: ChatModel, mention: Boolean, close: () -> Unit, pick: (Person?) -> Unit) {
+internal fun MemberDialog(model: ChatModel, mention: Boolean, close: () -> Unit, title: String? = null, pick: (Person?) -> Unit) {
     var query by remember { mutableStateOf("") }
     val directory = model.directory
     val filtered = remember(directory, query) {
@@ -149,7 +149,7 @@ internal fun MemberDialog(model: ChatModel, mention: Boolean, close: () -> Unit,
             .sortedWith(compareByDescending<Person> { it.online }.thenBy { directory.name(it.id) })
     }
     FullDialog(close) {
-        Header(if (mention) "选择要提醒的人" else "大厅成员（${filtered.size}）", close)
+        Header(title ?: if (mention) "选择要提醒的人" else "大厅成员（${filtered.size}）", close)
         OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth().padding(12.dp),
             singleLine = true, placeholder = { Text("搜索备注、昵称或账号") }, shape = RoundedCornerShape(18.dp),
             leadingIcon = { Icon(Icons.Filled.Search, null) })

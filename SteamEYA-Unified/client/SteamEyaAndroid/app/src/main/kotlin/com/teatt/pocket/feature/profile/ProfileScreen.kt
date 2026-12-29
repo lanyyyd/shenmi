@@ -111,6 +111,8 @@ fun ProfileScreen(
     var gachaEnabled by remember { mutableStateOf(CloudGachaHistory.isEnabled(context)) }
     var gachaHistory by remember { mutableStateOf(CloudGachaHistory.list(context)) }
     var confirmClearCookies by remember { mutableStateOf(false) }
+    var loggingOut by remember { mutableStateOf(false) }
+    var passwordBusy by remember { mutableStateOf(false) }
 
     // 上号是独立 Activity，回到「我的」时重新读一次本地历史
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -147,8 +149,8 @@ fun ProfileScreen(
                     mime.contains("gif") -> "gif"
                     else -> "jpg"
                 }
-                val path = ProfileApi.uploadAvatar(Session.token(), bytes, "avatar.$ext", mime)
-                Session.updateAvatar(path)
+                val path = ProfileApi.uploadAvatar(state.token, bytes, "avatar.$ext", mime)
+                Session.updateAvatar(path, state.token)
                 message = "头像已更新"
             } catch (e: Exception) {
                 message = e.message ?: "头像上传失败"
@@ -236,6 +238,12 @@ fun ProfileScreen(
                             fontSize = 19.sp,
                             fontWeight = FontWeight.Bold
                         )
+                        if (state.title.isNotBlank()) {
+                            val titleColor = parseHex(state.titleColor)?.let { Color(it or 0xff000000.toInt()) }
+                                ?: MaterialTheme.colorScheme.primary
+                            Text(state.title, fontSize = 12.sp, maxLines = 1, color = titleColor,
+                                fontWeight = FontWeight.SemiBold, overflow = TextOverflow.Ellipsis)
+                        }
                         Spacer(Modifier.height(4.dp))
                         Text(
                             "Lv.${state.level} · @${state.username}",
@@ -292,12 +300,19 @@ fun ProfileScreen(
                     SettingRow(
                         Icons.Filled.Logout,
                         "退出登录",
-                        "",
+                        if (loggingOut) "退出中…" else "",
                         danger = true
                     ) {
-                        scope.launch {
-                            Session.clear()
-                            onLoggedOut()
+                        if (!loggingOut && !passwordBusy) {
+                            loggingOut = true
+                            scope.launch {
+                                try {
+                                    Session.clear(state.token)
+                                    onLoggedOut()
+                                } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                                catch (_: Exception) { message = "本机登录信息清除失败，请重试。" }
+                                finally { loggingOut = false }
+                            }
                         }
                     }
                 }
@@ -423,8 +438,8 @@ fun ProfileScreen(
                 dialog = null
                 scope.launch {
                     try {
-                        val saved = ProfileApi.updateNickname(Session.token(), nick)
-                        Session.updateNickname(saved)
+                        val saved = ProfileApi.updateNickname(state.token, nick)
+                        Session.updateNickname(saved, state.token)
                         message = "昵称已更新"
                     } catch (e: ApiException) {
                         message = e.message
@@ -434,15 +449,24 @@ fun ProfileScreen(
         )
 
         ProfileDialog.Password -> PasswordDialog(
-            onDismiss = { dialog = null },
+            busy = passwordBusy,
+            onDismiss = { if (!passwordBusy) dialog = null },
             onConfirm = { old, new ->
-                dialog = null
-                scope.launch {
-                    try {
-                        ProfileApi.changePassword(Session.token(), old, new)
-                        message = "密码已修改。聊天页会需要重新加载一次登录态。"
-                    } catch (e: ApiException) {
-                        message = e.message
+                if (!passwordBusy) {
+                    passwordBusy = true
+                    scope.launch {
+                        var changed = false
+                        try {
+                            ProfileApi.changePassword(state.token, old, new)
+                            changed = true
+                            Session.clear(state.token)
+                            Toast.makeText(context, "密码已修改，请使用新密码重新登录", Toast.LENGTH_LONG).show()
+                            onLoggedOut()
+                            dialog = null
+                        } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                        catch (e: Exception) {
+                            message = if (changed) "密码已修改，但清除本机登录信息失败。请退出重试。" else e.message ?: "修改密码失败"
+                        } finally { passwordBusy = false }
                     }
                 }
             }
@@ -585,6 +609,7 @@ private fun NicknameDialog(
 
 @Composable
 private fun PasswordDialog(
+    busy: Boolean,
     onDismiss: () -> Unit,
     onConfirm: (String, String) -> Unit
 ) {
@@ -619,8 +644,8 @@ private fun PasswordDialog(
         confirmButton = {
             TextButton(
                 onClick = { onConfirm(old, fresh) },
-                enabled = old.isNotEmpty() && fresh.length >= 6
-            ) { Text("确认修改") }
+                enabled = !busy && old.isNotEmpty() && fresh.codePointCount(0, fresh.length) >= 6
+            ) { Text(if (busy) "修改中…" else "确认修改") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } }
     )

@@ -41,11 +41,11 @@ internal fun AppearanceScreen(colorOnly: Boolean, close: () -> Unit) {
     val save = LocalApply.current
     var page by rememberSaveable { mutableIntStateOf(if (colorOnly) 2 else 0) }
     var reset by remember { mutableStateOf(false) }
-    fun back() { if (colorOnly || page == 0) close() else page-- }
+    fun back() { if (colorOnly || page == 0) close() else if (page == 3) page = 1 else page-- }
     BackHandler { back() }
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
         Column(Modifier.fillMaxSize().safeDrawingPadding().imePadding()) {
-            Header(listOf("设置", "外观与动效", "主题颜色")[page], ::back) {
+            Header(listOf("设置", "外观与动效", "主题颜色", "账户壁纸与外观")[page], ::back) {
                 if (page == 1) TextButton(onClick = { reset = true }) { Text("重置") }
             }
             AnimatedContent(page, transitionSpec = {
@@ -61,6 +61,7 @@ internal fun AppearanceScreen(colorOnly: Boolean, close: () -> Unit) {
                         }
                         1 -> {
                             Group {
+                                ActionRow(Icons.Filled.Wallpaper, "账户壁纸与外观", "本机壁纸 · 按需跨设备同步") { page = 3 }
                                 ActionRow(Icons.Filled.Palette, "主题颜色", swatches[v.rgb] ?: hex(v.rgb)) { page = 2 }
                                 Choice("显示模式", listOf("跟随系统", "浅色", "深色"), v.night) { save(v.copy(night = it)) }
                             }
@@ -85,6 +86,7 @@ internal fun AppearanceScreen(colorOnly: Boolean, close: () -> Unit) {
                                 Note("简化过渡，关闭底栏玻璃折射，优先使用 60 Hz。")
                             }
                         }
+                        3 -> com.teatt.pocket.feature.profile.appearance.AccountAppearancePanel()
                         else -> ColorEditor(v) { save(v.copy(rgb = it)); back() }
                     }
                 }
@@ -93,7 +95,7 @@ internal fun AppearanceScreen(colorOnly: Boolean, close: () -> Unit) {
     }
     if (reset) AlertDialog(onDismissRequest = { reset = false }, title = { Text("恢复默认外观与动效？") },
         text = { Text("将恢复默认粉色、跟随系统的明暗模式、标准动效和自动刷新率。") },
-        confirmButton = { TextButton(onClick = { save(Appearance()); reset = false }) { Text("恢复默认") } },
+        confirmButton = { TextButton(onClick = { save(Appearance().copy(wallFile = v.wallFile, wallVisible = v.wallVisible, wallAlpha = v.wallAlpha, wallSourceSha = v.wallSourceSha)); reset = false }) { Text("恢复默认") } },
         dismissButton = { TextButton(onClick = { reset = false }) { Text("取消") } })
 }
 

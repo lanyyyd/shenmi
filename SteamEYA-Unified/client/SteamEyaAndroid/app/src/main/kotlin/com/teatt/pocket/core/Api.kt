@@ -1,16 +1,25 @@
 package com.teatt.pocket.core
 
+import com.teatt.pocket.BuildConfig
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import okio.BufferedSink
+import kotlin.coroutines.resumeWithException
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 
@@ -23,7 +32,19 @@ class ApiException(val code: Int, override val message: String) : Exception(mess
  */
 object Api {
 
-    const val BASE = "https://chat.teatt.top"
+    private const val PRODUCTION_BASE = "https://chat.teatt.top"
+    @Volatile private var debugBase: String? = null
+    val BASE: String get() = debugBase ?: PRODUCTION_BASE
+
+    /** Only debuggable builds may override with a loopback/emulator host; never in release. */
+    fun useLocalGatewayForTests(url: String?) {
+        check(BuildConfig.DEBUG) { "仅调试版本支持本地网关" }
+        debugBase = url?.toHttpUrl()?.also {
+            require(it.host in setOf("127.0.0.1", "localhost", "::1", "10.0.2.2") &&
+                it.username.isEmpty() && it.password.isEmpty() && it.encodedPath == "/" &&
+                it.query == null && it.fragment == null) { "仅支持本地测试网关" }
+        }?.toString()?.trimEnd('/')
+    }
 
     private val json = Json {
         ignoreUnknownKeys = true
@@ -37,6 +58,10 @@ object Api {
         .writeTimeout(30, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
         .build()
+
+    // Non-idempotent requests must not be transparently replayed after a disconnect or redirect.
+    private val mutationClient = client.newBuilder().retryOnConnectionFailure(false)
+        .followRedirects(false).followSslRedirects(false).build()
 
     val http: OkHttpClient get() = client
     val format: Json get() = json
@@ -56,7 +81,7 @@ object Api {
     }
 
     suspend fun delete(path: String, query: Map<String, String> = emptyMap(), token: String? = null): String {
-        val builder = Request.Builder().url(buildUrl(path, query)).delete()
+        val builder = Request.Builder().url(buildUrl(path, query)).delete(oneShot(ByteArray(0).toRequestBody(null)))
         token?.let { builder.header("Authorization", "Bearer $it") }
         return execute(builder.build())
     }
@@ -64,7 +89,7 @@ object Api {
     suspend fun postJson(path: String, body: String, token: String? = null): String {
         val builder = Request.Builder()
             .url(buildUrl(path, emptyMap()))
-            .post(body.toRequestBody(JSON))
+            .post(oneShot(body.toRequestBody(JSON)))
         token?.let { builder.header("Authorization", "Bearer $it") }
         return execute(builder.build())
     }
@@ -72,7 +97,7 @@ object Api {
     suspend fun putJson(path: String, body: String, token: String? = null): String {
         val builder = Request.Builder()
             .url(buildUrl(path, emptyMap()))
-            .put(body.toRequestBody(JSON))
+            .put(oneShot(body.toRequestBody(JSON)))
         token?.let { builder.header("Authorization", "Bearer $it") }
         return execute(builder.build())
     }
@@ -80,7 +105,7 @@ object Api {
     suspend fun postForm(path: String, parts: Map<String, String>, token: String? = null): String {
         val form = MultipartBody.Builder().setType(MultipartBody.FORM)
         parts.forEach { (k, v) -> form.addFormDataPart(k, v) }
-        val builder = Request.Builder().url(buildUrl(path, emptyMap())).post(form.build())
+        val builder = Request.Builder().url(buildUrl(path, emptyMap())).post(oneShot(form.build()))
         token?.let { builder.header("Authorization", "Bearer $it") }
         return execute(builder.build())
     }
@@ -97,7 +122,7 @@ object Api {
         val form = MultipartBody.Builder().setType(MultipartBody.FORM)
         extra.forEach { (k, v) -> form.addFormDataPart(k, v) }
         form.addFormDataPart(field, fileName, bytes.toRequestBody(mediaType.toMediaType()))
-        val builder = Request.Builder().url(buildUrl(path, emptyMap())).post(form.build())
+        val builder = Request.Builder().url(buildUrl(path, emptyMap())).post(oneShot(form.build()))
         token?.let { builder.header("Authorization", "Bearer $it") }
         return execute(builder.build())
     }
@@ -108,35 +133,39 @@ object Api {
         return url(path) + (if (path.contains('?')) "&" else "?") + qs
     }
 
-    private suspend fun execute(request: Request): String = kotlinx.coroutines.withContext(
-        kotlinx.coroutines.Dispatchers.IO
-    ) {
-        val response = try {
-            client.newCall(request).execute()
-        } catch (e: IOException) {
-            throw ApiException(-1, "网络连接失败，请检查网络后重试")
-        }
+    private fun oneShot(body: RequestBody) = object : RequestBody() {
+        override fun contentType() = body.contentType()
+        override fun contentLength() = body.contentLength()
+        override fun isOneShot() = true
+        override fun writeTo(sink: BufferedSink) = body.writeTo(sink)
+    }
 
-        response.use { resp ->
-            val body = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) {
-                throw ApiException(resp.code, errorMessage(body) ?: "请求失败（HTTP ${resp.code}）")
-            }
-            if (body.isBlank()) return@use "{}"
-
-            // 业务层失败：{"ok":false,"error":"..."}。注意不能用 runCatching——
-            // 它会把下面主动抛的 ApiException 一起吞掉，导致上层拿不到错误原因。
-            val obj = try {
-                json.parseToJsonElement(body).jsonObject
-            } catch (_: Exception) {
-                null
-            }
-            if (obj != null && obj["ok"]?.jsonPrimitive?.content == "false") {
-                throw ApiException(200, obj["error"]?.jsonPrimitive?.content ?: "操作失败")
+    private suspend fun execute(request: Request): String = suspendCancellableCoroutine { continuation ->
+        val call = (if (request.method == "GET") client else mutationClient).newCall(request)
+        continuation.invokeOnCancellation { call.cancel() }
+        call.enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                continuation.resumeWithException(ApiException(-1, "网络连接失败，请检查网络后重试"))
             }
 
-            body
-        }
+            override fun onResponse(call: Call, response: Response) {
+                val result = runCatching {
+                    response.use { resp ->
+                        val body = resp.body.string()
+                        if (!resp.isSuccessful) {
+                            throw ApiException(resp.code, errorMessage(body) ?: "请求失败（HTTP ${resp.code}）")
+                        }
+                        if (body.isBlank()) return@use "{}"
+                        val obj = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull()
+                        if (obj?.get("ok")?.jsonPrimitive?.content == "false") {
+                            throw ApiException(200, obj["error"]?.jsonPrimitive?.content ?: "操作失败")
+                        }
+                        body
+                    }
+                }
+                continuation.resumeWith(result)
+            }
+        })
     }
 
     /** 兼容两种错误体：FastAPI 的 {"detail":"..."} 与聊天模块的 {"ok":false,"error":"..."}。 */
@@ -166,7 +195,9 @@ data class UserDto(
     val email: String = "",
     val level: Int = 0,
     val exp: Long = 0,
-    @SerialName("isAdmin") val isAdmin: Boolean = false
+    @SerialName("isAdmin") val isAdmin: Boolean = false,
+    val title: String = "",
+    val titleColor: String = ""
 )
 
 @Serializable

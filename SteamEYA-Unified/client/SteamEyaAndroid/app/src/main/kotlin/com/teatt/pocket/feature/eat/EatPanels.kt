@@ -16,6 +16,7 @@ import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -100,6 +101,7 @@ import com.teatt.pocket.data.EatUser
 import com.teatt.pocket.ui.BrandPink
 import com.teatt.pocket.ui.LocalBarInset
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -108,282 +110,10 @@ import java.io.File
 import java.io.FileOutputStream
 import java.util.Locale
 
-// ---------------------------------------------------------------- 转盘
-
-private val WHEEL_COLORS = listOf(
-    Color(0xFFFFB020), Color(0xFFFF8A00), Color(0xFFFFC53D),
-    Color(0xFFFFD97A), Color(0xFFFF9E2C), Color(0xFFFFB84D)
-)
-
-@Composable
-fun WheelPage(token: String, topInset: Dp, refreshTick: Int, onToast: (String) -> Unit) {
-    var dishes by remember { mutableStateOf<List<EatDish>>(emptyList()) }
-    var state by remember { mutableStateOf<EatTaskState?>(null) }
-    var loading by remember { mutableStateOf(true) }
-    var spinning by remember { mutableStateOf(false) }
-    var message by remember { mutableStateOf<String?>(null) }
-    val angle = remember { Animatable(0f) }
-    val measurer = rememberTextMeasurer()
-    val scope = rememberCoroutineScope()
-    val context = LocalContext.current
-    val bottomInset = LocalBarInset.current + 20.dp
-
-    suspend fun load() {
-        loading = true
-        runCatching { dishes = EatApi.dishes(token) }
-        runCatching { state = EatApi.task(token) }
-        loading = false
-    }
-
-    LaunchedEffect(token, refreshTick) { load() }
-
-    val task = state?.task
-
-    val motion = LocalMotion.current
-    val tick = tapFeedback()
-    suspend fun doSpin() {
-        if (spinning) return
-        val n = dishes.size
-        if (n == 0) {
-            message = "还没有菜品可以抽，先去「我的」加一道吧"
-            return
-        }
-        spinning = true
-        val result = runCatching { EatApi.spin(token) }.getOrNull()
-        val picked = result?.task
-        if (result == null || picked == null) {
-            spinning = false
-            message = "抽不出来，稍后再试"
-            return
-        }
-        // 结果先扣在手里：等转盘停稳再落到 state，否则还没转完答案就蹦出来了
-        var idx = dishes.indexOfFirst { it.id == picked.dishId }
-        if (idx < 0) idx = 0
-        val sweep = 360f / n
-        val base = -(idx * sweep + sweep / 2f)
-        val current = angle.value
-        val currentMod = ((current % 360f) + 360f) % 360f
-        val delta = ((base - currentMod) % 360f + 360f) % 360f + 360f * 5
-        tick()
-        angle.animateTo(
-            targetValue = current + delta,
-            animationSpec = tween(if (motion.full) 2850 else 0, easing = CubicBezierEasing(0.16f, 0.9f, 0.18f, 1f))
-        )
-        state = result
-        // 自己抽出来的任务记为已读，避免下次启动重复弹任务提醒
-        EatTaskSeen.markSeen(context, picked.id)
-        spinning = false
-    }
-
-    Column(
-        Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(start = 20.dp, end = 20.dp, top = topInset + 6.dp, bottom = bottomInset)
-    ) {
-        Text(
-            "全局大转盘",
-            fontSize = 12.sp,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(bottom = 8.dp)
-        )
-
-        if (loading && dishes.isEmpty()) {
-            Box(Modifier.fillMaxWidth().height(240.dp), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator(color = BrandPink, strokeWidth = 2.dp)
-            }
-        } else if (dishes.isEmpty()) {
-            Box(Modifier.fillMaxWidth().height(240.dp), contentAlignment = Alignment.Center) {
-                Text("还没有菜品，先去「我的」页添加吧～", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-        } else {
-            BoxWithWheel(
-                dishes = dishes,
-                angle = angle.value,
-                measurer = measurer,
-                modifier = Modifier.fillMaxWidth().aspectRatio(1f)
-            )
-        }
-
-        Spacer(Modifier.height(12.dp))
-
-        // 当前结果
-        Surface(shape = RoundedCornerShape(18.dp), color = MaterialTheme.colorScheme.surface, modifier = Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(14.dp)) {
-                if (spinning) {
-                    Text("转盘转动中…", fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        "停稳后揭晓今天吃什么",
-                        fontSize = 11.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                } else if (task == null) {
-                    Text("今天还没抽出结果，点下面「抽」试试", fontSize = 13.sp)
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        "抽出来的结果全站共享，大家看到的是同一道菜",
-                        fontSize = 11.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                } else {
-                    Row(Modifier.arrive(task.id, 290, 13f, .1f), verticalAlignment = Alignment.CenterVertically) {
-                        EatCover(
-                            url = task.dishImage,
-                            modifier = Modifier.size(56.dp).clip(RoundedCornerShape(12.dp))
-                        )
-                        Spacer(Modifier.width(10.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text(task.dishName.ifBlank { "这份神秘料理" }, fontSize = 16.sp, fontWeight = FontWeight.Bold)
-                            Spacer(Modifier.height(2.dp))
-                            Text(
-                                "${task.storeName} · ${priceText(task.price)}",
-                                fontSize = 11.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                        Text(
-                            if (task.global) "🌍 共享" else "🙋 仅你",
-                            fontSize = 10.sp,
-                            color = BrandPink
-                        )
-                    }
-                }
-            }
-        }
-
-        Spacer(Modifier.height(12.dp))
-
-        PrimaryButton(text = if (spinning) "转动中…" else "🎯 抽！", enabled = !spinning && dishes.isNotEmpty()) {
-            scope.launch { doSpin() }
-        }
-
-        // 抽完（有结果且不在转动中）在「抽」下方补一个确认按钮，和网页端一致
-        if (task != null && !spinning) {
-            Spacer(Modifier.height(10.dp))
-            PrimaryButton("🍽️ 就吃这个了！") {
-                onToast("已生成任务，快去吃吧！")
-            }
-        }
-
-        Spacer(Modifier.height(10.dp))
-
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .height(46.dp)
-                .clip(RoundedCornerShape(15.dp))
-                .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = .5f))
-                .clickable(enabled = !spinning) {
-                    scope.launch {
-                        runCatching { EatApi.eatOther(token); load() }
-                            .onFailure { message = it.message }
-                    }
-                },
-            horizontalArrangement = Arrangement.Center,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text("🍽️ 我要吃别的", fontSize = 14.sp, color = BrandPink, fontWeight = FontWeight.Medium)
-        }
-
-        Spacer(Modifier.height(10.dp))
-        Text(
-            "「我要吃别的」只会重置你自己的结果，之后抽取只对你生效，不影响别人看到的那道菜。",
-            fontSize = 11.sp,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-    }
-
-    message?.let {
-        AlertDialog(
-            onDismissRequest = { message = null },
-            title = { Text("提示") },
-            text = { Text(it) },
-            confirmButton = { TextButton(onClick = { message = null }) { Text("好") } }
-        )
-    }
-}
-
-/** 画布转盘：扇区用菜品名，指针在正上方，中心是「抽」。 */
-@Composable
-private fun BoxWithWheel(
-    dishes: List<EatDish>,
-    angle: Float,
-    measurer: androidx.compose.ui.text.TextMeasurer,
-    modifier: Modifier = Modifier
-) {
-    val labelStyle = TextStyle(fontSize = 10.sp, color = Color.White, fontWeight = FontWeight.SemiBold)
-    val centerStyle = TextStyle(fontSize = 20.sp, color = Color(0xFFE06A00), fontWeight = FontWeight.Bold)
-
-    Canvas(modifier) {
-        val center = Offset(size.width / 2f, size.height / 2f)
-        val radius = size.minDimension / 2f - 6.dp.toPx()
-        val n = dishes.size
-        val sweep = 360f / n
-
-        rotate(angle, center) {
-            dishes.forEachIndexed { i, dish ->
-                drawArc(
-                    color = WHEEL_COLORS[i % WHEEL_COLORS.size],
-                    startAngle = i * sweep - 90f,
-                    sweepAngle = sweep,
-                    useCenter = true,
-                    topLeft = Offset(center.x - radius, center.y - radius),
-                    size = Size(radius * 2, radius * 2)
-                )
-                drawArc(
-                    color = Color.White,
-                    startAngle = i * sweep - 90f,
-                    sweepAngle = sweep,
-                    useCenter = true,
-                    topLeft = Offset(center.x - radius, center.y - radius),
-                    size = Size(radius * 2, radius * 2),
-                    style = Stroke(width = 2.dp.toPx())
-                )
-            }
-
-            dishes.forEachIndexed { i, dish ->
-                val mid = i * sweep - 90f + sweep / 2f
-                rotate(mid, center) {
-                    val raw = if (dish.name.length > 6) dish.name.take(6) + "…" else dish.name
-                    val layout = measurer.measure(raw, labelStyle)
-                    drawText(
-                        textLayoutResult = layout,
-                        topLeft = Offset(
-                            center.x + radius - 22.dp.toPx() - layout.size.width,
-                            center.y - layout.size.height / 2f
-                        )
-                    )
-                }
-            }
-        }
-
-        // 中心按钮
-        drawCircle(Color.White, radius = radius * 0.26f, center = center)
-        drawCircle(Color(0xFFFF8A00), radius = radius * 0.26f, center = center, style = Stroke(width = 5.dp.toPx()))
-        val label = measurer.measure("抽", centerStyle)
-        drawText(
-            textLayoutResult = label,
-            topLeft = Offset(center.x - label.size.width / 2f, center.y - label.size.height / 2f)
-        )
-
-        // 顶部指针
-        val pointer = Path().apply {
-            moveTo(center.x - 11.dp.toPx(), center.y - radius - 2.dp.toPx())
-            lineTo(center.x + 11.dp.toPx(), center.y - radius - 2.dp.toPx())
-            lineTo(center.x, center.y - radius + 20.dp.toPx())
-            close()
-        }
-        drawPath(pointer, Color(0xFFE53935))
-    }
-}
-
 // ---------------------------------------------------------------- 评价流
 
 @Composable
-fun FeedPage(token: String, topInset: Dp, refreshTick: Int) {
+fun FeedPage(token: String, topInset: Dp, refreshTick: Int, isAdmin:Boolean=false) {
     var reviews by remember { mutableStateOf<List<EatReview>>(emptyList()) }
     var loading by remember { mutableStateOf(true) }
     var hasMore by remember { mutableStateOf(false) }
@@ -398,19 +128,22 @@ fun FeedPage(token: String, topInset: Dp, refreshTick: Int) {
     val bottomInset = LocalBarInset.current + 20.dp
     val myId = Session.state.value.userId
 
+    var generation by remember { mutableStateOf(0) }
     suspend fun load(reset: Boolean) {
-        if (reset) {
-            loading = true
-            offset = 0
-        }
-        runCatching { EatApi.reviews(token, limit = 20, offset = offset) }
-            .onSuccess { dto ->
-                reviews = if (reset) dto.reviews else reviews + dto.reviews
-                offset = offset + dto.reviews.size
-                hasMore = dto.hasMore
-            }
-            .onFailure { message = it.message ?: "加载失败" }
-        loading = false
+        if(!reset && loading) return
+        if(reset) generation++
+        val gen=generation
+        loading=true
+        val start=if(reset) 0 else offset
+        try {
+            val dto=EatApi.reviews(token,limit=20,offset=start)
+            if(gen!=generation)return
+            reviews=(if(reset) dto.reviews else reviews+dto.reviews).distinctBy{it.id}
+            offset=start+dto.reviews.size
+            hasMore=dto.hasMore && dto.reviews.isNotEmpty()
+        } catch(e:CancellationException){throw e}
+        catch(e:Exception){if(gen==generation)message=e.message?:"加载失败"}
+        finally{if(gen==generation)loading=false}
     }
 
     LaunchedEffect(token, refreshTick) { load(true) }
@@ -435,7 +168,7 @@ fun FeedPage(token: String, topInset: Dp, refreshTick: Int) {
                     ReviewCard(
                         review = review,
                         canEdit = myId != 0 && review.user.id == myId,
-                        canDelete = myId != 0 && review.user.id == myId,
+                        canDelete = isAdmin || myId != 0 && review.user.id == myId,
                         onLike = {
                             scope.launch {
                                 runCatching { EatApi.like(token, review.id) }
@@ -457,7 +190,7 @@ fun FeedPage(token: String, topInset: Dp, refreshTick: Int) {
                 }
                 if (hasMore) {
                     item {
-                        TextButton(onClick = { scope.launch { load(false) } }, modifier = Modifier.fillMaxWidth()) {
+                        TextButton(enabled=!loading,onClick = { scope.launch { load(false) } }, modifier = Modifier.fillMaxWidth()) {
                             Text("加载更多", fontSize = 13.sp)
                         }
                     }
@@ -793,6 +526,7 @@ private suspend fun buildWallBitmap(urls: List<String>): Bitmap? {
 
 @Composable
 fun MinePage(
+    isAdmin:Boolean=false,
     token: String,
     stores: List<EatStore>,
     topInset: Dp,
@@ -817,18 +551,30 @@ fun MinePage(
     val myId = Session.state.value.userId
     val bottomInset = LocalBarInset.current + 20.dp
 
-    LaunchedEffect(token, period, refreshTick) {
-        loading = true
-        runCatching { taskState = EatApi.task(token) }
-        runCatching { summary = EatApi.summary(token, period) }
-        runCatching { wall = EatApi.wall(token) }
-        runCatching { reviews = EatApi.reviews(token, limit = 100).reviews }
-        loading = false
+    var nextOffset by remember { mutableStateOf(0) }
+    var more by remember {mutableStateOf(false)}
+    var pageBusy by remember {mutableStateOf(false)}
+    var pageError by remember {mutableStateOf("")}
+    var pageGen by remember {mutableStateOf(0)}
+    suspend fun loadMine(reset:Boolean){
+        if(reset){pageGen++;nextOffset=0;reviews=emptyList()} else if(pageBusy) return
+        val gen=pageGen;val offset=nextOffset; pageBusy=true;pageError=""
+        try{
+            val dto=EatApi.reviews(token,limit=40,offset=offset)
+            if(gen!=pageGen) return
+            val matching=dto.reviews.flatMap{listOf(it)+it.sames}.filter{it.user.id==myId||it.guests.any{u->u.id==myId}}
+            reviews=(reviews+matching).distinctBy{it.id}.sortedByDescending{it.id}
+            nextOffset=offset+dto.reviews.size;more=dto.hasMore && dto.reviews.isNotEmpty()
+        }catch(e:CancellationException){throw e}catch(e:Exception){if(gen==pageGen)pageError=e.message?:"读取评价失败"}
+        finally{if(gen==pageGen)pageBusy=false}
     }
-
-    val myReviews = reviews.filter { r ->
-        r.user.id == myId || r.guests.any { it.id == myId }
+    LaunchedEffect(token,refreshTick){loadMine(true)}
+    LaunchedEffect(token,period,refreshTick){
+        loading=true
+        try { taskState=EatApi.task(token);summary=EatApi.summary(token,period);wall=EatApi.wall(token) }
+        catch(e:CancellationException){throw e}catch(e:Exception){Toast.makeText(context,e.message?:"加载失败",Toast.LENGTH_SHORT).show()}finally{loading=false}
     }
+    val myReviews=reviews
 
     fun exportWall() {
         if (exporting) return
@@ -938,7 +684,7 @@ fun MinePage(
         if (myReviews.isEmpty()) {
             item {
                 Text(
-                    if (loading) "加载中…" else "还没有评价，快去抽一个任务吧～",
+                    if (pageBusy) "加载中…" else if(more) "本页暂无我的评价，可继续查看更早记录" else if(pageError.isNotBlank()) "暂时无法读取评价" else "暂无我的评价",
                     fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -946,12 +692,14 @@ fun MinePage(
         } else {
             items(myReviews, key = { "mine-${it.id}" }) { review ->
                 MineReviewCard(
-                    review = review,
+                    review = review, canEdit=review.user.id==myId, canDelete=isAdmin || review.user.id==myId,
                     onEdit = { editingReview = review },
                     onDelete = { deletingReview = review }
                 )
             }
         }
+
+        if(more || pageError.isNotBlank()) item { TextButton(onClick={scope.launch{loadMine(false)}},enabled=!pageBusy) { Text(if(pageError.isNotBlank()) "$pageError · 重试" else if(pageBusy)"加载中…" else "查看更多历史评价") } }
 
         item {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1082,7 +830,7 @@ fun MinePage(
 
 /** 「我的评价」里的一条记录，展示为主评或同评都算自己的消费。 */
 @Composable
-private fun MineReviewCard(review: EatReview, onEdit: () -> Unit, onDelete: () -> Unit) {
+private fun MineReviewCard(review: EatReview, canEdit:Boolean, canDelete:Boolean, onEdit: () -> Unit, onDelete: () -> Unit) {
     Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surface) {
         Row(Modifier.fillMaxWidth().padding(10.dp)) {
             EatCover(
@@ -1130,10 +878,10 @@ private fun MineReviewCard(review: EatReview, onEdit: () -> Unit, onDelete: () -
                 )
             }
             Column {
-                IconButton(onClick = onEdit) {
+                if(canEdit) IconButton(onClick = onEdit) {
                     Icon(Icons.Filled.Edit, "编辑评价", modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
-                IconButton(onClick = onDelete) {
+                if(canDelete) IconButton(onClick = onDelete) {
                     Icon(Icons.Filled.DeleteOutline, "删除评价", modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.error)
                 }
             }
@@ -1274,70 +1022,11 @@ fun TaskNoticeDialog(task: EatTask, onReview: () -> Unit, onDismiss: () -> Unit)
     )
 }
 
-/** 店铺「就吃这家了！」后的确认弹窗，对应网页端 showConfirmTask。 */
-@Composable
-fun TaskConfirmDialog(task: EatTask, onConfirm: () -> Unit, onDismiss: () -> Unit) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("🍽️ 就决定是你了", fontWeight = FontWeight.Bold) },
-        text = {
-            Column {
-                Text(
-                    "帮你从这家店挑了一个～",
-                    fontSize = 12.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Spacer(Modifier.height(12.dp))
-                Column(
-                    Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = .45f))
-                        .padding(14.dp)
-                ) {
-                    Text(
-                        task.dishName.ifBlank { "这份神秘料理" },
-                        fontSize = 18.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        "🍽️ ${task.storeName.ifBlank { "—" }}",
-                        fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Text(
-                        "📍 ${task.location.ifBlank { "—" }}",
-                        fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Text(
-                        "价格 ${priceText(task.price)}",
-                        fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Text(
-                        "⭐ ${taskRatingText(task.rating)}",
-                        fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = onConfirm) { Text("就吃这个了！", color = BrandPink, fontWeight = FontWeight.Bold) }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("再想想") }
-        }
-    )
-}
-
 @Composable
 fun DishDetailDialog(
     dish: EatDish,
     token: String,
-    busy: Boolean = false,
+    busy: Boolean = false, canManage:Boolean=false, onEdit:()->Unit={}, onDelete:()->Unit={},
     onDismiss: () -> Unit,
     onImageUpdated: (String) -> Unit,
     onChoose: () -> Unit
@@ -1364,11 +1053,12 @@ fun DishDetailDialog(
                     fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                TextButton(onClick = { aiOpen = true }, contentPadding = PaddingValues(0.dp)) {
+                if(canManage) TextButton(onClick = { aiOpen = true }, contentPadding = PaddingValues(0.dp)) {
                     Text("🎨 AI 重绘配图", fontSize = 12.sp, color = BrandPink)
                 }
                 Spacer(Modifier.height(14.dp))
-                PrimaryButton(if (busy) "提交中…" else "🍽️ 就吃这个了！", enabled = !busy, onClick = onChoose)
+                if(canManage) Row { TextButton(onClick=onEdit){Text("编辑菜品")};TextButton(onClick=onDelete){Text("删除菜品",color=MaterialTheme.colorScheme.error)} }
+                PrimaryButton(if (busy) "挑选中…" else "🍽️ 选这道菜", enabled = !busy, onClick = onChoose)
                 Spacer(Modifier.height(8.dp))
                 TextButton(onClick = onDismiss, modifier = Modifier.fillMaxWidth()) { Text("关闭") }
             }
@@ -1501,17 +1191,18 @@ fun AiRegenDialog(
 }
 
 @Composable
-fun AddStoreDialog(token: String, onDismiss: () -> Unit, onDone: () -> Unit) {
-    var name by remember { mutableStateOf("") }
-    var location by remember { mutableStateOf("") }
-    var image by remember { mutableStateOf("") }
+fun AddStoreDialog(token: String, onDismiss: () -> Unit, onDone: () -> Unit, editing:EatStore?=null) {
+    var name by remember { mutableStateOf(editing?.name.orEmpty()) }
+    var location by remember { mutableStateOf(editing?.location.orEmpty()) }
+    var image by remember { mutableStateOf(editing?.image.orEmpty()) }
+    var uploading by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
 
     AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("添加店铺") },
+        onDismissRequest = {if(!busy)onDismiss()},
+        title = { Text(if(editing!=null)"编辑店铺" else "添加店铺") },
         text = {
             Column(Modifier.heightIn(max = 380.dp).verticalScroll(rememberScrollState())) {
                 OutlinedTextField(
@@ -1534,7 +1225,7 @@ fun AddStoreDialog(token: String, onDismiss: () -> Unit, onDone: () -> Unit) {
                     token = token,
                     images = listOf(image).filter { it.isNotBlank() },
                     onPick = { image = it },
-                    maxCount = 1
+                    onUploading={uploading=it},onRemove={image=""},enabled=!busy,maxCount = 1
                 )
                 error?.let {
                     Spacer(Modifier.height(6.dp))
@@ -1544,11 +1235,11 @@ fun AddStoreDialog(token: String, onDismiss: () -> Unit, onDone: () -> Unit) {
         },
         confirmButton = {
             TextButton(
-                enabled = name.isNotBlank() && !busy,
+                enabled = name.isNotBlank() && !busy && !uploading,
                 onClick = {
                     busy = true
                     scope.launch {
-                        runCatching { EatApi.addStore(token, name.trim(), location.trim(), image) }
+                        runCatching { if(editing==null) EatApi.addStore(token, name.trim(), location.trim(), image) else EatApi.editStore(token,editing.id,name.trim(),location.trim(),image.takeIf{it!=editing.image}) }
                             .onSuccess { onDone() }
                             .onFailure { error = it.message ?: "保存失败" }
                         busy = false
@@ -1556,16 +1247,17 @@ fun AddStoreDialog(token: String, onDismiss: () -> Unit, onDone: () -> Unit) {
                 }
             ) { Text(if (busy) "保存中…" else "保存") }
         },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } }
+        dismissButton = { TextButton(enabled=!busy,onClick = onDismiss) { Text("取消") } }
     )
 }
 
 @Composable
-fun AddDishDialog(token: String, stores: List<EatStore>, onDismiss: () -> Unit, onDone: () -> Unit) {
-    var storeId by remember { mutableStateOf(stores.firstOrNull()?.id ?: 0) }
-    var name by remember { mutableStateOf("") }
-    var price by remember { mutableStateOf("") }
-    var image by remember { mutableStateOf("") }
+fun AddDishDialog(token: String, stores: List<EatStore>, onDismiss: () -> Unit, onDone: () -> Unit, editing:EatDish?=null) {
+    var storeId by remember { mutableStateOf(editing?.storeId ?: stores.firstOrNull()?.id ?: 0) }
+    var name by remember { mutableStateOf(editing?.name.orEmpty()) }
+    var price by remember { mutableStateOf(editing?.price?.toString().orEmpty()) }
+    var image by remember { mutableStateOf(editing?.image.orEmpty()) }
+    var uploading by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var picker by remember { mutableStateOf(false) }
@@ -1573,8 +1265,8 @@ fun AddDishDialog(token: String, stores: List<EatStore>, onDismiss: () -> Unit, 
     val current = stores.firstOrNull { it.id == storeId }
 
     AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("添加菜品") },
+        onDismissRequest = {if(!busy)onDismiss()},
+        title = { Text(if(editing!=null)"编辑菜品" else "添加菜品") },
         text = {
             Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState())) {
                 Row(
@@ -1616,7 +1308,7 @@ fun AddDishDialog(token: String, stores: List<EatStore>, onDismiss: () -> Unit, 
                     token = token,
                     images = listOf(image).filter { it.isNotBlank() },
                     onPick = { image = it },
-                    maxCount = 1
+                    onUploading={uploading=it},onRemove={image=""},enabled=!busy,maxCount = 1
                 )
                 error?.let {
                     Spacer(Modifier.height(6.dp))
@@ -1626,19 +1318,19 @@ fun AddDishDialog(token: String, stores: List<EatStore>, onDismiss: () -> Unit, 
         },
         confirmButton = {
             TextButton(
-                enabled = name.isNotBlank() && storeId != 0 && !busy,
+                enabled = name.isNotBlank() && storeId != 0 && !busy && !uploading && (price.isBlank() || price.toDoubleOrNull()?.let{it.isFinite() && it>=0}==true),
                 onClick = {
                     busy = true
                     scope.launch {
                         runCatching {
-                            EatApi.addDish(token, storeId, name.trim(), price.toDoubleOrNull() ?: 0.0, image)
+                            if(editing==null) EatApi.addDish(token, storeId, name.trim(), price.toDoubleOrNull() ?: 0.0, image) else EatApi.editDish(token,editing.id,storeId,name.trim(),price.toDoubleOrNull() ?: 0.0,image.takeIf{it!=editing.image})
                         }.onSuccess { onDone() }.onFailure { error = it.message ?: "保存失败" }
                         busy = false
                     }
                 }
             ) { Text(if (busy) "保存中…" else "保存") }
         },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } }
+        dismissButton = { TextButton(enabled=!busy,onClick = onDismiss) { Text("取消") } }
     )
 
     if (picker) {
@@ -1715,6 +1407,7 @@ fun ReviewEditor(
             if (isEmpty() && !editing?.image.isNullOrBlank()) add(editing!!.image)
         }
     }
+    var uploading by remember {mutableStateOf(false)}
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var pickStore by remember { mutableStateOf(false) }
@@ -1868,7 +1561,7 @@ fun ReviewEditor(
                     token = token,
                     images = images.toList(),
                     onPick = { url -> if (url.isNotBlank() && images.size < 9) images.add(url) },
-                    maxCount = 9
+                    onUploading={uploading=it},onRemove={images.remove(it)},enabled=!busy,maxCount = 9
                 )
                 if (images.isNotEmpty()) {
                     Spacer(Modifier.height(6.dp))
@@ -1883,11 +1576,12 @@ fun ReviewEditor(
                 Spacer(Modifier.height(16.dp))
                 PrimaryButton(
                     text = when {
+                        uploading -> "请先完成配图"
                         busy -> "提交中…"
                         isEdit -> "保存修改"
                         else -> "提交"
                     },
-                    enabled = (dishId != 0 || isEdit) && !busy
+                    enabled = (dishId != 0 || isEdit) && !busy && !uploading
                 ) {
                     busy = true
                     scope.launch {
@@ -1970,6 +1664,7 @@ private fun ImagePickerRow(
     token: String,
     images: List<String>,
     maxCount: Int,
+    onUploading:(Boolean)->Unit, onRemove:(String)->Unit,enabled:Boolean=true,
     onPick: (String) -> Unit
 ) {
     var uploading by remember { mutableStateOf(false) }
@@ -1977,19 +1672,21 @@ private fun ImagePickerRow(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    val picker = rememberLauncherForActivityResult(
-        ActivityResultContracts.PickMultipleVisualMedia(maxItems = maxCount.coerceAtLeast(2))
-    ) { uris ->
-        if (uris.isEmpty()) return@rememberLauncherForActivityResult
-        uploading = true
-        error = null
+    val waiting=remember(token){mutableStateListOf<android.net.Uri>()}
+    fun uploadPending() {
+        if(!enabled || uploading || waiting.isEmpty()) return
+        uploading=true;error=null;onUploading(true)
         scope.launch {
             try {
-                uris.take(maxCount).forEach { uri ->
+                while(waiting.isNotEmpty()){
+                    val uri=waiting.first()
                     val resolver = context.contentResolver
-                    val bytes = resolver.openInputStream(uri)?.use { it.readBytes() }
-                        ?: throw IllegalStateException("读取图片失败")
-                    if (bytes.size > 8 * 1024 * 1024) throw IllegalStateException("单张图片不能超过 8MB")
+                    val bytes = withContext(Dispatchers.IO) { resolver.openInputStream(uri)?.use { input ->
+                        val out=java.io.ByteArrayOutputStream(); val buf=ByteArray(32*1024)
+                        while(true){val n=input.read(buf);if(n<0)break
+                            require(out.size()+n<=8*1024*1024){"单张图片不能超过 8MB"};out.write(buf,0,n)
+                        };out.toByteArray()
+                    }?:throw IllegalStateException("读取图片失败") }
                     val mime = resolver.getType(uri) ?: "image/jpeg"
                     val ext = when {
                         mime.contains("png") -> "png"
@@ -1998,17 +1695,25 @@ private fun ImagePickerRow(
                         else -> "jpg"
                     }
                     onPick(EatApi.upload(token, bytes, "eat.$ext", mime))
+                    waiting.removeAt(0)
                 }
-            } catch (e: Exception) {
+            } catch(e:CancellationException){throw e} catch (e: Exception) {
                 error = e.message ?: "上传失败"
             } finally {
-                uploading = false
+                uploading = false;onUploading(waiting.isNotEmpty())
             }
         }
     }
+    val remaining=(maxCount-images.size).coerceAtLeast(0)
+    val pickerOne=rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()){uri ->
+        if(uri!=null && waiting.isEmpty() && enabled && remaining>0){waiting+=uri;uploadPending()}
+    }
+    val pickerMany=rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(maxItems=remaining.coerceAtLeast(2))){uris ->
+        if(uris.isNotEmpty() && waiting.isEmpty() && enabled){waiting.addAll(uris.take(remaining));uploadPending()}
+    }
 
     Column {
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.horizontalScroll(rememberScrollState()),horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
             images.take(maxCount).forEach { url ->
                 val real = EatApi.imageUrl(url)
                 Box(
@@ -2020,6 +1725,7 @@ private fun ImagePickerRow(
                     if (!real.isNullOrBlank()) {
                         AsyncImage(model = real, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
                     }
+                    IconButton(onClick={onRemove(url)},enabled=!uploading && enabled,modifier=Modifier.align(Alignment.TopEnd).size(24.dp).background(MaterialTheme.colorScheme.surface.copy(alpha=.85f),CircleShape)){Icon(Icons.Filled.Close,contentDescription="移除图片",modifier=Modifier.size(16.dp))}
                 }
             }
             if (images.size < maxCount) {
@@ -2028,8 +1734,9 @@ private fun ImagePickerRow(
                         .size(58.dp)
                         .clip(RoundedCornerShape(10.dp))
                         .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = .6f))
-                        .clickable(enabled = !uploading) {
-                            picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                        .clickable(enabled = !uploading && waiting.isEmpty() && enabled) {
+                            val request=PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                            if(remaining==1)pickerOne.launch(request) else pickerMany.launch(request)
                         },
                     contentAlignment = Alignment.Center
                 ) {
@@ -2043,7 +1750,10 @@ private fun ImagePickerRow(
         }
         error?.let {
             Spacer(Modifier.height(4.dp))
-            Text(it, fontSize = 11.sp, color = MaterialTheme.colorScheme.error)
+            Text("$it，尚有 ${waiting.size} 张未传，草稿已保留。", fontSize = 11.sp, color = MaterialTheme.colorScheme.error)
+            Row { TextButton(enabled=enabled && !uploading,onClick={uploadPending()}){Text("重试")}
+                TextButton(enabled=enabled && !uploading,onClick={waiting.clear();error=null;onUploading(false)}){Text("不传剩余图片")}
+            }
         }
     }
 }

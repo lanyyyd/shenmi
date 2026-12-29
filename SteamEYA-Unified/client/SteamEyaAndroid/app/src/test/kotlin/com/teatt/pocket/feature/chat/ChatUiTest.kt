@@ -2,6 +2,15 @@ package com.teatt.pocket.feature.chat
 
 import android.app.Application
 import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
+import coil3.ImageLoader
+import coil3.SingletonImageLoader
+import coil3.asImage
+import coil3.decode.DataSource
+import coil3.intercept.Interceptor
+import coil3.request.ErrorResult
+import coil3.request.SuccessResult
 import androidx.compose.animation.core.Animatable
 import com.teatt.pocket.feature.profile.AppearanceScreen
 import com.teatt.pocket.ui.motion.*
@@ -36,6 +45,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 
 /** Real Compose, SQLite, REST and WebSocket, entirely on a temporary loopback server. */
+@OptIn(coil3.annotation.DelicateCoilApi::class)
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class, qualifiers = "zh-rCN-w390dp-h844dp-xxhdpi")
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
@@ -46,8 +56,17 @@ class ChatUiTest {
     private val pointWrites = CopyOnWriteArrayList<String>()
     private val sent = CopyOnWriteArrayList<JsonObject>()
     private val id = AtomicInteger(7)
+    @Volatile private var dense = false
+    private val searches = CopyOnWriteArrayList<okhttp3.HttpUrl>()
+    private val aiWrites = CopyOnWriteArrayList<JsonObject>()
+    @Volatile private var quizEnabled = false
+    private fun aiSettings() = """{"ok":true,"model":"","globalPrompt":"","reasoningEffort":"",
+        "models":[{"id":"fixture-small"}],"efforts":[{"value":"","label":"默认"}],"context":{"tokens":20,"limit":100},
+        "effectiveModel":"fixture-small","quizEnabled":true,"quizMode":$quizEnabled}"""
     @Volatile private var channel: WebSocket? = null
     private lateinit var model: ChatModel
+    private lateinit var fixtureImages: ImageLoader
+    private val imageRequests = AtomicInteger()
     private val now = System.currentTimeMillis()
     private var dark by mutableStateOf(false)
     private var covered by mutableStateOf(false)
@@ -104,6 +123,25 @@ class ChatUiTest {
                 }
                 val body = when (request.url.encodedPath) {
                     "/ws" -> return MockResponse.Builder().webSocketUpgrade(ws).build()
+                    "/api/ai/config" -> """{"enabled":true,"userId":14,"quizEnabled":true}"""
+                    "/api/ai/private/settings" -> {
+                        if (request.method == "POST") {
+                            val body = request.body?.utf8().orEmpty().asObject()
+                            aiWrites.add(body)
+                            if ("quizMode" in body) quizEnabled = body.yes("quizMode")
+                        }
+                        aiSettings()
+                    }
+                    "/api/ai/quiz/action" -> {
+                        aiWrites.add(request.body?.utf8().orEmpty().asObject())
+                        """{"ok":true}"""
+                    }
+                    "/api/search" -> {
+                        val u = request.url
+                        searches.add(u)
+                        if (u.queryParameter("offset") == "1") """{"messages":[${history[1]}],"snapshot":31,"hasMore":false,"nextOffset":2}"""
+                        else """{"messages":[${history[0]}],"snapshot":31,"hasMore":true,"nextOffset":1}"""
+                    }
                     "/api/auth/me" -> """{"user":{"isAdmin":false}}"""
                     "/api/users" -> """{"users":[
                         {"id":11,"nickname":"小陈","level":8,"online":true},
@@ -114,13 +152,18 @@ class ChatUiTest {
                     ]}"""
                     "/api/contacts" -> """{"pinned":[14],"aiId":14,"notes":{}}"""
                     "/api/chat/conversations" -> """{"messages":[${history.last()},$privateMessage,$aiMessage],
-                        "maxId":7,"recallCursor":0,"unread":{"group":3,"pm:11:12":1},"mentionGroup":true}"""
+                        "maxId":7,"recallCursor":0,"unread":{"group":${if (dense) 30 else 3},"pm:11:12":1},"mentionGroup":true}"""
                     "/api/history" -> {
                         val room = request.url.queryParameter("room")
-                        val items = if (room == HALL) history else listOf(privateMessage)
+                        val items = when {
+                            room == HALL && dense -> (1..50).map { frame(it, 12, "历史消息 $it，测试窄屏消息区域") }
+                            room == HALL -> history
+                            room == "pm:11:14" -> listOf(aiMessage)
+                            else -> listOf(privateMessage)
+                        }
                         """{"messages":${JsonArray(items)},"hasMore":false}"""
                     }
-                    "/api/unread" -> if (reads.isEmpty()) """{"unread":{"group":3,"pm:11:12":1},"mentionGroup":true}"""
+                    "/api/unread" -> if (dense) """{"unread":{"group":30}}""" else if (reads.isEmpty()) """{"unread":{"group":3,"pm:11:12":1},"mentionGroup":true}"""
                         else """{"unread":{}}"""
                     "/api/read-state" -> """{"states":[]}"""
                     "/api/read" -> {
@@ -135,6 +178,25 @@ class ChatUiTest {
             }
         }
         server.start()
+        // The media navigation test exercises actual Compose shared transitions, not the
+        // Android image decoder. A synthetic in-memory image avoids an unrelated
+        // Robolectric-native decoder thread outliving its test sandbox (SIGABRT).
+        fixtureImages = ImageLoader.Builder(RuntimeEnvironment.getApplication())
+            .components {
+                add(object : Interceptor {
+                    override suspend fun intercept(chain: Interceptor.Chain): coil3.request.ImageResult {
+                        if (chain.request.data.toString() != server.url("/sample.png").toString())
+                            return ErrorResult(null, chain.request, IllegalArgumentException("Unexpected fixture image"))
+                        imageRequests.incrementAndGet()
+                        val image = object : ColorDrawable(Color.rgb(78, 112, 160)) {
+                            override fun getIntrinsicWidth() = 64
+                            override fun getIntrinsicHeight() = 64
+                        }.asImage()
+                        return SuccessResult(image, chain.request, DataSource.MEMORY)
+                    }
+                })
+            }.build()
+        SingletonImageLoader.setUnsafe(fixtureImages)
         val session = SessionState("local", 11, "chen", "小陈", level = 8)
         model = ChatModel(RuntimeEnvironment.getApplication(), session, ChatApi(session, server.url("/")))
         screen.setContent {
@@ -169,7 +231,10 @@ class ChatUiTest {
     }
 
     @After fun clean() {
-        screen.runOnIdle { model.close() }
+        screen.runOnIdle { model.leave(); model.close() }
+        screen.waitForIdle()
+        fixtureImages.shutdown()
+        SingletonImageLoader.reset()
         channel?.close(1000, null)
         server.close()
     }
@@ -271,6 +336,75 @@ class ChatUiTest {
         screen.onNodeWithText("木木").assertExists()
     }
 
+    @Test @Config(qualifiers = "zh-rCN-w320dp-h640dp-xhdpi")
+    fun unreadStripAndToolsReserveNonOverlappingSpaceAt320dp() {
+        dense = true
+        screen.runOnIdle { model.refresh() }
+        waitForUi(10_000) { model.unread.counts[HALL] == 30 }
+        screen.onNodeWithText("群聊大厅").performClick()
+        waitForUi(10_000) { model.timeline.size == 50 && !model.historyLoading }
+        screen.onNodeWithContentDescription("更多功能").performClick()
+        screen.waitForIdle()
+        val strip = screen.onNodeWithTag("unread-strip").fetchSemanticsNode().boundsInRoot
+        val area = screen.onNodeWithTag("message-viewport").fetchSemanticsNode().boundsInRoot
+        val tools = screen.onNodeWithContentDescription("更多功能").fetchSemanticsNode().boundsInRoot
+        assertTrue(strip.height > 0f && area.height > 0f)
+        assertTrue("未读条在消息上方", strip.bottom <= area.top + 1f)
+        assertTrue("附件工具在消息下方", area.bottom <= tools.top + 1f)
+        screen.onNodeWithText("红包").assertIsDisplayed()
+    }
+
+    @Test fun historySearchUsesServerSnapshotAndExactMember() {
+        screen.onNodeWithText("群聊大厅").performClick()
+        waitForUi(10_000) { model.timeline.size == 5 && !model.historyLoading }
+        screen.onNodeWithContentDescription("聊天详情").performClick()
+        screen.onNodeWithText("查找聊天记录").performClick()
+        screen.onNodeWithTag("history-keyword").performTextInput("今晚")
+        screen.onNodeWithText("图片和视频").performClick()
+        screen.onNodeWithContentDescription("筛选记录").performClick()
+        screen.onNodeWithText("选择发送者（按账号精确筛选）").performClick()
+        screen.onAllNodesWithText("小雨").onLast().performClick()
+        screen.onNodeWithText("完成").performClick()
+        waitForUi(10_000) { searches.any { it.queryParameter("sender_id") == "12" && it.queryParameter("type") == "media" && it.queryParameter("q") == "今晚" } }
+        waitForUi(10_000) { screen.onAllNodesWithText("查看更多").fetchSemanticsNodes().isNotEmpty() }
+        screen.onNodeWithText("查看更多").performClick()
+        waitForUi(10_000) { searches.any { it.queryParameter("sender_id") == "12" && it.queryParameter("snapshot") == "31" && it.queryParameter("offset") == "1" } }
+        screen.onNodeWithText("清除筛选").performClick()
+        screen.onNodeWithTag("history-keyword").assertTextContains("今晚")
+    }
+
+    @Test fun privateQuizSettingsAndIndependentRankedStreams() {
+        screen.onNodeWithText("小火人").performClick()
+        waitForUi(10_000) { model.room == "pm:11:14" && model.ai.data != null }
+        screen.onNodeWithContentDescription("聊天详情").performClick()
+        screen.onNodeWithText("AI 私聊设置").performClick()
+        screen.onNodeWithTag("quiz-toggle").performScrollTo().performClick()
+        screen.onNodeWithText("保存设置").performScrollTo().performClick()
+        waitForUi(10_000) { aiWrites.any { it.yes("quizMode") } && !model.ai.writing }
+        screen.onAllNodesWithContentDescription("返回").onLast().performClick()
+        val room = "pm:11:14"
+        for (n in 1..3) {
+            channel!!.send("""{"type":"ai_stream","phase":"start","room":"$room","fromId":14,"streamId":"s$n","createdAt":$now}""")
+            channel!!.send("""{"type":"ai_stream","phase":"delta","streamId":"s$n","text":"【匹配 $n/3】题库答案$n"}""")
+        }
+        waitForUi(10000) { (1..3).all { model.streams["s$it"]?.content?.contains("题库答案$it") == true } }
+        assertEquals(listOf("s1","s2","s3"), model.streams.keys.sortedBy { model.streamOrder[it] })
+        channel!!.send("""{"type":"ai_stream","phase":"compress","stage":"start","room":"$room","streamId":"s1"}""")
+        waitForUi(10000) { model.compressing["s1"] == room }
+        channel!!.send("""{"type":"ai_stream","phase":"compress","stage":"end","room":"$room","streamId":"s1"}""")
+        for (n in 1..3) {
+            val text = "题库答案$n · " + if (n == 2) "AI 校验失败" else "AI 答案$n"
+            val done = JsonObject(frame(n+20, 14, text, room) + mapOf("type" to JsonPrimitive("chat"),
+                "msgType" to JsonPrimitive("text"), "streamId" to JsonPrimitive("s$n")))
+            channel!!.send(done.toString()); channel!!.send(done.toString())
+        }
+        waitForUi(10000) { model.timeline.count { it.id in 21L..23L } == 3 && model.streams.isEmpty() }
+        assertTrue(model.compressing.isEmpty())
+        screen.onNode(hasText("题库答案3 · AI 答案3") and hasAnyAncestor(hasTestTag("message-viewport"))).performClick()
+        screen.onNodeWithText("简写这条回答").performClick()
+        waitForUi(10000) { aiWrites.any { it.str("action") == "shorten" && it.long("messageId") == 23L } }
+    }
+
     @Test fun configureMotionAndPreviewCustomColor() {
         screen.runOnIdle { appearance = true }
         screen.onNodeWithText("外观与动效").performClick()
@@ -332,7 +466,7 @@ class ChatUiTest {
             put("filePath",server.url("/sample.png").toString()); put("fileName","示例图.png")
         }
         channel!!.send(image.toString())
-        waitForUi(10_000) { model.timeline.any { it.id == 18L } }
+        waitForUi(10_000) { model.timeline.any { it.id == 18L } && imageRequests.get() >= 1 }
         screen.onNodeWithContentDescription("[图片]").performClick()
         screen.onNodeWithText("示例图.png").assertIsDisplayed()
         screen.onAllNodesWithContentDescription("返回").onLast().performClick()

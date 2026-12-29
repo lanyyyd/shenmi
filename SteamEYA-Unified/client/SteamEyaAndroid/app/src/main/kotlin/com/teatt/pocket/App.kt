@@ -10,6 +10,7 @@ import coil3.disk.DiskCache
 import coil3.gif.AnimatedImageDecoder
 import coil3.gif.GifDecoder
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
+import com.teatt.pocket.core.Api
 import com.teatt.pocket.core.CloudCredentialStore
 import com.teatt.pocket.core.Session
 import com.teatt.pocket.feature.wireguard.WgSession
@@ -22,6 +23,12 @@ class App : Application(), SingletonImageLoader.Factory {
     override fun onCreate() {
         super.onCreate()
         instance = this
+        if (BuildConfig.DEBUG) {
+            // Debug APK can target an actual temporary local server without modifying releases.
+            // For emulator tests: run-as com.teatt.pocket.debug sh -c 'echo http://10.0.2.2:PORT > files/local-gateway.txt'
+            runCatching { filesDir.resolve("local-gateway.txt").takeIf { it.isFile }?.readText()?.trim() }
+                .getOrNull()?.takeIf { it.isNotEmpty() }?.let { runCatching { Api.useLocalGatewayForTests(it) } }
+        }
         // 启动即恢复登录态：首帧就要判断进登录页还是主界面
         Session.init(this)
         // 云游戏静默续期用的本机账号密码（Keystore 加密存储）

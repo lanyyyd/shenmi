@@ -69,6 +69,10 @@ import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import com.kyant.backdrop.drawBackdrop
 import com.kyant.backdrop.effects.blur
 import com.kyant.backdrop.effects.vibrancy
+import com.teatt.pocket.core.Session
+import com.teatt.pocket.data.EatWheels
+import androidx.compose.material3.AlertDialog
+import androidx.compose.runtime.key
 import com.teatt.pocket.data.EatApi
 import com.teatt.pocket.data.EatDish
 import com.teatt.pocket.data.EatStore
@@ -94,8 +98,13 @@ import kotlin.math.roundToInt
 @Composable
 fun EatScreen(
     token: String,
-    modifier: Modifier = Modifier
-) {
+    modifier: Modifier = Modifier,
+    active: Boolean = true, isAdmin: Boolean = false
+) = key(token) { EatContent(token,modifier,active,isAdmin) }
+
+@Composable
+private fun EatContent(token:String, modifier:Modifier, active:Boolean, isAdmin:Boolean) {
+    val account = Session.state.value.userId
     var tab by remember { mutableIntStateOf(0) }
     var stores by remember { mutableStateOf<List<EatStore>>(emptyList()) }
     var loading by remember { mutableStateOf(true) }
@@ -130,7 +139,7 @@ fun EatScreen(
     LaunchedEffect(token) {
         val dto = runCatching { EatApi.task(token) }.getOrNull() ?: return@LaunchedEffect
         val task = dto.task ?: return@LaunchedEffect
-        if (!EatTaskSeen.isSeen(context, task.id)) noticeTask = task
+        if (!EatTaskSeen.isSeen(context, account, task.id)) noticeTask = task
     }
 
     LaunchedEffect(toastSeq) {
@@ -140,18 +149,19 @@ fun EatScreen(
         }
     }
 
-    BackHandler(enabled = detail != null || tab != 0) {
+    BackHandler(enabled = active && (detail != null || tab != 0)) {
         if (detail != null) detail = null else tab = 0
     }
 
     Box(modifier.fillMaxSize()) {
         // 内容层：打上 layerBackdrop，供顶部玻璃采样
         Box(Modifier.fillMaxSize().layerBackdrop(backdrop).arrive(detail?.id to tab)) {
-            val store = detail
+            val store = stores.firstOrNull { it.id == detail?.id } ?: detail
             when {
                 store != null -> StoreDetailPage(
                     token = token,
-                    store = store,
+                    store = store, stores = stores, account = account, isAdmin = isAdmin,
+                    onChanged = { refreshTick++ },
                     topInset = headerHeight,
                     onBack = { detail = null },
                     onToast = showToast
@@ -168,15 +178,17 @@ fun EatScreen(
                 )
 
                 tab == 1 -> WheelPage(
+                    active = active,
                     token = token,
                     topInset = headerHeight,
                     refreshTick = refreshTick,
                     onToast = showToast
                 )
 
-                tab == 2 -> FeedPage(token = token, topInset = headerHeight, refreshTick = refreshTick)
+                tab == 2 -> FeedPage(token = token, isAdmin=isAdmin, topInset = headerHeight, refreshTick = refreshTick)
 
                 else -> MinePage(
+                    isAdmin = isAdmin,
                     token = token,
                     stores = stores,
                     topInset = headerHeight,
@@ -220,16 +232,16 @@ fun EatScreen(
     }
 
     // 启动时的任务提醒：同一个任务只弹一次
-    noticeTask?.let { task ->
+    if(active) noticeTask?.let { task ->
         TaskNoticeDialog(
             task = task,
             onReview = {
-                EatTaskSeen.markSeen(context, task.id)
+                EatTaskSeen.markSeen(context, account, task.id)
                 noticeTask = null
                 reviewTask = task
             },
             onDismiss = {
-                EatTaskSeen.markSeen(context, task.id)
+                EatTaskSeen.markSeen(context, account, task.id)
                 noticeTask = null
             }
         )
@@ -347,7 +359,7 @@ private fun StoreListPage(
         when {
             loading && stores.isEmpty() -> CenterLoading()
             error != null && stores.isEmpty() -> CenterTip(error, onReload)
-            stores.isEmpty() -> CenterTip("还没有店铺，点下面按钮加一家吧", onReload)
+            stores.isEmpty() -> Box(Modifier.fillMaxSize(),contentAlignment=Alignment.Center){ OutlinedAddButton("还没有店铺，添加第一家") { showAdd=true } }
             else -> LazyColumn(
                 Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(
@@ -432,7 +444,7 @@ private fun StoreCard(store: EatStore, onClick: () -> Unit) {
 @Composable
 private fun StoreDetailPage(
     token: String,
-    store: EatStore,
+    store: EatStore, stores: List<EatStore>, account:Int, isAdmin:Boolean, onChanged:()->Unit,
     topInset: Dp,
     onBack: () -> Unit,
     onToast: (String) -> Unit
@@ -443,15 +455,21 @@ private fun StoreDetailPage(
     var pending by remember { mutableStateOf(false) }
     var choosing by remember { mutableStateOf(false) }
     var confirmTask by remember { mutableStateOf<EatTask?>(null) }
-    var cover by remember(store.id) { mutableStateOf(store.image) }
+    var editStore by remember { mutableStateOf(false) }
+    var editDish by remember { mutableStateOf<EatDish?>(null) }
+    var deleteStore by remember { mutableStateOf(false) }
+    var deleteDish by remember { mutableStateOf<EatDish?>(null) }
+    var detailTick by remember { mutableIntStateOf(0) }
+    var loadError by remember { mutableStateOf("") }
+    var cover by remember(store.id,store.image) { mutableStateOf(store.image) }
     var aiOpen by remember { mutableStateOf(false) }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val bottomInset = LocalBarInset.current + 20.dp
 
-    LaunchedEffect(store.id) {
-        loading = true
-        runCatching { dishes = EatApi.storeDetail(token, store.id).dishes }
+    LaunchedEffect(token,store.id,detailTick) {
+        loading = true; loadError=""
+        runCatching { dishes = EatApi.storeDetail(token, store.id).dishes }.onFailure { loadError=it.message?:"读取菜品失败" }
         loading = false
     }
 
@@ -495,7 +513,11 @@ private fun StoreDetailPage(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
-                    TextButton(onClick = { aiOpen = true }, contentPadding = PaddingValues(0.dp)) {
+                    if(account==store.ownerId || isAdmin) Row {
+                        TextButton(onClick={editStore=true}){Text("编辑店铺")}
+                        TextButton(onClick={deleteStore=true}){Text("删除店铺",color=MaterialTheme.colorScheme.error)}
+                    }
+                    if(account==store.ownerId || isAdmin) TextButton(onClick = { aiOpen = true }, contentPadding = PaddingValues(0.dp)) {
                         Text("🎨 AI 重绘配图", fontSize = 12.sp, color = BrandPink)
                     }
                 }
@@ -508,15 +530,8 @@ private fun StoreDetailPage(
                 ) {
                     pending = true
                     scope.launch {
-                        runCatching { EatApi.pick(token, store.id) }
-                            .onSuccess { dto ->
-                                val task = dto.task
-                                if (task != null) {
-                                    // 自己挑出来的任务直接算已读，下次启动不再弹任务提醒
-                                    EatTaskSeen.markSeen(context, task.id)
-                                    confirmTask = task
-                                }
-                            }
+                        runCatching { EatWheels.candidate(token, storeId=store.id) }
+                            .onSuccess { confirmTask = it }
                             .onFailure { onToast(it.message ?: "挑选失败") }
                         pending = false
                     }
@@ -536,6 +551,8 @@ private fun StoreDetailPage(
                         CircularProgressIndicator(color = BrandPink, strokeWidth = 2.dp)
                     }
                 }
+            } else if(loadError.isNotEmpty()){
+                item { TextButton(onClick={detailTick++}){Text("$loadError · 重试")} }
             } else if (dishes.isEmpty()) {
                 item { Text("还没有菜品", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant) }
             } else {
@@ -552,21 +569,32 @@ private fun StoreDetailPage(
     }
 
     confirmTask?.let { task ->
-        TaskConfirmDialog(
-            task = task,
-            onConfirm = {
-                confirmTask = null
-                onToast("已生成任务，快去吃吧！")
-            },
-            onDismiss = { confirmTask = null }
-        )
+        CandidateDialog(token,account,task,{confirmTask=null},{confirmTask=null;onToast("已确认用餐任务")})
+    }
+
+    if(editStore) AddStoreDialog(token,onDismiss={editStore=false},onDone={editStore=false;detailTick++;onChanged()},editing=store)
+    editDish?.let { d -> AddDishDialog(token,stores,onDismiss={editDish=null},onDone={editDish=null;detailTick++;onChanged()},editing=d) }
+    if(deleteStore || deleteDish!=null) {
+        var wait by remember { mutableStateOf(false) }; var failure by remember { mutableStateOf("") }
+        val target=deleteDish
+        AlertDialog(onDismissRequest={if(!wait){deleteStore=false;deleteDish=null}},title={Text("删除「${target?.name?:store.name}」？")},text={
+            Text((if(target==null)"这会一并删除店内所有菜品和相关评价，无法撤销。" else "这会一并删除该菜品的相关评价，无法撤销。") + if(failure.isBlank()) "" else "\n$failure")
+        },confirmButton={TextButton(enabled=!wait,onClick={
+            if(!wait){wait=true;scope.launch{
+                try{
+                    if(target!=null) EatApi.deleteDish(token,target.id) else EatApi.deleteStore(token,store.id)
+                    deleteStore=false;deleteDish=null;detailTick++;onChanged();if(target==null) onBack()
+                }catch(e:kotlinx.coroutines.CancellationException){throw e}catch(e:Exception){failure=e.message?:"删除失败"}finally{wait=false}
+            }}
+        }){Text("确认删除")}},dismissButton={TextButton(enabled=!wait,onClick={deleteStore=false;deleteDish=null}){Text("取消")}})
     }
 
     picked?.let { dish ->
         DishDetailDialog(
             dish = dish,
             token = token,
-            busy = choosing,
+            busy = choosing, canManage=account==dish.ownerId || isAdmin,
+            onEdit={picked=null;editDish=dish},onDelete={picked=null;deleteDish=dish},
             onDismiss = { picked = null },
             onImageUpdated = { url ->
                 picked = dish.copy(image = url)
@@ -576,12 +604,8 @@ private fun StoreDetailPage(
                 if (!choosing) {
                     choosing = true
                     scope.launch {
-                        runCatching { EatApi.choose(token, dish.id) }
-                            .onSuccess { dto ->
-                                dto.task?.let { EatTaskSeen.markSeen(context, it.id) }
-                                picked = null
-                                onToast("已生成任务，快去吃吧！")
-                            }
+                        runCatching { EatWheels.candidate(token,dishId=dish.id) }
+                            .onSuccess { candidate -> picked=null;confirmTask=candidate }
                             .onFailure { onToast(it.message ?: "操作失败") }
                         choosing = false
                     }

@@ -43,7 +43,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import com.kyant.backdrop.backdrops.layerBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
+import com.teatt.pocket.core.ApiException
 import com.teatt.pocket.core.Session
+import com.teatt.pocket.data.AuthApi
+import android.widget.Toast
+import kotlinx.coroutines.CancellationException
+import androidx.lifecycle.repeatOnLifecycle
 import com.teatt.pocket.feature.cloud.AutoRefreshCenter
 import com.teatt.pocket.feature.cloud.CloudScreen
 import com.teatt.pocket.feature.cloud.SilentLoginView
@@ -96,11 +101,32 @@ fun RootScreen(
         lifecycle.addObserver(observer)
         onDispose { lifecycle.removeObserver(observer) }
     }
+    LaunchedEffect(state.token, lifecycle) {
+        val token = state.token
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            try {
+                AuthApi.me(token).user?.let { Session.updateUser(it, token) }
+            } catch (e: CancellationException) { throw e }
+            catch (e: ApiException) {
+                if (e.code == 401 && Session.token() == token) {
+                    // Authentication expiration is different from a transient network outage.
+                    runCatching { Session.clear(token) }.onSuccess {
+                        Toast.makeText(context, "登录已过期，请重新登录", Toast.LENGTH_LONG).show()
+                        onLoggedOut()
+                    }.onFailure { Toast.makeText(context, "登录已过期，请在本机退出重试", Toast.LENGTH_LONG).show() }
+                }
+            } catch (_: Exception) { /* keep offline session for cached messages */ }
+        }
+    }
     val backdrop = rememberLayerBackdrop()
     var tab by remember { mutableIntStateOf(0) }
 
     // 每次进入主界面（冷启动 / 登录成功）自动查一次更新，有新版本才弹窗。
     // 只在这里挂一次：切 tab 不会重复请求。
+    DisposableEffect(state.token) {
+        val token = state.token
+        onDispose { AutoRefreshCenter.stop(token); UpdateCenter.dismiss() }
+    }
     LaunchedEffect(state.token) {
         if (state.token.isNotBlank()) {
             UpdateCenter.check(state.token, manual = false)
@@ -168,22 +194,26 @@ fun RootScreen(
                 }
                 if (1 in known) {
                     NativePage(visible = tab == 1) {
-                        EatScreen(token = state.token, modifier = Modifier.fillMaxSize())
+                        key(state.userId, state.token) {
+                            EatScreen(token = state.token, modifier = Modifier.fillMaxSize(), isAdmin = chat.isAdmin,
+                                active = tab == 1 && room == null && !overlayOpen && !AutoRefreshCenter.expanded &&
+                                    AutoRefreshCenter.notice == null && UpdateCenter.dialog == null)
+                        }
                     }
                 }
                 if (2 in known) {
                     NativePage(visible = tab == 2) {
-                        CloudScreen(token = state.token, modifier = Modifier.fillMaxSize())
+                        key(state.userId, state.token) { CloudScreen(token = state.token, modifier = Modifier.fillMaxSize()) }
                     }
                 }
                 if (3 in known) {
                     NativePage(visible = tab == 3) {
-                        ProfileScreen(
+                        key(state.userId, state.token) { ProfileScreen(
                             state = state,
                             chat = chat,
                             onLoggedOut = onLoggedOut,
                             modifier = Modifier.fillMaxSize()
-                        )
+                        ) }
                     }
                 }
             }
@@ -248,7 +278,7 @@ fun RootScreen(
                         onCollapse = { AutoRefreshCenter.collapse() },
                         onClose = { AutoRefreshCenter.closeView() }
                     ) { outcome ->
-                        AutoRefreshCenter.finish(outcome)
+                        AutoRefreshCenter.finish(job.id, outcome)
                     }
                 }
             }

@@ -30,7 +30,11 @@ data class Appearance(
     val messages: Boolean = true,
     val media: Boolean = true,
     val saver: Boolean = false,
-    val hz: Int = 0
+    val hz: Int = 0,
+    val wallFile: String = "",
+    val wallVisible: Boolean = false,
+    val wallAlpha: Float = .4f,
+    val wallSourceSha: String = ""
 )
 
 internal class AppearanceStore(context: Context, uid: Int) {
@@ -40,14 +44,17 @@ internal class AppearanceStore(context: Context, uid: Int) {
         prefs.getInt("effects", 2).coerceIn(0, 2), prefs.getInt("strength", 1).coerceIn(0, 2),
         prefs.getBoolean("haptics", true), prefs.getBoolean("messages", true),
         prefs.getBoolean("media", true), prefs.getBoolean("saver", false),
-        prefs.getInt("hz", 0).takeIf { it in listOf(60, 90, 120) } ?: 0
+        prefs.getInt("hz", 0).takeIf { it in listOf(60, 90, 120) } ?: 0,
+        prefs.getString("wallFile", "").orEmpty(), prefs.getBoolean("wallVisible", false),
+        prefs.getFloat("wallAlpha", .4f).coerceIn(.1f, .9f), prefs.getString("wallSha", "").orEmpty()
     )
     fun write(v: Appearance) {
         prefs.edit().putInt("rgb", v.rgb).putInt("night", v.night)
             .putInt("effects", v.effects).putInt("strength", v.strength)
             .putBoolean("haptics", v.haptics).putBoolean("messages", v.messages)
             .putBoolean("media", v.media).putBoolean("saver", v.saver)
-            .putInt("hz", v.hz).apply()
+            .putInt("hz", v.hz).putString("wallFile", v.wallFile).putBoolean("wallVisible", v.wallVisible)
+            .putFloat("wallAlpha", v.wallAlpha).putString("wallSha", v.wallSourceSha).apply()
     }
 }
 
