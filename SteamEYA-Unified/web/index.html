@@ -4,7 +4,8 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>神秘の飞鸽传信</title>
-<link rel="stylesheet" href="/css/style.css?v=41">
+<link rel="stylesheet" href="/css/style.css?v=20261229share">
+<link rel="stylesheet" href="/css/eat-invites.css?v=20261230invite">
 </head>
 <body>
 
@@ -59,13 +60,18 @@
 
   <main class="chat">
     <header class="chat-head">
-      <button class="back-btn" onclick="openSidebar()"><svg viewBox="0 0 24 24"><path d="M3 18h18v-2H3v2zm0-5h18v-2H3v2zm0-7v2h18V6H3z"/></svg></button>
+      <button class="back-btn" aria-label="打开会话和成员列表" onclick="openSidebar()"><svg viewBox="0 0 24 24"><path d="M3 18h18v-2H3v2zm0-5h18v-2H3v2zm0-7v2h18V6H3z"/></svg></button>
       <div class="ch-avatar" id="chAvatar">群</div>
       <div class="ch-info">
         <div class="ch-name" id="chName">群聊大厅</div>
         <div class="ch-status" id="chStatus"><span class="live">连接中…</span></div>
       </div>
 <div class="head-tools">
+<button class="icon-btn" onclick="openSearch()" title="搜索聊天记录">
+    <svg viewBox="0 0 24 24"><path d="M15.5 14h-.8l-.3-.3a6.5 6.5 0 1 0-.7.7l.3.3v.8l5 5 1.5-1.5-5-5zm-6 0a4.5 4.5 0 1 1 0-9 4.5 4.5 0 0 1 0 9z"/></svg>
+  </button>
+<div class="head-extra" id="headExtra">
+
   <button class="icon-btn" id="signinBtn" onclick="doSignin()" title="每日签到" style="display:none">
     <svg viewBox="0 0 24 24"><path d="M19 3h-1V1h-2v2H8V1H6v2H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V5a2 2 0 0 0-2-2zm0 16H5V9h14v10z"/><path d="M9.6 13.1 8.5 14.2l2.1 2.1 4.6-4.6-1.1-1.1-3.5 3.5-1-1z"/></svg>
   </button>
@@ -75,8 +81,10 @@
   <button class="icon-btn" id="gachaBtn" onclick="openGacha()" title="抽卡" style="display:none">
     <svg viewBox="0 0 24 24"><path d="M12 2l2.4 4.9 5.4.8-3.9 3.8.9 5.4L12 14.3 7.2 16.9l.9-5.4L4.2 7.7l5.4-.8z"/></svg>
   </button>
-  <button class="icon-btn" onclick="openSearch()" title="搜索聊天记录">
-    <svg viewBox="0 0 24 24"><path d="M15.5 14h-.8l-.3-.3a6.5 6.5 0 1 0-.7.7l.3.3v.8l5 5 1.5-1.5-5-5zm-6 0a4.5 4.5 0 1 1 0-9 4.5 4.5 0 0 1 0 9z"/></svg>
+  <span class="head-sep" aria-hidden="true"></span>
+  
+  <button class="icon-btn" id="aiCfgBtn" onclick="openAiCfg()" title="小火人设置" style="display:none">
+    <svg viewBox="0 0 24 24"><path d="M19.14 12.94c.04-.31.06-.63.06-.94s-.02-.63-.06-.94l2.03-1.58a.5.5 0 0 0 .12-.64l-1.92-3.32a.5.5 0 0 0-.61-.22l-2.39.96a7.03 7.03 0 0 0-1.63-.94l-.36-2.54a.5.5 0 0 0-.5-.42h-3.84a.5.5 0 0 0-.5.42l-.36 2.54c-.58.24-1.13.55-1.63.94l-2.39-.96a.5.5 0 0 0-.61.22L2.65 8.84a.5.5 0 0 0 .12.64l2.03 1.58c-.04.31-.06.63-.06.94s.02.63.06.94l-2.03 1.58a.5.5 0 0 0-.12.64l1.92 3.32c.14.24.42.34.68.22l2.39-.96c.5.39 1.05.7 1.63.94l.36 2.54c.04.24.25.42.5.42h3.84c.25 0 .46-.18.5-.42l.36-2.54c.58-.24 1.13-.55 1.63-.94l2.39.96c.26.12.54.02.68-.22l1.92-3.32a.5.5 0 0 0-.12-.64l-2.03-1.58zM12 15.6A3.6 3.6 0 1 1 12 8.4a3.6 3.6 0 0 1 0 7.2z"/></svg>
   </button>
   <button class="icon-btn" onclick="location.href='/eat.html'" title="今天吃点啥">
     <svg viewBox="0 0 24 24"><path d="M7 2v7a2 2 0 0 0 2 2h1v11h2V11h1a2 2 0 0 0 2-2V2h-2v6H11V2H9v6H7V2zm10 0a3 3 0 0 0-3 3v7h2v10h2V2z"/></svg>
@@ -87,32 +95,51 @@
         <button class="icon-btn" id="adminEntry" onclick="location.href='/admin.html'" title="管理后台" style="display:none">
           <svg viewBox="0 0 24 24"><path d="M12 2l8 4v6c0 5-3.4 9.3-8 10-4.6-.7-8-5-8-10V6l8-4z"/></svg>
         </button>
-        <button class="icon-btn" id="membersBtn" onclick="openSidebar()" title="成员"><svg viewBox="0 0 24 24"><path d="M16 11a4 4 0 1 0-4-4 4 4 0 0 0 4 4zm-8 0a3 3 0 1 0-3-3 3 3 0 0 0 3 3zm8 2c-2.7 0-8 1.3-8 4v3h16v-3c0-2.7-5.3-4-8-4zM8 13c-.4 0-.9 0-1.4.1A6.2 6.2 0 0 1 8 15v3H2v-2.5C2 13.6 5.6 13 8 13z"/></svg></button>
-      </div>
+        
+      
+</div>
+<button type="button" class="icon-btn head-more" id="headMore" aria-label="更多聊天操作" aria-controls="headExtra" aria-expanded="false" title="更多" onclick="toggleHeadMore()">···</button>
+<button class="icon-btn" id="membersBtn" onclick="openSidebar()" title="成员"><svg viewBox="0 0 24 24"><path d="M16 11a4 4 0 1 0-4-4 4 4 0 0 0 4 4zm-8 0a3 3 0 1 0-3-3 3 3 0 0 0 3 3zm8 2c-2.7 0-8 1.3-8 4v3h16v-3c0-2.7-5.3-4-8-4zM8 13c-.4 0-.9 0-1.4.1A6.2 6.2 0 0 1 8 15v3H2v-2.5C2 13.6 5.6 13 8 13z"/></svg></button>
+</div>
     </header>
 
     <div class="msgs" id="msgs"><div class="empty-tip">加载中…</div></div>
+    <button type="button" class="chat-float-btn" id="chatFloatBtn" onclick="chatFloatClick()" title="回到最新">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M17 11l-5-5-5 5"/><path d="M17 17l-5-5-5 5"/></svg>
+      <span id="chatFloatText">0条新消息</span>
+    </button>
 
     <div class="composer">
       <div class="composer-tools">
         <button class="tool" id="stkBtn" onclick="openStickers()" title="表情包">
           <svg viewBox="0 0 24 24"><path d="M12 2a10 10 0 0 0 0 20c1.1 0 2-.9 2-2 0-.5-.2-.9-.5-1.3-.3-.3-.5-.7-.5-1.2 0-1.1.9-2 2-2h2.4A4.6 4.6 0 0 0 22 10.9C21.5 5.9 17.2 2 12 2zM6.5 13A1.5 1.5 0 1 1 8 11.5 1.5 1.5 0 0 1 6.5 13zm3-4A1.5 1.5 0 1 1 11 7.5 1.5 1.5 0 0 1 9.5 9zm5 0A1.5 1.5 0 1 1 16 7.5 1.5 1.5 0 0 1 14.5 9zm3 4A1.5 1.5 0 1 1 19 11.5 1.5 1.5 0 0 1 17.5 13z"/></svg>
         </button>
-        <button class="tool" onclick="document.getElementById('fileInput').click()" title="发送图片 / 视频">
+        <button class="tool" onclick="pickChatFile('fileInput')" title="发送图片 / 视频">
           <svg viewBox="0 0 24 24"><path d="M21 19V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2zM8.5 13.5l2.5 3 3.5-4.5 4.5 6H5l3.5-4.5z"/></svg>
         </button>
-        <button class="tool" onclick="document.getElementById('anyInput').click()" title="发送文件">
+        <button class="tool" onclick="pickChatFile('anyInput')" title="发送文件">
           <svg viewBox="0 0 24 24"><path d="M16.5 6v11.5a4 4 0 0 1-8 0V6a2.5 2.5 0 0 1 5 0v10.5a1 1 0 0 1-2 0V7H10v9.5a2.5 2.5 0 0 0 5 0V6a4 4 0 0 0-8 0v11.5a5.5 5.5 0 0 0 11 0V6h-1.5z"/></svg>
         </button>
         <button class="tool rp-tool" id="rpBtn" onclick="openSendRP()" title="发红包（群聊）" style="display:none">🧧</button>
         <span id="upTip" style="font-size:11.5px;color:var(--hint);margin-left:6px"></span>
+        <div class="composer-right">
+          <button type="button" class="quiz-toggle" id="quizToggleBtn" onclick="toggleQuizMode()" title="刷题模式" style="display:none">📝 刷题</button>
+          <div class="ai-model-bar" id="aiModelBar" style="display:none">
+            <button type="button" class="ai-model-btn" id="aiModelBtn" onclick="toggleAiModelMenu(event)" title="选择模型与推理等级">
+              <span class="ai-model-name" id="aiModelLabel">小火人</span>
+              <span class="ai-effort-tag" id="aiEffortLabel" style="display:none"></span>
+              <svg class="ai-model-chev" viewBox="0 0 24 24"><path d="M7.4 15.4 12 10.8l4.6 4.6L18 14l-6-6-6 6z"/></svg>
+            </button>
+            <div class="ai-model-menu" id="aiModelMenu"></div>
+          </div>
+        </div>
       </div>
       <div class="mention-pop" id="mentionPop"></div>
       <div class="at-menu" id="atMenu"></div>
       <div class="ctx-menu" id="userMenu"></div>
       <div class="input-row">
         <textarea id="input" rows="1" placeholder="输入消息…（输入 @ 可提醒他人 · Ctrl+V 粘贴图片）" onkeydown="onKey(event)"></textarea>
-        <button class="send-btn" onclick="send()"><svg viewBox="0 0 24 24"><path d="M2.5 21L23 12 2.5 3v7l15 2-15 2z"/></svg></button>
+        <button class="send-btn" aria-label="发送消息" title="发送消息" onclick="send()"><svg viewBox="0 0 24 24"><path d="M2.5 21L23 12 2.5 3v7l15 2-15 2z"/></svg></button>
       </div>
       <div class="paste-hint">💡 支持 Ctrl+V 直接粘贴图片 / 文件</div>
     </div>
@@ -188,6 +215,32 @@
       <div class="note-actions">
         <button class="f-btn" onclick="closeNoteModal()">取消</button>
         <button class="pf-btn" onclick="saveNote()">保存</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ================= 小火人设置 ================= -->
+<div id="aiCfgModal" class="modal" onclick="if(event.target===this)closeAiCfg()">
+  <div class="note-card ai-cfg-card">
+    <div class="profile-head"><span>小火人设置</span><button onclick="closeAiCfg()" title="关闭">&times;</button></div>
+    <div class="ai-cfg-body">
+      <div class="ai-cfg-status">
+        <div class="ai-cfg-stat-line">当前上下文 <b id="aiCfgTokens">-</b> / <span id="aiCfgLimit">-</span> tokens</div>
+        <div class="ai-cfg-stat-sub" id="aiCfgSub">加载中…</div>
+      </div>
+      <div class="ai-cfg-label">全局提示词</div>
+      <textarea id="aiGlobalPrompt" maxlength="2000" rows="5" placeholder="例如：回答尽量简短；我是学生，讲得通俗一点…"></textarea>
+      <div class="ai-cfg-hint">只对你和小火人的私聊生效，保存后下一条消息开始生效（最多 2000 字）</div>
+      <div class="ai-cfg-actions">
+        <button class="f-btn pri" id="aiSaveCfgBtn" onclick="saveAiCfg()">保存提示词</button>
+        <span id="aiPromptState" role="status"></span>
+      </div>
+      <div class="ai-cfg-divider">上下文</div>
+      <div class="ai-cfg-hint">压缩：把较早的对话总结成摘要，保留最近对话；清除：开启新对话，小火人不再记得之前的内容（聊天记录仍保留）。</div>
+      <div class="ai-cfg-actions">
+        <button class="f-btn" id="aiCompressBtn" onclick="compressAiCtx()">立即压缩</button>
+        <button class="f-btn danger" id="aiClearBtn" onclick="clearAiCtx()">开启新对话（清除上下文）</button>
       </div>
     </div>
   </div>
@@ -303,11 +356,12 @@
         <input id="searchKw" maxlength="50" placeholder="搜索文本消息关键词…" autocomplete="off">
       </div>
       <div class="search-filters">
-        <button class="f-btn" id="fSender" onclick="toggleSender()">群成员</button>
-        <button class="f-btn" id="fDate" onclick="toggleDate()">日期</button>
-        <button class="f-btn" id="fMedia" onclick="setType('image')">图片与视频</button>
+        <button class="f-btn" id="fSender" aria-expanded="false" onclick="toggleSender()">群成员</button>
+        <button class="f-btn" id="fDate" aria-expanded="false" onclick="toggleDate()">日期</button>
+        <button class="f-btn" id="fMedia" onclick="setType('media')">图片与视频</button>
         <button class="f-btn" id="fFile" onclick="setType('file')">文件</button>
       </div>
+      <div id="searchApplied" class="search-applied" hidden><span id="searchAppliedText"></span><button class="f-btn" type="button" id="searchClearFilters">清除筛选</button></div>
       <div id="senderPicker" class="picker hidden"></div>
       <div id="datePicker" class="picker hidden">
         <input type="date" id="dateFrom"><span>至</span><input type="date" id="dateTo">
@@ -370,9 +424,9 @@
       <div class="wallet-sec">转账给其他用户</div>
       <div class="wallet-transfer">
         <input id="walletTo" placeholder="对方用户名或昵称" maxlength="30" autocomplete="off">
-        <input id="walletAmount" type="number" min="1" placeholder="积分数量">
+        <input id="walletAmount" type="number" min="1" step="1" inputmode="numeric" placeholder="积分数量">
         <input id="walletRemark" placeholder="备注（可选）" maxlength="50" autocomplete="off">
-        <button class="wallet-btn" onclick="submitTransfer()">转账</button>
+        <button class="wallet-btn" id="walletTransferBtn" onclick="submitTransfer()">转账</button>
       </div>
     </div>
   </div>
@@ -390,6 +444,14 @@
   </div>
 </div>
 
-<script src="/js/app.js?v=41"></script>
+<dialog class="invite-dialog" id="eatInviteDialog" aria-labelledby="eatInviteTitle">
+  <div class="invite-dialog-in">
+    <header class="invite-top"><h2 id="eatInviteTitle" tabindex="-1">同行邀请</h2><button type="button" class="invite-close" id="eatInviteClose">关闭</button></header>
+    <div id="eatInviteBody" class="invite-dialog-body"></div>
+    <p id="eatInviteState" class="invite-status" role="status" aria-live="polite"></p>
+  </div>
+</dialog>
+<script src="/js/eat-invite-cards.js?v=20261230invite"></script>
+<script src="/js/app.js?v=20261230invite"></script>
 </body>
 </html>

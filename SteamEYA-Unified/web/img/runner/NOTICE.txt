@@ -1,0 +1,4 @@
+本目录下的跑步精灵图（*.png）来自 HanaAyane/dsh-reasoning-effort
+https://github.com/HanaAyane/dsh-reasoning-effort
+MIT License · Copyright (c) 2026 HanaAyane
+（deepseek.png = 大肥鱼；deepseek-winter.png = 大肥鱼·冬装；其余为各模型家族 Q 版角色）

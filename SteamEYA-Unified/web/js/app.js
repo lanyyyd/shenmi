@@ -55,6 +55,8 @@ let WS = null;
 let onlineUsers = [];
 let allUsers = [];          // 全部用户（含离线）
 let AI_INFO = null;         // 小火人配置：{ id, name, avatar, enabled }
+let AI_PRIVATE = null;      // 小火人私聊设置：{ globalPrompt, model, reasoningEffort, models, context… }
+let aiModelMenuView = 'root';
 let CONTACTS = { notes: {}, pinned: [], aiId: 0 };   // 联系人：备注 / 置顶缓存
 let CUR_LV = {};            // 当前列表渲染用的等级表（供 contactRowHTML 复用）
 let currentRoom = 'group';
@@ -63,7 +65,21 @@ let unread = {};             // { group: 3, 'pm:1:2': 1 }
 let readState = {};          // { userId: { username, lastReadId } } —— 当前房间的已读状态
 let oldestId = null, oldestTs = 0, hasMore = false, loadingMore = false, autoStick = true;
 let reconnectTimer = null, pingTimer = null;
-const aiStreams = new Map();                  // 流式回复临时气泡：streamId -> { el, text }
+let wsReady = false, wsEverReady = false, wsAuthExpired = false;
+let roomEpoch = 0, historyLoading = false, historyMode = false, hasNewer = false, loadingNewer = false;
+let historyAbort = null, pageAbort = null, liveDuringHistory = new Map();
+let newestId = 0, newestTs = 0;
+const highByRoom = new Map();
+let resumeHigh = new Map(), recallCursor = null, syncingRecalls = false, failedSyncRoom = '';
+const recentRecalls = new Set(), seenIncoming = new Set();
+let unreadRevision = 0, unreadSeq = 0, markReadTimer = null;
+const ownReadByRoom = new Map(), readFlights = new Set();
+
+const aiStreams = new Map(); // 流式回复按 streamId 保留，不随会话切换丢失
+const aiCompressions = new Map();
+const pendingSends = new Map();
+let sendCounter = 0;
+let aiSettingBusy = false, aiSettingsVersion = 0, aiSettingsReadSeq = 0, aiPromptDirty = false;
 let mentionGroup = false;                    // 群聊是否有未读的 @我
 let mentionPick = new Map();                 // 已选中的 @对象：显示名 -> id | 'all'
 let mentionItems = [], mentionIdx = -1;      // @选择框当前候选与高亮下标
@@ -102,6 +118,23 @@ function lvImg(level) {
 function levelBadge(level) {
   const n = Math.max(0, Math.min(LV_ASSET_MAX, Number(level) || 0));
   return `<img class="lv-badge" src="${lvImg(n)}" alt="Lv${n}" title="Lv${n}">`;
+}
+/* ---------------- 群头衔（浅色用 A 实心渐变 / 深色用 C 暗夜霓虹，样式见 style.css） ---------------- */
+const TITLE_COLORS = ['purple', 'blue', 'pink', 'green', 'amber', 'red'];
+function titleColorOf(u) {
+  const c = u && u.titleColor ? String(u.titleColor) : '';
+  return TITLE_COLORS.indexOf(c) >= 0 ? c : 'purple';
+}
+function titleTag(u) {
+  const t = u && u.title ? String(u.title).trim() : '';
+  if (!t) return '';
+  return `<span class="qtitle c-${titleColorOf(u)}" title="群头衔">${esc(t)}</span>`;
+}
+function titleTagOfId(id) {
+  if (id == null) return '';
+  const hit = (allUsers || []).find(x => Number(x.id) === Number(id)) ||
+              (onlineUsers || []).find(x => Number(x.id) === Number(id));
+  return hit ? titleTag(hit) : '';
 }
 function lvThresholds() {
   const th = (LVINFO && Array.isArray(LVINFO.thresholds)) ? LVINFO.thresholds : LV_DEFAULT_TH;
@@ -149,6 +182,7 @@ async function loadInviteInfo() {
 }
 
 async function doAuth() {
+  if ($('authBtn').disabled) return;
   const isReg = document.body.classList.contains('register');
   const username = (isReg ? $('regUser').value : $('loginUser').value).trim();
   const password = isReg ? $('regPass').value : $('loginPass').value;
@@ -170,9 +204,15 @@ async function doAuth() {
   } catch (e) { setMsg('网络错误，请重试', true); }
   finally { $('authBtn').disabled = false; }
 }
+let logoutBusy=false;
 async function logout() {
-  try { await fetch('/api/logout', { method: 'POST' }); } catch (e) {}
-  if (WS) { try { WS.close(); } catch (e) {} }
+  if(logoutBusy)return;
+  logoutBusy=true;const btn=document.querySelector('.logout-btn');if(btn)btn.disabled=true;
+  try {
+    const r=await fetch('/api/logout',{method:'POST'});
+    if(r.status!==401){if(!r.ok)throw Error('退出请求失败');const d=await r.json();if(!d.ok)throw Error(d.error||'退出请求失败');}
+  }catch(e){logoutBusy=false;if(btn)btn.disabled=false;toast('未能退出登录，请检查网络后重试');return;}
+  if(WS){try{WS.close();}catch(e){}}
   location.reload();
 }
 
@@ -246,13 +286,28 @@ async function savePassword() {
 }
 
 /* ---------------- 搜索聊天记录 ---------------- */
-let searchState = { q: '', type: '', sender: '', from: 0, to: 0 };
-let searchTimer = null;
+let searchState = { q: '', type: '', senderId: '', from: 0, to: 0 };
+let searchTimer = null, searchSeq = 0, searchController = null;
+let searchRoom = '', searchMessages = [], searchOffset = 0, searchSnapshot = null, searchHasMore = false, searchBusy = false;
 
+function cancelSearchRequest() {
+  clearTimeout(searchTimer);
+  searchSeq++;
+  if (searchController) searchController.abort();
+  searchController = null;
+  searchBusy = false;
+}
+function resetSearchPage() {
+  cancelSearchRequest();
+  searchMessages = []; searchOffset = 0; searchSnapshot = null; searchHasMore = false;
+}
+function searchIsOpen() { return $('searchModal').classList.contains('on') && searchRoom === currentRoom; }
 function openSearch() {
-  searchState = { q: '', type: '', sender: '', from: 0, to: 0 };
+  resetSearchPage();
+  searchRoom = currentRoom;
+  searchState = { q: '', type: '', senderId: '', from: 0, to: 0 };
   const kw = $('searchKw');
-  kw.value = '';
+  kw.value = ''; kw.disabled = false;
   kw.placeholder = '搜索文本消息关键词…';
   $('fileTag').classList.remove('on');
   $('fMedia').classList.remove('on');
@@ -268,98 +323,169 @@ function openSearch() {
   $('fSender').style.display = inPm ? 'none' : '';
   $('searchResults').innerHTML = '<div class="search-empty">输入关键词或点筛选按钮开始搜索</div>';
   $('searchModal').classList.add('on');
+  updateSearchApplied();
   setTimeout(() => kw.focus(), 60);
 }
-function closeSearch() { $('searchModal').classList.remove('on'); }
+function closeSearch() { cancelSearchRequest(); $('searchModal').classList.remove('on'); }
 
 function setType(t) {
   searchState.type = (searchState.type === t) ? '' : t;
-  $('fMedia').classList.toggle('on', searchState.type === 'image');
+  $('fMedia').classList.toggle('on', searchState.type === 'media');
   $('fFile').classList.toggle('on', searchState.type === 'file');
   $('fileTag').classList.toggle('on', searchState.type === 'file');
-  $('searchKw').placeholder = (searchState.type === 'file') ? '输入文件名关键词…' : '搜索文本消息关键词…';
+  $('searchKw').placeholder = searchState.type === 'file' ? '输入文件名关键词…' : searchState.type === 'media' ? '图片与视频（不按关键词过滤）' : '搜索消息关键词…';
+  $('searchKw').disabled = searchState.type === 'media';
+  // Keep the typed keyword as a draft; media search intentionally ignores it.
   runSearch();
 }
 
 function toggleSender() {
   const pk = $('senderPicker');
   pk.classList.toggle('hidden');
-  $('fSender').classList.toggle('on', !pk.classList.contains('hidden'));
+  updateSearchApplied();
   if (!pk.classList.contains('hidden')) renderSenderPicker();
 }
 function renderSenderPicker() {
   const map = new Map();
-  allUsers.forEach(u => { const n = dn(u); if (n) map.set(n, n); });
-  onlineUsers.forEach(u => { const n = dn(u); if (n) map.set(n, n); });
-  let html = `<button class="p-chip ${!searchState.sender ? 'on' : ''}" data-name="">全部</button>`;
-  map.forEach(name => {
-    html += `<button class="p-chip ${searchState.sender === name ? 'on' : ''}" data-name="${esc(name)}">${esc(name)}</button>`;
-  });
-  $('senderPicker').innerHTML = html;
+  allUsers.concat(onlineUsers).forEach(u => { if (u && u.id && dn(u)) map.set(String(u.id), u); });
+  const picker = $('senderPicker');
+  picker.innerHTML = '';
+  const row = (id, label) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'p-chip' + (searchState.senderId === id ? ' on' : '');
+    btn.dataset.sender = id;
+    btn.textContent = label;
+    picker.appendChild(btn);
+  };
+  row('', '全部');
+  map.forEach((u, id) => row(id, dn(u) + (u.username && u.username !== dn(u) ? ' · ' + u.username : '')));
 }
-function pickSender(name) {
-  searchState.sender = name || '';
-  $('fSender').classList.toggle('on', !!name);
+function pickSender(id) {
+  searchState.senderId = String(id || '');
+  updateSearchApplied();
   renderSenderPicker();
   runSearch();
 }
-
 function toggleDate() {
   const dp = $('datePicker');
   dp.classList.toggle('hidden');
-  $('fDate').classList.toggle('on', !dp.classList.contains('hidden'));
+  updateSearchApplied();
 }
 
-async function runSearch() {
-  const st = searchState;
-  const p = new URLSearchParams();
-  if (st.q) p.set('q', st.q);
-  if (st.type) p.set('type', st.type);
-  if (st.sender) p.set('sender', st.sender);
-  if (st.from) p.set('from', st.from);
-  if (st.to) p.set('to', st.to);
-  if (currentRoom) p.set('room', currentRoom);
-  p.set('limit', '50');
-  const res = $('searchResults');
-  res.innerHTML = '<div class="search-empty">搜索中…</div>';
-  try {
-    const r = await fetch('/api/search?' + p.toString());
-    const d = await r.json();
-    if (!d.ok) { res.innerHTML = `<div class="search-empty">${esc(d.error || '搜索失败')}</div>`; return; }
-    if (!d.messages.length) { res.innerHTML = '<div class="search-empty">没有找到相关记录</div>'; return; }
-    renderSearchResults(d.messages);
-  } catch (e) { res.innerHTML = '<div class="search-empty">网络错误</div>'; }
+function updateSearchApplied(){
+  const bits=[];
+  $('fSender').classList.toggle('on',!!searchState.senderId);
+  $('fDate').classList.toggle('on',!!(searchState.from||searchState.to));
+  $('fSender').setAttribute('aria-expanded',String(!$('senderPicker').classList.contains('hidden')));
+  $('fDate').setAttribute('aria-expanded',String(!$('datePicker').classList.contains('hidden')));
+  if(searchState.senderId){const u=allUsers.concat(onlineUsers).find(v=>String(v.id)===searchState.senderId);bits.push('成员：'+(u?dn(u):'指定成员'));}
+  if(searchState.from||searchState.to)bits.push('日期：'+($('dateFrom').value||'不限')+' 至 '+($('dateTo').value||'不限'));
+  if(searchState.type==='media')bits.push('图片与视频（暂不使用关键词）');
+  if(searchState.type==='file')bits.push('文件');
+  $('searchApplied').hidden=!bits.length;$('searchAppliedText').textContent=bits.join(' · ');
 }
-function renderSearchResults(list) {
+$('searchClearFilters').addEventListener('click',()=>{
+  searchState.from=0;searchState.to=0;searchState.senderId='';
+  $('dateFrom').value='';$('dateTo').value='';$('senderPicker').classList.add('hidden');$('datePicker').classList.add('hidden');
+  if(searchState.type)setType(searchState.type);else runSearch();
+});
+async function runSearch(append = false) {
+  if (!searchIsOpen()) return;
+  updateSearchApplied();
+  if (append && (searchBusy || !searchHasMore)) return;
+  if (!append) resetSearchPage();
   const res = $('searchResults');
+  const st = { ...searchState };
+  if (st.from && st.to && st.from > st.to) {
+    res.innerHTML = '<div class="search-empty">开始日期不能晚于结束日期</div>';
+    return;
+  }
+  const p = new URLSearchParams();
+  if (st.q && st.type !== 'media') p.set('q', st.q);
+  if (st.type) p.set('type', st.type);
+  if (st.senderId) p.set('sender_id', st.senderId);
+  if (st.from) p.set('frm', st.from);
+  if (st.to) p.set('to', st.to);
+  p.set('room', searchRoom);
+  p.set('limit', '50');
+  if (searchOffset) p.set('offset', String(searchOffset));
+  if (searchSnapshot != null) p.set('snapshot', String(searchSnapshot));
+  const seq = ++searchSeq;
+  const controller = new AbortController();
+  searchController = controller;
+  searchBusy = true;
+  if (!append) res.innerHTML = '<div class="search-empty">搜索中…</div>';
+  else {
+    const btn = res.querySelector('.search-more');
+    if (btn) { btn.disabled = true; btn.textContent = '加载中…'; }
+  }
+  const valid = () => seq === searchSeq && searchIsOpen();
+  try {
+    const r = await fetch('/api/search?' + p.toString(), { signal: controller.signal });
+    const d = await r.json();
+    if (!valid()) return;
+    if (!r.ok || !d.ok) throw new Error(d.error || d.detail || '搜索失败');
+    const ids = new Set(searchMessages.map(x => String(x.id)));
+    (d.messages || []).forEach(m => { if (!ids.has(String(m.id))) { ids.add(String(m.id)); searchMessages.push(m); } });
+    const next = Number(d.nextOffset) || 0;
+    searchHasMore = !!d.hasMore && next > searchOffset;
+    searchOffset = next;
+    if (d.snapshot != null) searchSnapshot = Number(d.snapshot);
+    renderSearchResults(searchMessages, append);
+  } catch (e) {
+    if (!valid() || e.name === 'AbortError') return;
+    if (append) renderSearchResults(searchMessages, true, e.message || '网络错误，请重试');
+    else res.textContent = '', res.appendChild(searchMessage(e.message || '网络错误，请重试', true));
+  } finally {
+    if (seq === searchSeq) { searchBusy = false; searchController = null; }
+  }
+}
+function searchMessage(message, retry) {
+  const el = document.createElement('div');
+  el.className = 'search-empty';
+  el.textContent = message;
+  if (retry) {
+    const btn = document.createElement('button');
+    btn.type = 'button'; btn.className = 'f-btn search-retry'; btn.textContent = '重新搜索';
+    btn.onclick = () => runSearch();
+    el.appendChild(btn);
+  }
+  return el;
+}
+function renderSearchResults(list, append, error) {
+  const res = $('searchResults');
+  const scroll = append ? res.scrollTop : 0;
   res.innerHTML = '';
+  if (!list.length) { res.appendChild(searchMessage('没有找到相关记录', false)); return; }
   list.forEach(m => {
-    const el = document.createElement('div');
+    const el = document.createElement('button');
+    el.type = 'button';
     el.className = 'sr-item';
-    const preview = m.type === 'text'
-      ? esc(m.content)
-      : m.type === 'redpacket'
-        ? '<span class="sr-file">🧧 红包</span>'
-      : m.type === 'video'
-        ? `<span class="sr-file">🎬 ${esc(m.fileName || '视频')}</span>`
-      : m.type === 'file'
-        ? `<span class="sr-file">📎 ${esc(m.fileName || '文件')}</span>`
-        : `<span class="sr-file">🖼 图片</span>`;
-    el.innerHTML = `
-      <div class="sr-top">
-        <span class="sr-name">${esc(m.fromName)}</span>
-        <span class="sr-room">${esc(m.roomName || '')}</span>
-        <span class="sr-time">${fmtTime(m.createdAt)}</span>
-      </div>
-      <div class="sr-content">${preview}</div>`;
-    el.onclick = () => {
-      closeSearch();
-      jumpToMessage(m);
-    };
+    const preview = m.type === 'text' ? m.content
+      : isPlayableVideo(m) || m.type === 'video' ? '🎬 ' + (m.fileName || '视频')
+      : m.type === 'file' ? '📎 ' + (m.fileName || '文件')
+      : m.type === 'redpacket' ? '🧧 红包' : m.type === 'sticker' ? '表情包' : '🖼 图片';
+    const top = document.createElement('div');
+    top.className = 'sr-top';
+    [['sr-name', m.fromName], ['sr-room', m.roomName], ['sr-time', fmtTime(m.createdAt)]].forEach(([cls, label]) => {
+      const span = document.createElement('span'); span.className = cls; span.textContent = label || ''; top.appendChild(span);
+    });
+    const content = document.createElement('div');
+    content.className = 'sr-content'; content.textContent = preview || '';
+    el.appendChild(top); el.appendChild(content);
+    el.onclick = () => { closeSearch(); jumpToMessage(m); };
     res.appendChild(el);
   });
+  if (error) res.appendChild(searchMessage(error, false));
+  if (searchHasMore || error) {
+    const btn = document.createElement('button');
+    btn.type = 'button'; btn.className = 'f-btn search-more'; btn.textContent = error ? '重试加载' : '加载更多';
+    btn.onclick = () => runSearch(true);
+    res.appendChild(btn);
+  } else res.appendChild(searchMessage('共 ' + list.length + ' 条结果', false));
+  res.scrollTop = scroll;
 }
-
 /* 搜索结果点击：切到对应会话并定位到那条消息 */
 function roomPeerOf(m) {
   if (!m || !m.room || m.room === 'group') return null;
@@ -378,19 +504,21 @@ function jumpToMessage(m) {
     return;
   }
   // 已在当前会话：能直接找到就定位，否则按这条消息为锚点重新加载附近的一页
+  autoStick = false;
   if (!focusMessage(m.id)) loadHistory(currentRoom, m.id);
+  else renderChatJumps();
 }
 
 $('searchKw').addEventListener('input', e => {
   searchState.q = e.target.value.trim();
-  clearTimeout(searchTimer);
-  searchTimer = setTimeout(runSearch, 300);
+  resetSearchPage();
+  searchTimer = setTimeout(() => runSearch(), 300);
 });
 $('dateFrom').addEventListener('change', e => { searchState.from = e.target.value ? new Date(e.target.value + 'T00:00:00').getTime() : 0; runSearch(); });
 $('dateTo').addEventListener('change', e => { searchState.to = e.target.value ? new Date(e.target.value + 'T23:59:59.999').getTime() : 0; runSearch(); });
 $('senderPicker').addEventListener('click', e => {
   const b = e.target.closest('.p-chip');
-  if (b) pickSender(b.dataset.name || '');
+  if (b) pickSender(b.dataset.sender || '');
 });
 
 /* ---------------- 表情包共享库 ---------------- */
@@ -461,11 +589,9 @@ function renderStickers(list, isAdmin) {
   });
 }
 function sendSticker(s) {
-  if (!WS || WS.readyState !== 1) return toast('连接断开，正在重连…');
   const payload = { type: 'chat', msgType: 'sticker', stickerId: s.id };
   if (currentRoom !== 'group' && currentPeer) payload.to = currentPeer.id;
-  WS.send(JSON.stringify(payload));
-  // 面板保持打开：用户可以连着发多个表情
+  queueChatMessage(payload, currentRoom);
 }
 async function uploadSticker(file) {
   if (file.size > 2 * 1024 * 1024) return toast('❌ 表情包需 2MB 以内');
@@ -812,6 +938,8 @@ function applyRecall(m) {
   el.dataset.recalled = '1';
   const isSelf = ME && Number(el.dataset.fromId) === ME.id;
   const body = el.querySelector('.msg-body'); if (!body) return;
+  const inviteCard=body.querySelector('.eat-invite-card');
+  if(inviteCard){window.EatInviteCards?.recalled(m.id);inviteCard.replaceWith(document.createTextNode('同行邀请已撤回'));}
   const timeEl = body.querySelector('.msg-time');
   const put = (html) => { if (timeEl) timeEl.insertAdjacentHTML('beforebegin', html); else body.insertAdjacentHTML('afterbegin', html); };
   if (isSelf) {
@@ -852,70 +980,236 @@ function enterApp() {
 }
 
 /* ---------------- WebSocket ---------------- */
+function transportReady() { return !!WS && WS.readyState === 1 && wsReady; }
+function renderTransportStatus() {
+  if (wsAuthExpired) {
+    const st = $('chStatus'); st.textContent = '登录已过期，请重新登录';
+    return;
+  }
+  if (!transportReady()) $('chStatus').textContent = wsEverReady ? '连接断开，重连中…' : '连接中…';
+}
+function refreshRecallCursor() {
+  if (recallCursor != null) return;
+  // 此接口只用来取得撤回同步游标，不改变现有联系人列表与排序。
+  fetch('/api/chat/conversations?limit=1').then(r => r.json()).then(d => {
+    if (d.ok && recallCursor == null) recallCursor = Number(d.recallCursor) || 0;
+  }).catch(() => {});
+}
+async function syncRecalls() {
+  if (syncingRecalls) return;
+  if (recallCursor == null) { refreshRecallCursor(); return; }
+  syncingRecalls = true;
+  try {
+    // 按服务端顺序补拉撤回事件，重复事件通过 applyRecall 的状态保护去重。
+    for (;;) {
+      const r = await fetch('/api/chat/recalls?since=' + recallCursor + '&limit=200');
+      const d = await r.json();
+      if (!r.ok || !d.ok) break;
+      (d.ids || []).forEach(id => rememberRecall({ id }));
+      const next = Number(d.cursor) || 0;
+      if (!d.hasMore || next <= recallCursor) { recallCursor = Math.max(next, recallCursor); break; }
+      recallCursor = next;
+    }
+  } catch (_) {} finally { syncingRecalls = false; }
+}
+function rememberRecall(m) {
+  const id = Number(m.id); if (!id) return;
+  recentRecalls.add(id);
+  if (recentRecalls.size > 2000) recentRecalls.delete(recentRecalls.values().next().value);
+  if (!m.room || m.room === currentRoom) applyRecall(m);
+}
+function recordHigh(m) {
+  const id = Number(m.id);
+  if (Number.isSafeInteger(id) && id > 0 && m.room) highByRoom.set(m.room, Math.max(id, highByRoom.get(m.room) || 0));
+}
+async function catchUpRoom() {
+  const room = currentRoom, epoch = roomEpoch, socket = WS;
+  const valid = () => room === currentRoom && epoch === roomEpoch && socket === WS && wsReady;
+  if (!valid()) return;
+  // 初始历史加载和实时事件共存时先完成初始页，落库 ID 游标补足断线期间的消息。
+  for (let i = 0; i < 50 && historyLoading && valid(); i++) await new Promise(r => setTimeout(r, 100));
+  if (!valid()) return;
+  if (historyLoading) return;
+  let cursor = resumeHigh.get(room) || highByRoom.get(room) || 0;
+  if (historyMode) { loadUnread(); return; }
+  if (!cursor) { await loadHistory(room); return; }
+  try {
+    for (;;) {
+      const r = await fetch('/api/history?room=' + encodeURIComponent(room) + '&after_id=' + cursor + '&limit=200');
+      const d = await r.json();
+      if (!valid()) return;
+      if (!r.ok || !d.ok || !('nextAfterId' in d)) throw new Error('补收失败');
+      const rows = d.messages || [];
+      rows.slice().sort(compareChatMessages).forEach(m => {
+        recordHigh(m);
+        resolvePendingByMessage(m);
+        reconcileAiStreams(m);
+        insertLiveMessage(m);
+      });
+      const next = Number(d.nextAfterId) || cursor;
+      if (autoStick && document.visibilityState !== 'hidden') scrollBottom();
+      if (!d.hasNewer || next <= cursor) break;
+      cursor = next;
+    }
+    if (failedSyncRoom === room) failedSyncRoom = '';
+    renderChatJumps(); syncRecalls(); loadUnread();
+  } catch (_) {
+    if (valid()) { failedSyncRoom = room; renderChatJumps(); toast('消息同步暂未完成，点击重新同步可重试'); }
+  }
+}
 function connectWS() {
+  if (wsAuthExpired) return;
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  WS = new WebSocket(`${proto}//${location.host}/ws`);
-  WS.onopen = () => {
-    $('chStatus').innerHTML = '<span class="live">已连接</span> · 消息实时同步';
+  const socket = new WebSocket(proto + '//' + location.host + '/ws');
+  WS = socket; wsReady = false;
+  renderTransportStatus();
+  socket.onopen = () => {
+    if (WS !== socket) return;
     clearInterval(pingTimer);
-    pingTimer = setInterval(() => { if (WS && WS.readyState === 1) WS.send(JSON.stringify({ type: 'ping' })); }, 25000);
-    loadUnread();                                  // 重连/休眠唤醒后刷新未读与「有人@我」
+    pingTimer = setInterval(() => { if (transportReady()) socket.send(JSON.stringify({ type: 'ping' })); }, 25000);
   };
-  WS.onmessage = (ev) => {
-    let m; try { m = JSON.parse(ev.data); } catch (e) { return; }
-    if (m.type === 'online') { onlineUsers = m.users || []; renderOnline(m); return; }
+  socket.onmessage = (ev) => {
+    if (WS !== socket) return;
+    let m; try { m = JSON.parse(ev.data); } catch (_) { return; }
+    if (m.type === 'ready') {
+      const reconnecting = wsEverReady;
+      wsReady = true; wsEverReady = true;
+      ME = { ...ME, id: m.userId, username: m.username, nickname: m.nickname };
+      updateHead(); loadUnread();
+      retryUnconfirmedSends(); // uploads may even have finished before the first ready frame
+      if (reconnecting) { catchUpRoom(); syncRecalls(); window.EatInviteCards?.refresh(); }
+      else refreshRecallCursor();
+      return;
+    }
+    if (m.type === 'online') { onlineUsers = m.users || []; renderOnline(m); renderTransportStatus(); return; }
     if (m.type === 'read') {
-      readState[m.userId] = { username: m.username, lastReadId: m.lastReadId, lastReadAt: m.lastReadAt || 0 };
-      updateReadLabels();
+      if (m.room !== currentRoom) return;
+      mergeReadState(m);
+      if (ME && Number(m.userId) === Number(ME.id)) { recordOwnRead(m.room, m.lastReadId, m.lastReadAt); loadUnread(); }
+      updateReadLabels(); return;
+    }
+    if (m.type === 'eat_invite_update') {
+      const id=Number(m.inviteId);
+      if(Number.isSafeInteger(id)&&id>0&&m.room===currentRoom) window.EatInviteCards?.refresh(id,m.room);
       return;
     }
     if (m.type === 'chat') { onIncoming(m); return; }
+    if (m.type === 'chat_ack') { handleChatAck(m); return; }
+    if (m.type === 'chat_error') { handleChatError(m); return; }
     if (m.type === 'ai_stream') { onAiStream(m); return; }
     if (m.type === 'redpacket') { patchRPCard(m.packetId, m.grabbedCount, m.status); return; }
-    if (m.type === 'recall') { applyRecall(m); return; }
+    if (m.type === 'recall') { rememberRecall(m); return; }
     if (m.type === 'recall_fail') { toast(m.reason || '撤回失败'); return; }
-    if (m.type === 'ready') { ME = { ...ME, id: m.userId, username: m.username, nickname: m.nickname }; return; }
   };
-  WS.onclose = () => {
-    $('chStatus').innerHTML = '<span style="color:#EF4444">连接断开，重连中…</span>';
-    clearInterval(pingTimer);
-    clearTimeout(reconnectTimer);
+  socket.onclose = (ev) => {
+    if (WS !== socket) return;
+    resumeHigh = new Map(highByRoom);
+    wsReady = false;
+    clearInterval(pingTimer); clearTimeout(reconnectTimer);
+    markSendsDisconnected();
+    markAiStreamsDisconnected();
+    if (ev && ev.code === 4001) {
+      wsAuthExpired = true; renderTransportStatus();
+      toast('登录已过期，请退出后重新登录'); return;
+    }
+    renderTransportStatus();
     reconnectTimer = setTimeout(connectWS, 2500);
   };
-  WS.onerror = () => {};
+  socket.onerror = () => {};
 }
-
 /* ---------------- 未读 ---------------- */
+function applyUnreadSnapshot(d) {
+  if (d.unread) unread = d.unread;
+  unreadLoaded = true;
+  mentionGroup = !!d.mentionGroup;
+  unreadRevision++;
+  renderUsers();
+  renderChatJumps();
+}
 async function loadUnread() {
+  const seq = ++unreadSeq, revision = unreadRevision;
   try {
     const r = await fetch('/api/unread'); const d = await r.json();
-    if (d.ok) { unread = d.unread || {}; mentionGroup = !!d.mentionGroup; renderUsers(); }
-  } catch (e) {}
-}
-async function markRead(room) {
-  delete unread[room];
-  renderUsers();
-  try {
-    const r = await fetch('/api/read', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ room }),
-    });
-    const d = await r.json();
-    if (d.ok) { if (d.unread) unread = d.unread; mentionGroup = !!d.mentionGroup; renderUsers(); }
-  } catch (e) {}
+    if (d.ok && seq === unreadSeq && revision === unreadRevision) applyUnreadSnapshot(d);
+  } catch (_) {}
 }
 function unreadOf(room) { return unread[room] || 0; }
-function dotHTML(n) { return n > 0 ? `<span class="unread-dot">${n > 99 ? '99+' : n}</span>` : ''; }
+function dotHTML(n) { return n > 0 ? '<span class="unread-dot">' + (n > 99 ? '99+' : n) + '</span>' : ''; }
 
-/* ---------------- 已读回执 ---------------- */
+function compareChatMessages(a, b) {
+  return (Number(a.createdAt) || 0) - (Number(b.createdAt) || 0) || Number(a.id) - Number(b.id);
+}
+function recordOwnRead(room, id, ts) {
+  const v = { id: Number(id) || 0, createdAt: Number(ts) || 0 };
+  const old = ownReadByRoom.get(room);
+  if (!old || compareChatMessages(v, old) > 0) ownReadByRoom.set(room, v);
+}
+function realMessageNodes() {
+  return Array.from($('msgs').querySelectorAll('.msg[data-id]')).filter(el => /^\d+$/.test(el.dataset.id));
+}
+function visibleLastMessage() {
+  if (historyLoading || !chatViewUncovered()) return null;
+  const box = $('msgs'), bounds = box.getBoundingClientRect();
+  let last = null;
+  realMessageNodes().forEach(el => {
+    const r = el.getBoundingClientRect();
+    if (r.bottom <= bounds.top + 1 || r.top >= bounds.bottom - 1) return;
+    const v = { id: Number(el.dataset.id), createdAt: Number(el.dataset.createdAt) || 0 };
+    if (!last || compareChatMessages(v, last) > 0) last = v;
+  });
+  return last;
+}
+function scheduleMarkVisibleRead() {
+  clearTimeout(markReadTimer);
+  if (unreadPending()) return;
+  const room = currentRoom, epoch = roomEpoch;
+  markReadTimer = setTimeout(() => {
+    if (room !== currentRoom || epoch !== roomEpoch) return;
+    const v = visibleLastMessage();
+    if (v) markRead(room, v.id, v.createdAt);
+  }, 180);
+}
+async function markRead(room, id, ts) {
+  if (!id || readFlights.has(room)) return;
+  const old = ownReadByRoom.get(room);
+  if (old && compareChatMessages({ id, createdAt: ts }, old) <= 0) return;
+  readFlights.add(room);
+  const revision = unreadRevision;
+  let saved = false;
+  try {
+    const r = await fetch('/api/read', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ room, lastVisibleMessageId: id }),
+    });
+    const d = await r.json();
+    if (r.ok && d.ok) {
+      saved = true;
+      recordOwnRead(room, d.lastReadId || id, d.lastReadAt || ts);
+      if (revision === unreadRevision) applyUnreadSnapshot(d); else loadUnread();
+    }
+  } catch (_) {} finally {
+    readFlights.delete(room);
+    if (saved && room === currentRoom) scheduleMarkVisibleRead();
+  }
+}
+function mergeReadState(s) {
+  const old = readState[s.userId];
+  if (old && compareChatMessages({ id: old.lastReadId, createdAt: old.lastReadAt }, { id: s.lastReadId, createdAt: s.lastReadAt }) > 0) return;
+  readState[s.userId] = { username: s.username, lastReadId: s.lastReadId, lastReadAt: s.lastReadAt || 0 };
+}
 async function loadReadState(room) {
+  const epoch = roomEpoch;
   try {
     const r = await fetch('/api/read-state?room=' + encodeURIComponent(room));
     const d = await r.json();
-    if (!d.ok) return;
-    readState = {};
-    (d.states || []).forEach(s => { readState[s.userId] = { username: s.username, lastReadId: s.lastReadId, lastReadAt: s.lastReadAt || 0 }; });
+    if (!r.ok || !d.ok || room !== currentRoom || epoch !== roomEpoch) return;
+    (d.states || []).forEach(s => {
+      mergeReadState(s);
+      if (ME && Number(s.userId) === Number(ME.id)) recordOwnRead(room, s.lastReadId, s.lastReadAt);
+    });
     updateReadLabels();
-  } catch (e) {}
+    renderChatJumps();
+  } catch (_) {}
 }
 /* 计算某条消息的已读文案（仅自己发的消息需要）
    按发送时间比较：离线补传的消息 id 更小但时间更新，按 id 会误判已读 */
@@ -924,7 +1218,7 @@ function readLabelFor(msgId, msgTs) {
   const ts = Number(msgTs) || 0;
   const readers = Object.entries(readState)
     .filter(([uid, v]) => Number(uid) !== ME.id &&
-      (ts ? (Number(v.lastReadAt) || 0) >= ts : (v.lastReadId || 0) >= msgId))
+      (ts ? compareChatMessages({id:v.lastReadId,createdAt:v.lastReadAt},{id:msgId,createdAt:ts}) >= 0 : (v.lastReadId || 0) >= msgId))
     .map(([, v]) => v.username);
   if (!readers.length) return '';
   return currentRoom === 'group' ? '已读：' + readers.join('，') : '已读';
@@ -969,7 +1263,10 @@ function fmtAgo(ts) {
 async function loadAiConfig() {
   try {
     const r = await fetch('/api/ai/config'); const d = await r.json();
-    if (d && d.ok) AI_INFO = { id: Number(d.userId) || 0, name: d.name || '小火人', avatar: d.avatar || '', enabled: !!d.enabled };
+    if (d && d.ok) AI_INFO = {
+      id: Number(d.userId) || 0, name: d.name || '小火人', avatar: d.avatar || '', enabled: !!d.enabled,
+      model: d.model || '', modelContextWindow: Number(d.modelContextWindow) || 0, modelMaxOutput: Number(d.modelMaxOutput) || 0,
+    };
   } catch (e) {}
 }
 async function loadContacts() {
@@ -1047,9 +1344,10 @@ function contactRowHTML(u, opt) {
   else if (!isOnline) tail = '<span class="u-badge gray">离线</span>';
   else if (o.sharedIp) tail = '<span class="u-badge">同IP</span>';
   const cls = 'user-item' + (isOnline ? '' : ' offline') + (on ? ' on' : '') + (isAi ? ' ai-item' : '');
-  return `<div class="${cls}" data-peer="${u.id}" onclick="openRoom('pm', ${u.id}, '${esc(nm)}')">
+  // Pass only numeric identity; nicknames/notes are data, never inline JavaScript.
+  return `<div class="${cls}" data-peer="${Number(u.id)}" onclick="openRoom('pm', ${Number(u.id)}, baseNameForId(${Number(u.id)}))">
     ${avatarHTML(nm, u.avatar, isOnline)}
-    <div class="u-meta"><div class="u-name">${isAi ? aiBadge() : ''}${esc(nm)}${isAi ? '' : levelBadge(CUR_LV[u.id])}</div><div class="u-sub">${esc(sub)}</div></div>
+    <div class="u-meta"><div class="u-name">${isAi ? aiBadge() : ''}${esc(nm)}${isAi ? '' : titleTag(u)}${isAi ? '' : levelBadge(CUR_LV[u.id])}</div><div class="u-sub">${esc(sub)}</div></div>
     ${tail}
   </div>`;
 }
@@ -1137,19 +1435,46 @@ function renderUsers() {
 }
 
 /* ---------------- 房间 & 历史（含上滑加载） ---------------- */
+// Keep unsent text and selected mentions in page memory, never in shared browser storage.
+const roomDrafts = new Map();
+function switchDraft(from, to) {
+  if (from === to) return;
+  const el = $('input');
+  if (el.value) roomDrafts.set(from, { text: el.value, start: el.selectionStart, end: el.selectionEnd, mentions: new Map(mentionPick) });
+  else roomDrafts.delete(from);
+  const saved = roomDrafts.get(to);
+  roomDrafts.delete(to); // the editor is the single source of truth for the active room
+  el.value = saved ? saved.text : '';
+  mentionPick = saved ? saved.mentions : new Map();
+  hideMentionPop(); hideAtMenu();
+  el.style.height = 'auto';
+  if (saved) {
+    el.style.height = Math.min(el.scrollHeight,110) + 'px';
+    try { el.setSelectionRange(saved.start, saved.end); } catch (_) {}
+  }
+}
 function openRoom(kind, peerId, peerName, anchorId) {
+  const previous = currentRoom;
   if (kind === 'group') { currentRoom = 'group'; currentPeer = null; }
   else {
     if (ME && peerId === ME.id) { toast('不能和自己私聊'); return; }
     currentRoom = pmRoom(ME.id, peerId);
     currentPeer = { id: peerId, username: peerName };
   }
+  if(previous!==currentRoom) window.EatInviteCards?.close();
+  switchDraft(previous, currentRoom);
+  if ($('searchModal').classList.contains('on')) closeSearch();
+  closeHeadMore();
+  readState = {};
   updateHead();
   loadHistory(currentRoom, anchorId);
-  loadReadState(currentRoom);
-  markRead(currentRoom);
   renderUsers();
   closeSidebar();
+  if (isAiPrivateChat()) loadAiPrivateSettings(true);
+}
+/* 当前是否在「小火人私聊」界面 */
+function isAiPrivateChat() {
+  return currentRoom !== 'group' && !!currentPeer && isAiUser(currentPeer);
 }
 function updateHead() {
   const av = $('chAvatar'), nm = $('chName'), st = $('chStatus');
@@ -1167,59 +1492,104 @@ function updateHead() {
     if (uAv) { av.textContent = ''; av.style.background = ''; av.style.backgroundImage = `url('${uAv}')`; av.classList.add('avatar-pic'); }
     else { av.classList.remove('avatar-pic'); av.style.backgroundImage = ''; av.textContent = initial(uName); av.style.background = colorOf(uName); }
     const isAiPeer = !!uid && uid === getAiId();
-    nm.innerHTML = esc(label) + (anyU && anyU.level != null ? levelBadge(anyU.level) : '');
+    nm.innerHTML = esc(label) + (anyU ? titleTag(anyU) : '') + (anyU && anyU.level != null ? levelBadge(anyU.level) : '');
     st.innerHTML = isAiPeer ? '<span class="live">在线</span> · AI 助手'
       : (onU ? `<span class="live">${esc(onU.activity || '在线')}</span>${onU.activity ? '' : ` · ${esc(onU.devices[0]?.ip || '')}`}` : '对方已离线（消息仍会保存）');
   }
+  const aiChat = isAiPrivateChat();
+  const cfgBtn = $('aiCfgBtn'); if (cfgBtn) cfgBtn.style.display = aiChat ? 'flex' : 'none';
+  const modelBar = $('aiModelBar'); if (modelBar) modelBar.style.display = aiChat ? '' : 'none';
+  const quizBtn = $('quizToggleBtn'); if (quizBtn) quizBtn.style.display = aiChat ? '' : 'none';
+  if (!aiChat) { closeAiModelMenu(); setInputPlaceholder(false); }
+  else if (AI_PRIVATE) { renderAiModelBar(); renderQuizToggle(); }
+  updateQuizMsgActions();
+  renderTransportStatus();
 }
 /* anchorId：定位到某条消息（搜索结果点击），加载该消息前后的一页而不是最新一页 */
+function updateHistoryBounds() {
+  const nodes = realMessageNodes();
+  const first = nodes[0], last = nodes[nodes.length - 1];
+  oldestId = first ? Number(first.dataset.id) : null;
+  oldestTs = first ? Number(first.dataset.createdAt) || 0 : 0;
+  newestId = last ? Number(last.dataset.id) : 0;
+  newestTs = last ? Number(last.dataset.createdAt) || 0 : 0;
+}
+function renderHistoryMessages(list) {
+  const box = $('msgs');
+  box.innerHTML = '';
+  const unique = new Map();
+  list.forEach(m => unique.set(Number(m.id), m));
+  [...unique.values()].sort(compareChatMessages).forEach(m => {
+    const el = buildMsgEl(m);
+    box.appendChild(el);
+    if (recentRecalls.has(Number(m.id)) && !m.recalled) applyRecall({ id: m.id });
+  });
+  if (!unique.size) box.innerHTML = '<div class="empty-tip">' + (currentRoom === 'group' ? '还没有消息，来说第一句吧 👋' : '还没有私聊记录') + '</div>';
+  updateHistoryBounds();
+  if (!historyMode) { renderPendingMessages(); renderAiStreams(); }
+  updateQuizMsgActions();
+}
 async function loadHistory(room, anchorId) {
-  $('msgs').innerHTML = '<div class="empty-tip">加载中…</div>';
-  aiStreams.clear();
-  oldestId = null; hasMore = false; loadingMore = false;
+  if (room !== currentRoom) return;
+  const epoch = ++roomEpoch;
+  unreadBatchReset(room);
+  if (historyAbort) historyAbort.abort();
+  if (pageAbort) pageAbort.abort();
+  if (anchorJob) anchorJob.alive = false;
+  clearTimeout(markReadTimer);
+  const controller = new AbortController(); historyAbort = controller;
   const anchor = Number(anchorId) || 0;
+  historyMode = !!anchor; historyLoading = true; autoStick = !anchor;
+  hasMore = false; hasNewer = false; loadingMore = false; loadingNewer = false;
+  oldestId = null; newestId = 0; liveDuringHistory = new Map();
+  $('msgs').innerHTML = '<div class="empty-tip">加载中…</div>';
+  msgsPrevScrollTop = 0;
+  renderChatJumps();
+  const valid = () => room === currentRoom && epoch === roomEpoch;
+  loadReadState(room);
   try {
-    const url = anchor
-      ? `/api/history?room=${encodeURIComponent(room)}&before=${anchor + 1}&limit=${PAGE_SIZE}`
-      : `/api/history?room=${encodeURIComponent(room)}&limit=${PAGE_SIZE}`;
-    const r = await fetch(url);
+    const url = '/api/history?room=' + encodeURIComponent(room) + '&limit=' + PAGE_SIZE + (anchor ? '&around=' + anchor : '');
+    const r = await fetch(url, { signal: controller.signal });
     const d = await r.json();
-    if (!d.ok) { $('msgs').innerHTML = `<div class="empty-tip">${esc(d.error || '加载失败')}</div>`; return; }
-    // 离线消息同步上来会保留原始发送时间，但 id 是后分配的；按 id 渲染会把 10 月的消息
-    // 排到 11 月旁边。显示必须按 createdAt 排序（同一时间按 id 稳定排序）。
-    const list = (d.messages || []).slice().sort((a, b) =>
-      (Number(a.createdAt) || 0) - (Number(b.createdAt) || 0) || (a.id - b.id));
-    const box = $('msgs'); box.innerHTML = '';
-    if (!list.length) box.innerHTML = `<div class="empty-tip">${room === 'group' ? '还没有消息，来说第一句吧 👋' : '还没有私聊记录'}</div>`;
-    else list.forEach(m => box.appendChild(buildMsgEl(m)));
-    // 分页游标按「最早一条」的 (发送时间, id) 取：服务端已按 createdAt 排序，
-    // 离线补传的消息 id 与时间不一致，只传 id 会翻页错乱。
-    const first = list[0];
-    oldestId = first ? first.id : null;
-    oldestTs = first ? (Number(first.createdAt) || 0) : 0;
-    hasMore = !!d.hasMore;
+    if (!valid()) return;
+    if (!r.ok || !d.ok) throw new Error(d.error || d.detail || (anchor ? '未找到该消息' : '加载失败'));
+    const map = new Map();
+    (d.messages || []).forEach(m => { map.set(Number(m.id), m); recordHigh({ ...m, room }); resolvePendingByMessage(m); });
+    if (!anchor) liveDuringHistory.forEach((m, id) => map.set(id, m));
+    if (anchor) historyMode = true;
+    const list = [...map.values()].sort(compareChatMessages);
+    hasMore = !!d.hasMore; hasNewer = !!d.hasNewer;
+    historyLoading = false;
+    renderHistoryMessages(list);
+    updateReadLabels();
     if (anchor) {
       autoStick = false;
-      if (!focusMessage(anchor)) {
-        $('msgs').insertAdjacentHTML('afterbegin',
-          '<div class="empty-tip">这条消息已不存在或已被删除</div>');
-      }
-      appendJumpLatest();
+      const target = Number(d.anchorId) || (anchor > 0 ? anchor : 0);
+      if (target && !focusMessage(target)) toast('这条消息已不存在或已被删除');
     } else {
-      autoStick = true;
-      scrollBottom();
-      // 图片尺寸逐步就绪后再贴一次底（防止高度变化把位置顶上去）
-      setTimeout(() => { if (autoStick) scrollBottom(); }, 300);
+      autoStick = true; scrollBottom();
+      setTimeout(() => { if (valid() && autoStick && !historyMode) scrollBottom(); }, 300);
     }
-  } catch (e) { $('msgs').innerHTML = '<div class="empty-tip">加载失败</div>'; }
+  } catch (e) {
+    if (!valid() || e.name === 'AbortError') return;
+    $('msgs').innerHTML = '';
+    const tip = document.createElement('div'); tip.className = 'empty-tip';
+    tip.textContent = e.message || '加载失败';
+    const retry = document.createElement('button'); retry.type = 'button'; retry.className = 'f-btn'; retry.textContent = anchor ? '回到最新' : '重试加载';
+    retry.onclick = () => loadHistory(room);
+    tip.appendChild(retry); $('msgs').appendChild(tip);
+  } finally {
+    if (valid()) { historyLoading = false; historyAbort = null; renderChatJumps(); scheduleMarkVisibleRead(); }
+  }
 }
-
 /* 把视口滚到指定消息并闪烁提示；消息不在当前 DOM 里返回 false */
 function focusMessage(id) {
   const box = $('msgs');
   const el = box && box.querySelector(`.msg[data-id="${Number(id)}"]`);
   if (!el) return false;
+  const epoch = roomEpoch;
   const center = () => {
+    if (epoch !== roomEpoch || !el.isConnected) return;
     const r = el.getBoundingClientRect(), br = box.getBoundingClientRect();
     box.scrollTop += (r.top - br.top) - (box.clientHeight - r.height) / 2;
   };
@@ -1233,55 +1603,241 @@ function focusMessage(id) {
   return true;
 }
 
-/* 从历史定位返回最新一页（定位后页面底部放一个可点提示，避免困在旧记录里） */
-function appendJumpLatest() {
-  const box = $('msgs');
-  if (!box) return;
-  const bar = document.createElement('div');
-  bar.className = 'day-divider jump-latest';
-  bar.innerHTML = '<span>已定位到历史消息 · 点此回到最新</span>';
-  bar.onclick = () => loadHistory(currentRoom);
-  box.appendChild(bar);
+/* 未读新消息批：进房时快照这一批的未读总数，只有往上滑看到的才扣数（往下滑不回退）。
+   不用“当前视口可见条数”直接做减法：那会随滚动方向涨回去，还会在视口边界 1px 抖动。
+   也不用 DOM 里所有 ownReadByRoom 之后的未读总数：loadMore 后会把上一批历史消息算进来。 */
+let unreadLoaded = false;
+let unreadBatchSeen = new Set();
+let unreadBatchVisible = new Set();
+let unreadBatchRoom = '';
+let unreadBatchTotal = 0;
+let unreadBatchCleared = false;
+let msgsPrevScrollTop = 0;
+
+function unreadBatchReset(room) {
+  unreadBatchSeen = new Set();
+  unreadBatchVisible = new Set();
+  unreadBatchRoom = room;
+  unreadBatchTotal = unreadOf(room) || 0;
+  unreadBatchCleared = false;
+  msgsPrevScrollTop = $('msgs') ? $('msgs').scrollTop : 0;
+}
+function unreadBatchSync() {
+  if (unreadBatchRoom !== currentRoom) unreadBatchReset(currentRoom);
+  // 这批已经全部看过且服务端也清零了：回收状态，下一条新消息重新算一批。
+  if (unreadBatchTotal > 0 && (unreadBatchCleared || unreadBatchSeen.size >= unreadBatchTotal) && (unreadOf(currentRoom) || 0) <= 0) {
+    unreadBatchSeen = new Set();
+    unreadBatchTotal = 0;
+    unreadBatchCleared = false;
+    unreadBatchVisible = new Set();
+  }
+  const before = unreadBatchTotal;
+  if (!unreadBatchCleared && unreadBatchTotal <= 0) unreadBatchTotal = unreadOf(currentRoom) || 0;
+  if (!unreadBatchCleared && unreadOf(currentRoom) > unreadBatchTotal) unreadBatchTotal = unreadOf(currentRoom);
+  if (unreadBatchTotal !== before) unreadBatchVisible = unreadBatchVisibleIds();
+}
+/* 这一批未读的候选消息（按 DOM 顺序）：只用读游标之后的，并封顶到这一批的 total，
+   防止 loadMore 载入的旧消息 / 上一批消息被算进来。 */
+function unreadBatchNodes() {
+  const box = $('msgs'); if (!box) return [];
+  const out = [];
+  const rd = ownReadByRoom.get(currentRoom) || null;
+  const nodes = box.querySelectorAll('.msg[data-id]');
+  for (let i = 0; i < nodes.length; i++) {
+    const el = nodes[i];
+    if (!/^\d+$/.test(el.dataset.id)) continue;
+    if (el.dataset.recalled === '1') continue;
+    if (ME && Number(el.dataset.fromId) === Number(ME.id)) continue;
+    const v = { id: Number(el.dataset.id), createdAt: Number(el.dataset.createdAt) || 0 };
+    if (rd && compareChatMessages(v, rd) <= 0) continue;
+    out.push(el);
+  }
+  if (unreadBatchTotal > 0 && out.length > unreadBatchTotal) return out.slice(out.length - unreadBatchTotal);
+  return out;
+}
+function unreadRemaining() {
+  unreadBatchSync();
+  if (unreadBatchCleared) return 0;
+  return Math.max(0, unreadBatchTotal - unreadBatchSeen.size);
+}
+function unreadViewStats() {
+  const x = unreadRemaining();
+  return { total: unreadBatchTotal, visible: unreadBatchSeen.size, x: x, firstVisible: unreadBatchCleared || x <= 0 };
+}
+function unreadPending() {
+  if (!unreadLoaded) return true;
+  return !unreadBatchCleared && unreadRemaining() > 0;
+}
+function chatViewUncovered() {
+  return !document.hidden && document.hasFocus() && !document.querySelector('.modal.on, #mask.on, #lightbox.on, #eatInviteDialog[open]');
+}
+function unreadBatchVisibleIds() {
+  const box = $('msgs'); const out = new Set();
+  if (!box) return out;
+  const br = box.getBoundingClientRect();
+  const nodes = unreadBatchNodes();
+  for (let i = 0; i < nodes.length; i++) {
+    const r = nodes[i].getBoundingClientRect();
+    if (r.bottom > br.top + 2 && r.top < br.bottom - 2) out.add(Number(nodes[i].dataset.id));
+  }
+  return out;
+}
+/* 只在往上滚时调用：新进入视口的未读消息加入已看集合（同一条只加一次）。 */
+function unreadBatchOnScrollUp() {
+  if (!chatViewUncovered()) return;
+  unreadBatchSync();
+  if (unreadBatchCleared || unreadBatchTotal <= 0) return;
+  const box = $('msgs'); if (!box) return;
+  const br = box.getBoundingClientRect();
+  const nodes = unreadBatchNodes();
+  if (!nodes.length) return;
+  const visible = unreadBatchVisibleIds();
+  let added = false;
+  for (let i = 0; i < nodes.length; i++) {
+    const el = nodes[i], id = Number(el.dataset.id);
+    if (unreadBatchSeen.has(id) || !visible.has(id) || unreadBatchVisible.has(id)) continue;
+    unreadBatchSeen.add(id); added = true;
+  }
+  unreadBatchVisible = visible;
+  const first = nodes[0];
+  if (first && unreadBatchSeen.has(Number(first.dataset.id))) {
+    unreadBatchCleared = true;
+    clearTimeout(markReadTimer);
+    const last = nodes[nodes.length - 1];
+    markRead(currentRoom, Number(last.dataset.id), Number(last.dataset.createdAt) || 0);
+  }
+  if (added) renderChatJumps();
+}
+/* 用户正贴在底部看到新消息时：这条直接算已看，不弹“1条新消息”，并触发已读上报。 */
+function unreadBatchMarkSeen(id) {
+  if (!chatViewUncovered()) return;
+  unreadBatchSync();
+  if (unreadBatchTotal <= 0 || unreadBatchCleared || unreadBatchSeen.has(id)) return;
+  const nodes = unreadBatchNodes();
+  if (!nodes.some(el => Number(el.dataset.id) === id)) return;
+  unreadBatchSeen.add(id);
+  const first = nodes[0];
+  if (first && unreadBatchSeen.has(Number(first.dataset.id))) {
+    unreadBatchCleared = true;
+    clearTimeout(markReadTimer);
+    const last = nodes[nodes.length - 1];
+    markRead(currentRoom, Number(last.dataset.id), Number(last.dataset.createdAt) || 0);
+  }
+  renderChatJumps();
+}
+function firstUnreadEl() {
+  const box = $('msgs'); if (!box) return null;
+  const rd = ownReadByRoom.get(currentRoom) || null;
+  const nodes = box.querySelectorAll('.msg[data-id]');
+  for (let i = 0; i < nodes.length; i++) {
+    const el = nodes[i];
+    if (!/^\d+$/.test(el.dataset.id)) continue;
+    if (el.dataset.recalled === '1') continue;
+    if (ME && Number(el.dataset.fromId) === Number(ME.id)) continue;
+    const v = { id: Number(el.dataset.id), createdAt: Number(el.dataset.createdAt) || 0 };
+    if (rd && compareChatMessages(v, rd) <= 0) continue;
+    return el;
+  }
+  return null;
+}
+/* 这一批第一条未读只要已经出现在屏幕里（包括刚进房就只有 1 条未读），整批算看完。 */
+function unreadBatchCheckFirstVisible() {
+  if (!chatViewUncovered()) return;
+  unreadBatchSync();
+  if (unreadBatchCleared || unreadBatchTotal <= 0) return;
+  const box = $('msgs'); if (!box) return;
+  const nodes = unreadBatchNodes();
+  if (!nodes.length) return;
+  const first = nodes[0];
+  const r = first.getBoundingClientRect(), br = box.getBoundingClientRect();
+  if (!(r.bottom > br.top + 2 && r.top < br.bottom - 2)) return;
+  unreadBatchCleared = true;
+  clearTimeout(markReadTimer);
+  const last = nodes[nodes.length - 1];
+  markRead(currentRoom, Number(last.dataset.id), Number(last.dataset.createdAt) || 0);
+}
+function renderChatJumps() {
+  const btn = $('chatFloatBtn'), txt = $('chatFloatText');
+  if (!btn || !txt) return;
+  const retrySync = failedSyncRoom === currentRoom && !historyMode;
+  let show = false, text = '';
+  if (!historyLoading) {
+    if (retrySync) { show = true; text = '重新同步消息'; }
+    else if (historyMode) { show = true; text = '回到最新'; }
+    else {
+      unreadBatchCheckFirstVisible();
+      const st = unreadViewStats();
+      if (st.x > 0 && !st.firstVisible) { show = true; text = (st.x > 99 ? '99+' : st.x) + '条新消息'; }
+    }
+  }
+  btn.classList.toggle('show', show);
+  if (show) txt.textContent = text;
+}
+function jumpLatest() {
+  if (!historyMode && failedSyncRoom === currentRoom && transportReady()) { catchUpRoom(); return; }
+  if (historyMode || historyLoading) loadHistory(currentRoom);
+  else { scrollBottom(); scheduleMarkVisibleRead(); }
+}
+function jumpFirstUnread() { loadHistory(currentRoom, -1); }
+function chatFloatClick() {
+  const retrySync = failedSyncRoom === currentRoom && !historyMode;
+  if (historyMode || retrySync) { jumpLatest(); return; }
+  const el = firstUnreadEl();
+  if (el) {
+    focusMessage(Number(el.dataset.id));
+    renderChatJumps();
+    scheduleMarkVisibleRead();
+    return;
+  }
+  jumpFirstUnread();
 }
 
-/* 上滑加载更早的消息（顶部骨架 + 锚点保持视口位置） */
-async function loadMore() {
-  if (!hasMore || loadingMore || !oldestId) return;
-  loadingMore = true;
-  const box = $('msgs');
-  const tip = document.createElement('div');
-  tip.className = 'load-more-tip';
-  tip.innerHTML = '<i></i><i></i><i></i><span>正在加载更早的消息…</span>';
-  box.insertBefore(tip, box.firstChild);
+/* 上滑和历史定位后的向下分页均采用 (时间,id) 组合游标。 */
+async function loadMore() { return loadHistoryPage(false); }
+async function loadNewer() { return loadHistoryPage(true); }
+async function loadHistoryPage(forward) {
+  if (historyLoading || loadingMore || loadingNewer || (forward ? !hasNewer || !newestId : !hasMore || !oldestId)) return;
+  const room = currentRoom, epoch = roomEpoch;
+  const valid = () => room === currentRoom && epoch === roomEpoch;
+  if (forward) loadingNewer = true; else loadingMore = true;
+  renderChatJumps();
+  const box = $('msgs'), tip = document.createElement('div');
+  tip.className = 'load-more-tip'; tip.textContent = forward ? '正在加载更新的消息…' : '正在加载更早的消息…';
+  if (forward) box.appendChild(tip); else box.insertBefore(tip, box.firstChild);
+  const dir = forward ? 'after' : 'before';
+  const id = forward ? newestId : oldestId, ts = forward ? newestTs : oldestTs;
+  const controller = new AbortController(); pageAbort = controller;
   try {
-    const r = await fetch(`/api/history?room=${encodeURIComponent(currentRoom)}&before=${oldestId}&before_ts=${oldestTs}&limit=${PAGE_SIZE}`);
+    const r = await fetch('/api/history?room=' + encodeURIComponent(room) + '&' + dir + '=' + id + '&' + dir + '_ts=' + ts + '&limit=' + PAGE_SIZE, { signal: controller.signal });
     const d = await r.json();
-    // 锚点在插入前一刻取：请求期间用户还在滚的话，按他现在的视口算，别拉回旧位置
+    if (!valid()) return;
+    if (!r.ok || !d.ok) throw new Error(d.error || '加载失败');
     const anchor = pickAnchor(box);
     tip.remove();
-    if (d.ok && d.messages.length) {
-      const frag = document.createDocumentFragment();
-      // 同一页内也按发送时间排序；分页游标仍用最小 id。
-      d.messages.slice().sort((a, b) =>
-        (Number(a.createdAt) || 0) - (Number(b.createdAt) || 0) || (a.id - b.id)
-      ).forEach(m => {
-        const el = buildMsgEl(m);
-        el.classList.add('msg-in');
-        frag.appendChild(el);
-      });
-      box.insertBefore(frag, box.firstChild);
-      // 游标换成这一页最早一条的 (发送时间, id)
-      const sorted = d.messages.slice().sort((a, b) =>
-        (Number(a.createdAt) || 0) - (Number(b.createdAt) || 0) || (a.id - b.id));
-      oldestId = sorted[0].id;
-      oldestTs = Number(sorted[0].createdAt) || 0;
-      hasMore = !!d.hasMore;
-      if (anchor) holdAnchor(box, anchor, frag);
-    } else { hasMore = false; }
-  } catch (e) { tip.remove(); }
-  loadingMore = false;
+    const seen = new Set(realMessageNodes().map(el => Number(el.dataset.id)));
+    const frag = document.createDocumentFragment();
+    const inserted = [];
+    (d.messages || []).slice().sort(compareChatMessages).forEach(m => {
+      recordHigh({ ...m, room }); resolvePendingByMessage(m);
+      if (seen.has(Number(m.id))) return;
+      seen.add(Number(m.id));
+      const el = buildMsgEl(m); el.classList.add('msg-in');
+      frag.appendChild(el); inserted.push(m);
+    });
+    if (forward) box.appendChild(frag); else box.insertBefore(frag, box.firstChild);
+    if (anchor && !forward) holdAnchor(box, anchor, { querySelectorAll: () => inserted.flatMap(m => Array.from(box.querySelectorAll('.msg[data-id="' + Number(m.id) + '"] img,.msg[data-id="' + Number(m.id) + '"] video'))) });
+    inserted.forEach(m => { if (recentRecalls.has(Number(m.id)) && !m.recalled) applyRecall({ id: m.id }); });
+    updateHistoryBounds();
+    if (forward) { hasNewer = !!d.hasNewer && (d.messages || []).length > 0; }
+    else { hasMore = !!d.hasMore && (d.messages || []).length > 0; }
+    updateReadLabels();
+  } catch (e) {
+    if (valid() && e.name !== 'AbortError') toast(e.message || '消息加载失败，请重试');
+  } finally {
+    tip.remove();
+    if (valid()) { loadingMore = false; loadingNewer = false; pageAbort = null; renderChatJumps(); scheduleMarkVisibleRead(); }
+  }
 }
-
 /* ---------------- 消息渲染 ---------------- */
 /* 可直接内嵌播放的视频：按扩展名判断，兼容旧消息（以前视频存在 type=file 里） */
 const VIDEO_EXT = ['.mp4', '.webm', '.ogv', '.ogg', '.m4v', '.mov'];
@@ -1293,14 +1849,50 @@ function isPlayableVideo(m) {
   const p = String(m.filePath).split('?')[0].toLowerCase();
   return VIDEO_EXT.some(x => p.endsWith(x));
 }
+function quizActionsHTML(m, isSelf, mtype) {
+  if (isSelf || m.recalled || mtype !== 'text' || !m.content) return '';
+  const id = Number(m.id) || 0;
+  const aiId = getAiId();
+  if (!id || !aiId || Number(m.fromId) !== aiId) return '';
+  return `<div class="quiz-msg-actions" data-msg-id="${id}">
+        <button type="button" class="quiz-msg-btn" title="简写这条回复" onclick="quizMsgAction(event, ${id}, 'shorten')">缩</button>
+        <button type="button" class="quiz-msg-btn quiz-msg-refresh" title="让 AI 重新回答" aria-label="重新回答" onclick="quizMsgAction(event, ${id}, 'regenerate')"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg></button>
+      </div>`;
+}
+function updateQuizMsgActions() {
+  const box = $('msgs');
+  if (!box) return;
+  box.classList.toggle('quiz-mode', !!(isAiPrivateChat() && AI_PRIVATE && AI_PRIVATE.quizMode));
+}
+async function quizMsgAction(ev, msgId, action) {
+  if (ev) { ev.preventDefault(); ev.stopPropagation(); }
+  const btn = ev && ev.currentTarget;
+  if (btn && btn.disabled) return;
+  if (btn) btn.disabled = true;
+  try {
+    const r = await fetch('/api/ai/quiz/action', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action, messageId: Number(msgId) }),
+    });
+    const d = await r.json();
+    if (!r.ok || !d.ok) {
+      toast((action === 'shorten' ? '简写失败：' : '重新回答失败：') + (d.detail || d.error || '未知错误'));
+    }
+  } catch (e) { toast('请求失败'); }
+  finally { if (btn) setTimeout(() => { btn.disabled = false; }, 800); }
+}
 function buildMsgEl(m) {
   const isSelf = ME && m.fromId === ME.id;
   const showName = currentRoom === 'group' && !isSelf;
   const time = fmtTime(m.createdAt || Date.now());
   // 兼容两种来源：历史消息用 m.type，WebSocket 实时推送用 m.msgType
   const mtype = m.msgType || m.type || 'text';
+  const eid = Number(m.eatInviteId);
+  const hasInvite = !m.recalled && !!window.EatInviteCards && Number.isSafeInteger(eid) && eid>0;
   let inner = '';
-  if (isPlayableVideo(m)) {
+  if(hasInvite){
+    inner='<button type="button" class="eat-invite-card"><span class="eat-invite-eyebrow">同行邀请</span><strong class="eat-invite-name">'+esc(m.content||'同行邀请')+'</strong><span class="eat-invite-info">查看邀请</span></button>';
+  } else if (isPlayableVideo(m)) {
     // 只渲染封面卡：点击前不发任何视频请求，40MB 的视频不会拖慢首屏（见 loadVideo）
     const vname = esc(m.fileName || '视频'), vsize = fmtSize(m.fileSize);
     inner = `<div class="bubble video-card" data-src="${esc(m.filePath)}" role="button" tabindex="0"
@@ -1342,16 +1934,18 @@ function buildMsgEl(m) {
   el.innerHTML = `
     ${avatarHTML(m.fromName || '?', m.fromAvatar)}
     <div class="msg-body">
-      ${showName ? `<div class="msg-sender">${esc(m.fromName)}${levelBadge(m.fromLevel)}</div>` : ''}
+      ${showName ? `<div class="msg-sender">${esc(m.fromName)}${titleTagOfId(m.fromId)}${levelBadge(m.fromLevel)}</div>` : ''}
       ${inner}
-      <div class="msg-time">${time}${isSelf ? `<span class="msg-read">${readLabelFor(m.id)}</span>` : ''}</div>
+      ${quizActionsHTML(m, isSelf, mtype)}
+      <div class="msg-time">${time}${isSelf ? `<span class="msg-read">${readLabelFor(m.id, m.createdAt)}</span>` : ''}</div>
     </div>`;
+  if(hasInvite) window.EatInviteCards.bind(el.querySelector('.eat-invite-card'),m);
   return el;
 }
-function scrollBottom() { const b = $('msgs'); b.scrollTop = b.scrollHeight; autoStick = true; }
+function scrollBottom() { const b = $('msgs'); b.scrollTop = b.scrollHeight; autoStick = true; if (unreadBatchRoom === currentRoom) unreadBatchVisible = unreadBatchVisibleIds(); renderChatJumps(); scheduleMarkVisibleRead(); }
 function showImg(src) { $('lightboxImg').src = src; $('lightbox').classList.add('on'); }
 /* 图片加载完高度变化：如果用户本来就贴在底部，跟着保持在底部 */
-function onImgLoad() { if (autoStick) { const b = $('msgs'); b.scrollTop = b.scrollHeight; } }
+function onImgLoad() { if (autoStick && !historyMode) scrollBottom(); else scheduleMarkVisibleRead(); }
 
 /* ---------------- 视频按需加载 ----------------
    进页面只渲染封面卡，点击后才把 src 挂到 <video> 上。
@@ -1427,88 +2021,531 @@ function mentionHitsMe(m) {
   return ms.some(x => x === 'all' || (ME && Number(x) === ME.id));
 }
 /* ---------------- 小火人流式回复 ---------------- */
-function onAiStream(m) {
-  const sid = m.streamId;
-  if (!sid) return;
-  if (m.phase === 'start') {
-    if (m.room !== currentRoom) return;
-    const box = $('msgs');
-    const empty = box.querySelector('.empty-tip'); if (empty) empty.remove();
-    const el = buildMsgEl({
-      id: 'stream-' + sid,
-      fromId: m.fromId, fromName: m.fromName || getAiName(),
-      fromAvatar: m.fromAvatar || (AI_INFO && AI_INFO.avatar) || '',
-      fromLevel: 0, msgType: 'text', content: '', createdAt: m.createdAt || Date.now()
-    });
-    el.classList.add('streaming');
-    el.dataset.streamId = sid;
-    const bubble = el.querySelector('.bubble');
-    if (bubble) bubble.innerHTML = '<span class="stream-thinking">正在思考…</span>';
-    box.appendChild(el);
-    aiStreams.set(sid, { el, text: '' });
-    scrollBottom();
-    return;
-  }
-  const rec = aiStreams.get(sid);
+function removeAiStream(id) {
+  const rec = aiStreams.get(id);
   if (!rec) return;
-  if (m.phase === 'delta') {
-    rec.text += m.text || '';
-    const bubble = rec.el.querySelector('.bubble');
-    if (bubble) bubble.innerHTML = renderContent({ content: rec.text });
-    if (autoStick) scrollBottom();
-  } else if (m.phase === 'error') {
-    const bubble = rec.el.querySelector('.bubble');
-    if (bubble) bubble.innerHTML = renderContent({ content: m.text || '（出错了）' });
-    rec.el.classList.remove('streaming');
-  }
+  if (rec.el) rec.el.remove();
+  aiStreams.delete(id);
 }
-
-function onIncoming(m) {
-  if (m.streamId && aiStreams.has(m.streamId)) {
-    const rec = aiStreams.get(m.streamId);
-    aiStreams.delete(m.streamId);
-    rec.el.remove();
-  }
-  const mine = ME && m.fromId === ME.id;
-  if (!mine && document.hidden) bgBump();      // 标签页在后台 → 计数并闪烁标题
-  notifyIncoming(m);                           // 页面级系统通知（内部自行判断是否正在看该房间）
-  const inThisRoom = m.room === currentRoom;
-  if (inThisRoom) {
-    const box = $('msgs');
-    const empty = box.querySelector('.empty-tip'); if (empty) empty.remove();
-    const el = buildMsgEl(m);
-    const ts = Number(m.createdAt) || 0;
-    const nodes = box.querySelectorAll('.msg');
-    const lastTs = nodes.length ? (Number(nodes[nodes.length - 1].dataset.createdAt) || 0) : 0;
-    if (ts && nodes.length && ts < lastTs) {
-      // 同步上来的旧消息不能追加到末尾，按 createdAt 插到正确位置。
-      let ref = null;
-      nodes.forEach(n => {
-        if (!ref && (Number(n.dataset.createdAt) || 0) > ts) ref = n;
-      });
-      if (ref) box.insertBefore(el, ref); else box.appendChild(el);
-    } else {
-      box.appendChild(el);
-      scrollBottom();
+function markAiStreamsDisconnected() {
+  aiStreams.forEach(rec => { rec.interrupted = true; });
+  aiCompressions.clear();
+  $('msgs').querySelectorAll('.ai-compress-hint').forEach(el => el.remove());
+  if (!historyMode && !historyLoading) renderAiStreams();
+}
+function reconcileAiStreams(m) {
+  aiStreams.forEach((rec, sid) => {
+    if (!rec.interrupted || rec.room !== m.room || Number(rec.start.fromId) !== Number(m.fromId)) return;
+    if (Number(m.createdAt) >= Number(rec.start.createdAt) && rec.text && String(m.content || '').startsWith(rec.text)) removeAiStream(sid);
+  });
+}
+function renderAiStreams() {
+  if (historyMode || historyLoading) return;
+  const box = $('msgs');
+  aiCompressions.forEach((rec, sid) => {
+    if (rec.room !== currentRoom) return;
+    if (!rec.el || !rec.el.isConnected) {
+      rec.el = document.createElement('div'); rec.el.className = 'ai-compress-hint';
+      rec.el.textContent = '（小火人正在整理上下文…）';
+      box.appendChild(rec.el);
     }
-    if (!mine) markRead(currentRoom);          // 正在看这个房间 → 自动已读
+  });
+  aiStreams.forEach((rec, sid) => {
+    if (rec.room !== currentRoom) return;
+    if (!rec.el || !rec.el.isConnected) {
+      const empty = box.querySelector('.empty-tip'); if (empty) empty.remove();
+      const m = rec.start;
+      rec.el = buildMsgEl({
+        id: 'stream-' + sid, fromId: m.fromId, fromName: m.fromName || getAiName(),
+        fromAvatar: m.fromAvatar || (AI_INFO && AI_INFO.avatar) || '', fromLevel: 0,
+        msgType: 'text', content: '', createdAt: m.createdAt || Date.now()
+      });
+      rec.el.classList.add('streaming'); rec.el.dataset.streamId = String(sid);
+      box.appendChild(rec.el);
+    }
+    const bubble = rec.el.querySelector('.bubble');
+    if (!bubble) return;
+    if (rec.text || rec.error) bubble.innerHTML = renderContent({ content: rec.text || rec.error });
+    else bubble.innerHTML = '<span class="stream-thinking">正在思考…</span>';
+    const old = rec.el.querySelector('.stream-status'); if (old) old.remove();
+    if (rec.interrupted || rec.error) {
+      const status = document.createElement('div'); status.className = 'stream-status';
+      status.textContent = rec.interrupted ? '连接中断，最终回复待同步' : '回复异常，等待服务器结果';
+      bubble.appendChild(status);
+    }
+  });
+}
+function onAiStream(m) {
+  const sid = m.streamId; if (!sid) return;
+  if (m.phase === 'compress') {
+    if (m.stage === 'start') aiCompressions.set(sid, { room: m.room, el: null });
+    else { const rec = aiCompressions.get(sid); if (rec && rec.el) rec.el.remove(); aiCompressions.delete(sid); }
+  } else if (m.phase === 'start') {
+    aiStreams.set(sid, { room: m.room, start: m, el: null, text: '', error: '', interrupted: false });
+    if (aiStreams.size > 100) removeAiStream(aiStreams.keys().next().value);
+  } else {
+    const rec = aiStreams.get(sid); if (!rec) return;
+    if (m.phase === 'delta') { rec.text += m.text || ''; rec.interrupted = false; }
+    else if (m.phase === 'error') rec.error = m.text || '（出错了）';
+  }
+  renderAiStreams();
+  if (!historyMode && !historyLoading && autoStick && !document.hidden) scrollBottom();
+}
+/* ---------------- 小火人私聊：设置 / 模型与推理等级 ---------------- */
+function fmtNum(n) { return Number(n || 0).toLocaleString('en-US'); }
+function fmtWhen(ts) {
+  if (!ts) return '';
+  const d = new Date(Number(ts)), p = x => String(x).padStart(2, '0');
+  return `${d.getMonth() + 1}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+function aiEffortLabel(v) {
+  const list = (AI_PRIVATE && AI_PRIVATE.efforts) || [];
+  const hit = list.find(x => (x.value || '') === (v || ''));
+  return hit ? hit.label : (v || '默认');
+}
+/* ---------------- 推理等级滑块样式（来自 HanaAyane/dsh-reasoning-effort） ---------------- */
+const EFFORT_STYLE_LABELS = {
+  deepseek: '大肥鱼', 'deepseek-winter': '大肥鱼·冬装', openai: 'GPT龙娘', claude: 'Claude娘',
+  gemini: 'Gemini哈基咪', grok: 'Grok大小姐', kimi: 'Kimi娘', glm: 'GLM小Z狐', qwen: 'Qwen娘', minimax: 'MiniMax海螺娘'
+};
+const EFFORT_STYLE_IDS = ['deepseek', 'deepseek-winter', 'openai', 'claude', 'gemini', 'grok', 'kimi', 'glm', 'qwen', 'minimax'];
+function effortFamilyForModel(model) {
+  const tokens = String(model || '').toLowerCase().match(/[a-z0-9]+|[\u4e00-\u9fff]+/g) || [];
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (/^deepseek\d*$/.test(t) || t === '深度求索') return 'deepseek';
+    if (/^(?:openai|chatgpt|gpt\d*|codex|o[134])$/.test(t)) return 'openai';
+    if (/^(?:anthropic|claude\d*)$/.test(t)) return 'claude';
+    if (/^(?:gemini\d*|gemma\d*)$/.test(t)) return 'gemini';
+    if (/^(?:grok\d*|xai)$/.test(t)) return 'grok';
+    if (/^(?:kimi\d*|moonshot(?:ai)?)$/.test(t)) return 'kimi';
+    if (/^(?:glm\d*|chatglm\d*|zhipu(?:ai)?)$/.test(t) || t === '智谱') return 'glm';
+    if (/^(?:qwen\d*|qwq|tongyi)$/.test(t) || t === '通义千问' || t === '千问') return 'qwen';
+    if (/^(?:minimax|hailuo|abab\d*)$/.test(t) || t === '海螺') return 'minimax';
+  }
+  return '';
+}
+function effortStyleForModel(model) {
+  const map = (AI_PRIVATE && AI_PRIVATE.effortStyles) || {};
+  let pick = map[model];
+  if (pick == null) {
+    const low = String(model || '').toLowerCase();
+    for (const k in map) if (String(k).toLowerCase() === low) { pick = map[k]; break; }
+  }
+  if (pick === 'off') return { runner: 'off', family: 'deepseek' };
+  if (pick && EFFORT_STYLE_IDS.indexOf(pick) >= 0) {
+    return { runner: pick, family: pick === 'deepseek-winter' ? 'deepseek' : pick };
+  }
+  const fam = effortFamilyForModel(model);
+  if (!fam) return { runner: 'deepseek-winter', family: 'deepseek' };
+  if (fam === 'deepseek') return { runner: 'deepseek', family: 'deepseek' };
+  return { runner: fam, family: fam };
+}
+function hexToRgb(hex) {
+  hex = String(hex || '').trim();
+  if (hex.charAt(0) === '#') hex = hex.slice(1);
+  if (hex.length === 3) hex = hex[0] + hex[0] + hex[1] + hex[1] + hex[2] + hex[2];
+  if (!/^[0-9a-f]{6}$/i.test(hex)) return null;
+  return [parseInt(hex.slice(0, 2), 16), parseInt(hex.slice(2, 4), 16), parseInt(hex.slice(4, 6), 16)];
+}
+function setAiSettingBusy(on) {
+  aiSettingBusy = on;
+  const btn = $('aiModelBtn'); if (btn) btn.disabled = on;
+  const save = $('aiSaveCfgBtn'); if (save) save.disabled = on;
+  const compress = $('aiCompressBtn'); if (compress) compress.disabled = on;
+  const clear = $('aiClearBtn'); if (clear) clear.disabled = on;
+  renderAiModelBar();
+}
+async function loadAiPrivateSettings(silent) {
+  if (aiSettingBusy) return AI_PRIVATE;
+  const seq = ++aiSettingsReadSeq, version = aiSettingsVersion;
+  try {
+    const r = await fetch('/api/ai/private/settings');
+    const d = await r.json();
+    if (seq !== aiSettingsReadSeq || version !== aiSettingsVersion || aiSettingBusy) return null;
+    if (!r.ok || !d.ok) { if (!silent) toast('加载小火人设置失败'); return null; }
+    AI_PRIVATE = d;
+    renderAiModelBar(); renderQuizToggle();
+    if ($('aiCfgModal').classList.contains('on')) renderAiCfg();
+    return d;
+  } catch (_) { if (!silent) toast('加载小火人设置失败'); return null; }
+}
+function renderAiModelBar() {
+  const label = $('aiModelLabel'), ef = $('aiEffortLabel');
+  if (!label || !ef) return;
+  if (aiSettingBusy) { label.textContent = '应用设置中…'; ef.style.display = 'none'; return; }
+  if (!AI_PRIVATE) { label.textContent = '小火人'; ef.style.display = 'none'; return; }
+  const model = AI_PRIVATE.effectiveModel || AI_PRIVATE.defaultModel || '未选择模型';
+  const effort = AI_PRIVATE.effectiveEffort || '';
+  label.textContent = model;
+  ef.textContent = effort ? aiEffortLabel(effort) : '';
+  ef.style.display = effort ? '' : 'none';
+}
+const DEFAULT_INPUT_PH = '输入消息…（输入 @ 可提醒他人 · Ctrl+V 粘贴图片）';
+function setInputPlaceholder(quizOn) {
+  const inp = $('input'); if (!inp) return;
+  inp.placeholder = quizOn ? '发题目或截图，自动查题库…（刷题模式已开启）' : DEFAULT_INPUT_PH;
+}
+function renderQuizToggle() {
+  const btn = $('quizToggleBtn'); if (!btn) return;
+  const on = !!(AI_PRIVATE && AI_PRIVATE.quizMode);
+  const enabled = !!(AI_PRIVATE && AI_PRIVATE.quizEnabled);
+  btn.classList.toggle('on', on);
+  btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+  btn.textContent = on ? '📝 刷题 · 开' : '📝 刷题';
+  btn.disabled = !enabled;
+  btn.title = enabled ? '刷题模式' : '管理员未开启刷题模式';
+  if (isAiPrivateChat()) setInputPlaceholder(on);
+  updateQuizMsgActions();
+}
+async function toggleQuizMode() {
+  if (!AI_PRIVATE) { await loadAiPrivateSettings(true); if (!AI_PRIVATE) return; }
+  if (!AI_PRIVATE.quizEnabled) return toast('管理员未开启刷题模式');
+  const next = !AI_PRIVATE.quizMode;
+  const d = await saveAiPrivateSetting({ quizMode: next });
+  if (d) toast(next ? '刷题模式已开启' : '刷题模式已关闭');
+}
+function closeAiModelMenu() {
+  const m = $('aiModelMenu'); if (!m) return;
+  m.classList.remove('on'); m.innerHTML = '';
+  const b = $('aiModelBtn'); if (b) b.classList.remove('open');
+  aiModelMenuView = 'root';
+}
+function openAiModelMenu() {
+  const m = $('aiModelMenu'); if (!m || !AI_PRIVATE || aiSettingBusy || !isAiPrivateChat()) return;
+  aiModelMenuView = 'root'; renderAiModelMenu();
+  m.classList.add('on');
+  const b = $('aiModelBtn'); if (b) b.classList.add('open');
+}
+function toggleAiModelMenu(e) {
+  if (e) e.stopPropagation();
+  if (aiSettingBusy) return;
+  const m = $('aiModelMenu'); if (!m) return;
+  if (m.classList.contains('on')) { closeAiModelMenu(); return; }
+  if (!AI_PRIVATE) { loadAiPrivateSettings(true).then(() => openAiModelMenu()); return; }
+  openAiModelMenu();
+}
+function renderAiModelMenu() {
+  const m = $('aiModelMenu'); if (!m || !AI_PRIVATE) return;
+  m.classList.toggle('efforts-view', aiModelMenuView === 'efforts');
+  if (aiModelMenuView === 'models') {
+    const models = AI_PRIVATE.models || [];
+    const cur = AI_PRIVATE.effectiveModel || '';
+    m.innerHTML = '<div class="ai-mm-head"><button type="button" class="ai-mm-back" data-back="1">‹</button><span>模型</span></div>' +
+      (models.length
+        ? models.map(x => `<button type="button" class="ai-mm-item${x.id === cur ? ' on' : ''}" data-model="${esc(x.id)}"><span class="ai-mm-name">${esc(x.id)}</span>${x.id === cur ? '<span class="ai-mm-check">✓</span>' : ''}</button>`).join('')
+        : '<div class="ai-mm-empty">暂无可用模型</div>');
     return;
   }
-  // 不在当前房间 → 未读 +1
-  if (!mine) {
-    unread[m.room] = (unread[m.room] || 0) + 1;
-    if (m.room === 'group' && mentionHitsMe(m)) mentionGroup = true;   // 有人@我 → 侧栏立即标红
-    renderUsers();
+  if (aiModelMenuView === 'efforts') {
+    const list = AI_PRIVATE.efforts || [];
+    if (!list.length) {
+      m.innerHTML = '<div class="ai-mm-head"><button type="button" class="ai-mm-back" data-back="1">‹</button><span>推理等级</span></div><div class="ai-mm-empty">暂无可选档位</div>';
+      return;
+    }
+    const cur = AI_PRIVATE.effectiveEffort || '';
+    const count = list.length;
+    let idx = 0;
+    for (let i = 0; i < count; i++) if ((list[i].value || '') === cur) { idx = i; break; }
+    const pct = count > 1 ? (idx / (count - 1)) * 100 : 0;
+    const ticks = list.map((x, i) => `<span class="re-effort-tick${i === idx ? ' is-selected' : ''}" style="left:${count > 1 ? (i / (count - 1)) * 100 : 0}%" title="${esc(x.label)}">·</span>`).join('');
+    const st = effortStyleForModel(AI_PRIVATE.effectiveModel || AI_PRIVATE.model || '');
+    const chibi = st.runner !== 'off';
+    m.innerHTML = '<div class="ai-mm-head"><button type="button" class="ai-mm-back" data-back="1">‹</button><span>推理等级</span></div>' +
+      `<div class="re-effort${chibi ? ' is-chibi' : ''}" data-re-theme="${st.family}"${chibi ? ` data-re-runner="${st.runner}"` : ''}>` +
+        `<div class="re-effort-slider" id="reEffortSlider" style="--re-progress:${pct}%"${idx === count - 1 ? ' data-top="true"' : ''}>` +
+          '<div class="re-effort-track" aria-hidden="true"></div>' +
+          '<div class="re-effort-fx" aria-hidden="true"><canvas class="re-effort-canvas"></canvas><span class="re-effort-flare"></span></div>' +
+          `<input class="re-effort-input" id="reEffortInput" type="range" min="0" max="${count - 1}" step="0.01" value="${idx}" aria-label="推理等级" aria-valuetext="${esc(list[idx].label)}">` +
+          '<span class="re-effort-knob" aria-hidden="true"></span>' +
+        '</div>' +
+        `<div class="re-effort-ticks" aria-hidden="true">${ticks}</div>` +
+        `<div class="re-effort-name" id="reEffortName">${esc(list[idx].label)}</div>` +
+      '</div>';
+    bindEffortSlider(list);
+    return;
   }
-  if (m.room === 'group') {
-    toast(`💬 ${m.fromName}：${previewOf(m)}`);
-  } else if (!mine) {
-    const peer = m.fromId === ME.id ? m.toId : m.fromId;
-    const u = onlineUsers.find(x => x.id === peer);
-    toast(`✉️ ${u ? (u.displayName || u.username) : '有人'} 给你发了私聊`);
-  }
+  const model = AI_PRIVATE.effectiveModel || AI_PRIVATE.defaultModel || '未选择模型';
+  const eff = AI_PRIVATE.effectiveEffort ? aiEffortLabel(AI_PRIVATE.effectiveEffort) : '默认';
+  m.innerHTML =
+    `<button type="button" class="ai-mm-row" data-view="models"><span class="ai-mm-label">模型</span><span class="ai-mm-val">${esc(model)}</span><span class="ai-mm-arrow">›</span></button>` +
+    `<button type="button" class="ai-mm-row" data-view="efforts"><span class="ai-mm-label">推理等级</span><span class="ai-mm-val">${esc(eff)}</span><span class="ai-mm-arrow">›</span></button>`;
+}
+/* 推理等级滑块：样式移植自 HanaAyane/dsh-reasoning-effort（大肥鱼跑步） */
+function bindEffortSlider(list) {
+  const slider = $('reEffortSlider'), input = $('reEffortInput'), nameEl = $('reEffortName');
+  if (!slider || !input || !nameEl) return;
+  const count = list.length;
+  const tickEls = slider.parentNode.querySelectorAll('.re-effort-tick');
+  let dragging = false;
+  const setVisual = (v) => {
+    const idx = Math.max(0, Math.min(count - 1, Math.round(v)));
+    const pct = count > 1 ? Math.max(0, Math.min(1, v / (count - 1))) * 100 : 0;
+    slider.style.setProperty('--re-progress', pct + '%');
+    if (idx >= count - 1) slider.setAttribute('data-top', 'true'); else slider.removeAttribute('data-top');
+    for (let i = 0; i < tickEls.length; i++) tickEls[i].classList.toggle('is-selected', i === idx);
+    nameEl.textContent = list[idx].label;
+    input.setAttribute('aria-valuetext', list[idx].label);
+  };
+  input.addEventListener('input', () => {
+    if (!dragging) { dragging = true; slider.classList.add('is-dragging'); }
+    setVisual(Number(input.value));
+  });
+  input.addEventListener('change', () => {
+    dragging = false; slider.classList.remove('is-dragging');
+    const idx = Math.max(0, Math.min(count - 1, Math.round(Number(input.value))));
+    input.value = idx;
+    setVisual(idx);
+    const v = list[idx].value || '';
+    if (v === (AI_PRIVATE.effectiveEffort || '')) return;
+    pickAiEffort(v);
+  });
+  input.addEventListener('keydown', (e) => {
+    const cur = Math.round(Number(input.value));
+    let next = null;
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') next = Math.max(0, cur - 1);
+    else if (e.key === 'ArrowRight' || e.key === 'ArrowUp') next = Math.min(count - 1, cur + 1);
+    else if (e.key === 'Home') next = 0;
+    else if (e.key === 'End') next = count - 1;
+    if (next === null) return;
+    e.preventDefault();
+    input.value = next;
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  startEffortFx(slider);
+}
+function startEffortFx(slider) {
+  const cv = slider.querySelector('.re-effort-canvas');
+  if (!cv || !cv.getContext) return;
+  const ctx = cv.getContext('2d');
+  if (!ctx) return;
+  const t0 = performance.now();
+  const draw = () => {
+    if (!cv.isConnected) return;
+    const w = cv.clientWidth, h = cv.clientHeight;
+    if (w > 0 && h > 0) {
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(h * dpr)) {
+        cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
+      }
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, w, h);
+      const pct = parseFloat(slider.style.getPropertyValue('--re-progress')) || 0;
+      const origin = pct / 100 * w;
+      const isDark = document.documentElement.dataset.theme !== 'light';
+      const acc = hexToRgb(getComputedStyle(slider).getPropertyValue('--re-track-accent')) || [126, 192, 255];
+      if (origin > 0) {
+        const t = (performance.now() - t0) / 1000;
+        ctx.save(); ctx.beginPath(); ctx.rect(0, 0, origin, h); ctx.clip();
+        const cell = 4;
+        for (let x = 0; x < origin; x += cell) {
+          const delta = x + cell * 0.5 - origin, distance = Math.abs(delta);
+          const sinA = Math.max(0, Math.sin(distance / 10 - t * 7.4));
+          const sinB = Math.max(0, Math.sin(distance / 23 - t * 4.1 + 1.7));
+          const sinC = Math.max(0, Math.sin(distance / 40 - t * 2.2 + 3.4));
+          const waveA = Math.pow(sinA, 2.6), waveB = Math.pow(sinB, 3.2), waveC = Math.pow(sinC, 4);
+          const crest = Math.pow(sinA, 15) + Math.pow(sinB, 18) * 0.78;
+          const wave = Math.min(1, waveA * 0.76 + waveB * 0.58 + waveC * 0.32);
+          const trail = 0.38 + 0.62 * Math.exp(-distance / Math.max(55, w * 0.72));
+          const pillar = Math.pow(Math.max(0, Math.sin(x / 20 + t * 1.6)), 3) * 0.27;
+          const energy = trail * (wave * 1.04 + pillar + crest * 0.32);
+          if (energy > 0.012) {
+            const near = Math.max(0, 1 - distance / Math.max(1, w * 0.78));
+            const lit = Math.min(1, near * 0.55 + wave * 0.22 + crest * 0.12);
+            const r = isDark ? Math.round(acc[0] + (255 - acc[0]) * lit) : Math.round(acc[0] * (0.72 + 0.28 * near));
+            const g = isDark ? Math.round(acc[1] + (255 - acc[1]) * lit) : Math.round(acc[1] * (0.72 + 0.28 * near));
+            const b = isDark ? Math.round(acc[2] + (255 - acc[2]) * lit) : Math.round(acc[2] * (0.72 + 0.28 * near));
+            const a = isDark ? Math.min(0.88, energy * 0.72) : Math.min(0.62, energy * 0.54);
+            ctx.fillStyle = 'rgba(' + r + ',' + g + ',' + b + ',' + a.toFixed(3) + ')';
+            ctx.fillRect(x, 0, cell - 1, h);
+          }
+        }
+        ctx.restore();
+        const glow = ctx.createRadialGradient(origin, h / 2, 0, origin, h / 2, 24);
+        glow.addColorStop(0, isDark ? 'rgba(255,255,255,.86)' : 'rgba(255,255,255,.88)');
+        glow.addColorStop(0.14, 'rgba(' + Math.round(acc[0] * 0.75 + 64) + ',' + Math.round(acc[1] * 0.75 + 64) + ',' + Math.round(acc[2] * 0.75 + 64) + ',.54)');
+        glow.addColorStop(0.44, 'rgba(' + acc[0] + ',' + acc[1] + ',' + acc[2] + ',.28)');
+        glow.addColorStop(1, 'rgba(0,0,0,0)');
+        ctx.fillStyle = glow;
+        ctx.fillRect(origin - 26, 0, 52, h);
+      }
+    }
+    requestAnimationFrame(draw);
+  };
+  requestAnimationFrame(draw);
 }
 
+function onAiModelMenuClick(e) {
+  const back = e.target.closest('.ai-mm-back');
+  if (back) { e.stopPropagation(); aiModelMenuView = 'root'; renderAiModelMenu(); return; }
+  const row = e.target.closest('.ai-mm-row');
+  if (row) { e.stopPropagation(); aiModelMenuView = row.dataset.view || 'root'; renderAiModelMenu(); return; }
+  const item = e.target.closest('.ai-mm-item');
+  if (!item) return;
+  e.stopPropagation();
+  if (item.dataset.model !== undefined) pickAiModel(item.dataset.model);
+  else if (item.dataset.effort !== undefined) pickAiEffort(item.dataset.effort);
+}
+async function pickAiModel(id) {
+  closeAiModelMenu();
+  const d = await saveAiPrivateSetting({ model: id });
+  if (d) toast('已切换模型：' + (d.effectiveModel || id));
+}
+async function pickAiEffort(v) {
+  const d = await saveAiPrivateSetting({ reasoningEffort: v });
+  if (d) toast('推理等级：' + (d.effectiveEffort ? aiEffortLabel(d.effectiveEffort) : '默认'));
+}
+async function saveAiPrivateSetting(patch) {
+  if (aiSettingBusy) { toast('设置正在保存，请稍候'); return null; }
+  aiSettingsVersion++; setAiSettingBusy(true);
+  try {
+    const r = await fetch('/api/ai/private/settings', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(patch),
+    });
+    const d = await r.json();
+    if (!r.ok || !d.ok) { toast('保存失败：' + (d.detail || d.error || '未知错误')); return null; }
+    AI_PRIVATE = d;
+    renderQuizToggle();
+    if ($('aiCfgModal').classList.contains('on')) renderAiCfg();
+    return d;
+  } catch (_) { toast('保存失败'); return null; }
+  finally { setAiSettingBusy(false); }
+}
+function openAiCfg() {
+  if (!isAiPrivateChat()) return;
+  $('aiCfgModal').classList.add('on');
+  renderAiCfg(); loadAiPrivateSettings().then(() => renderAiCfg());
+}
+function closeAiCfg() { $('aiCfgModal').classList.remove('on'); scheduleMarkVisibleRead(); }
+function renderAiCfg() {
+  if (!AI_PRIVATE) return;
+  const ctx = AI_PRIVATE.context || {};
+  $('aiCfgTokens').textContent = fmtNum(ctx.tokens);
+  $('aiCfgLimit').textContent = fmtNum(ctx.limit || AI_PRIVATE.threshold);
+  const sub = [String(ctx.msgCount || 0) + ' 条消息', '模型窗口 ' + fmtNum(ctx.modelWindow), '最大输出 ' + fmtNum(ctx.modelMaxOutput)];
+  if (ctx.hasSummary) sub.push('已压缩 · 摘要 ' + fmtNum(ctx.summaryLength) + ' 字' + (ctx.compressedAt ? ' · ' + fmtWhen(ctx.compressedAt) : ''));
+  $('aiCfgSub').textContent = sub.join(' · ');
+  const ta = $('aiGlobalPrompt');
+  if (!aiPromptDirty && document.activeElement !== ta) ta.value = AI_PRIVATE.globalPrompt || '';
+  const hint = $('aiPromptState'); if (hint) hint.textContent = aiPromptDirty ? '有尚未保存的提示词修改' : '';
+  setAiSettingBusy(aiSettingBusy);
+}
+$('aiGlobalPrompt').addEventListener('input', () => {
+  aiPromptDirty = true;
+  if ($('aiPromptState')) $('aiPromptState').textContent = '有尚未保存的提示词修改';
+});
+async function saveAiCfg() {
+  const ta = $('aiGlobalPrompt'), raw = ta.value;
+  const d = await saveAiPrivateSetting({ globalPrompt: (raw || '').trim() });
+  if (d) {
+    if (ta.value === raw) { aiPromptDirty = false; ta.value = d.globalPrompt || ''; renderAiCfg(); }
+    toast('已保存全局提示词');
+  }
+}
+async function compressAiCtx() {
+  if (aiSettingBusy) return;
+  const btn = $('aiCompressBtn');
+  aiSettingsVersion++; setAiSettingBusy(true); btn.textContent = '压缩中…';
+  try {
+    const r = await fetch('/api/ai/private/compress', { method: 'POST' });
+    const d = await r.json();
+    if (!r.ok || !d.ok) { toast('压缩失败：' + (d.detail || d.error || '未知错误')); return; }
+    AI_PRIVATE = d; renderAiCfg();
+    if (d.nothing) toast(d.message || '对话太短，无需压缩');
+    else toast('已压缩：' + fmtNum(d.beforeTokens) + ' → ' + fmtNum(d.afterTokens) + ' tokens');
+  } catch (_) { toast('压缩失败'); }
+  finally { setAiSettingBusy(false); btn.textContent = '立即压缩'; }
+}
+async function clearAiCtx() {
+  if (aiSettingBusy) return;
+  if (!confirm('确定开启新的 AI 对话吗？小火人将忘记之前的上下文，已保存的聊天记录仍然保留。')) return;
+  aiSettingsVersion++; setAiSettingBusy(true);
+  try {
+    const r = await fetch('/api/ai/private/clear', { method: 'POST' });
+    const d = await r.json();
+    if (!r.ok || !d.ok) { toast('清除失败：' + (d.detail || d.error || '未知错误')); return; }
+    AI_PRIVATE = d; renderAiCfg();
+    toast('已清除上下文，开启新对话（记录保留）');
+  } catch (_) { toast('清除失败'); }
+  finally { setAiSettingBusy(false); }
+}
+(function bindAiModelMenu() {
+  const menu = $('aiModelMenu'); if (menu) menu.addEventListener('click', onAiModelMenuClick);
+  document.addEventListener('click', e => {
+    const bar = $('aiModelBar'), m = $('aiModelMenu');
+    if (m && m.classList.contains('on') && bar && !bar.contains(e.target)) closeAiModelMenu();
+  });
+  document.addEventListener('keydown', e => { if (e.key === 'Escape') closeAiModelMenu(); });
+})();
+
+function insertLiveMessage(m, markSeen = false) {
+  const box = $('msgs'), id = Number(m.id);
+  if (!id || realMessageNodes().some(el => Number(el.dataset.id) === id)) return false;
+  // 旧时戳补传若落在未加载的历史区间，不能提前插入并移动最早分页游标；
+  // 上滑查询自然包含它。若已经载入全部旧消息，则可直接按时间插入。
+  if (hasMore && oldestId && compareChatMessages(m, { id: oldestId, createdAt: oldestTs }) < 0) { loadUnread(); return false; }
+  const keep = autoStick && !historyMode && !document.hidden && (box.scrollHeight - box.scrollTop - box.clientHeight < 120);
+  const anchor = keep ? null : pickAnchor(box);
+  const empty = box.querySelector('.empty-tip'); if (empty) empty.remove();
+  const el = buildMsgEl(m);
+  const ref = realMessageNodes().find(node => compareChatMessages({ id: node.dataset.id, createdAt: node.dataset.createdAt }, m) > 0);
+  const trailing = box.querySelector('.pending-msg, .streaming');
+  box.insertBefore(el, ref || trailing || null);
+  if (recentRecalls.has(id) && !m.recalled) applyRecall({ id });
+  updateHistoryBounds();
+  if (keep) {
+    scrollBottom();
+    if (markSeen && chatViewUncovered()) {
+      unreadBatchMarkSeen(id);
+      // 本来没有未读、人又贴底：直接记已读，切房间也不会再冒红点。
+      if (unreadLoaded && unreadOf(currentRoom) <= 0) markRead(currentRoom, id, Number(m.createdAt) || 0);
+    }
+  }
+  else if (anchor && ref) holdAnchor(box, anchor, el);
+  renderChatJumps();
+  scheduleMarkVisibleRead();
+  return true;
+}
+function onIncoming(m, replay = false) {
+  if (!m || !m.room || !m.id) return;
+  recordHigh(m);
+  resolvePendingByMessage(m);
+  if (m.streamId) removeAiStream(m.streamId);
+  // 断线补收的正式回复可能没有流 ID，用同一会话和完整文本匹配已中断的临时气泡。
+  reconcileAiStreams(m);
+  const id = String(m.id);
+  const already = seenIncoming.has(id);
+  if (!already) {
+    seenIncoming.add(id);
+    if (seenIncoming.size > 4000) seenIncoming.delete(seenIncoming.values().next().value);
+  }
+  const mine = ME && Number(m.fromId) === Number(ME.id);
+  const box = $('msgs');
+  const liveAtBottom = m.room === currentRoom && !historyMode && chatViewUncovered() && autoStick && box &&
+    (box.scrollHeight - box.scrollTop - box.clientHeight < 120);
+  if (!mine && !already && !replay) {
+    // 已经贴底看着这个房间时，新消息直接算已看，不涨未读、不冒红点/胶囊。
+    if (!(liveAtBottom && unreadLoaded && unreadOf(m.room) <= 0)) {
+      unread[m.room] = (unread[m.room] || 0) + 1;
+      if (m.room === 'group' && mentionHitsMe(m)) mentionGroup = true;
+      unreadRevision++; renderUsers();
+      if (document.hidden) bgBump();
+    }
+    notifyIncoming(m);
+  }
+  if (m.room === currentRoom) {
+    if (historyLoading) liveDuringHistory.set(Number(m.id), m);
+    else if (!historyMode) insertLiveMessage(m, !mine && !already && !replay);
+    else { hasNewer = true; renderChatJumps(); }
+    renderChatJumps(); scheduleMarkVisibleRead();
+    return;
+  }
+  if (!already && !replay && m.room === 'group') toast('💬 ' + m.fromName + '：' + previewOf(m));
+  else if (!mine && !already && !replay) {
+    const u = onlineUsers.find(x => x.id === m.fromId);
+    toast('✉️ ' + (u ? (u.displayName || u.username) : '有人') + ' 给你发了私聊');
+  }
+}
 /* ---------------- 发送 ---------------- */
 function onKey(e) {
   if (mentionPopOpen()) {                    // @选择框打开时优先处理导航/选择
@@ -1519,28 +2556,142 @@ function onKey(e) {
   if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
   const t = e.target; t.style.height = 'auto'; t.style.height = Math.min(t.scrollHeight, 110) + 'px';
 }
+function createChatKey() {
+  // 后端支持 1–80 个字母数字、短横线与下划线，重试始终使用同一个 key。
+  if (window.crypto && typeof window.crypto.randomUUID === 'function') return window.crypto.randomUUID();
+  return 'web-' + Date.now().toString(36) + '-' + (++sendCounter).toString(36) + '-' + Math.random().toString(36).slice(2, 12);
+}
+function isAiRoom(room) {
+  const aid = getAiId();
+  return !!(aid && ME && room === pmRoom(ME.id, aid));
+}
+function queueChatMessage(payload, room, uploadedFor) {
+  // A completed HTTP upload must survive a brief WS outage. Keep only its reference and original target.
+  if (uploadedFor && wsAuthExpired) { toast('附件未发送：登录已过期，请重新登录后再选文件'); return false; }
+  if (!uploadedFor && !transportReady()) { toast(wsAuthExpired ? '登录已过期，请重新登录' : '连接断开，正在重连…'); return false; }
+  if (!uploadedFor && isAiRoom(room) && aiSettingBusy) { toast('小火人设置正在应用，请稍候再发送'); return false; }
+  const key = createChatKey();
+  const rec = { key, room, payload: { ...payload, clientMessageId: key }, state: 'sending', timer: null, reason: '', label: uploadedFor || $('chName').textContent };
+  pendingSends.set(key, rec);
+  if (uploadedFor && isAiRoom(room) && aiSettingBusy) {
+    rec.state = 'failed'; rec.reason = '附件已上传，设置应用后请点重试'; renderPendingMessages();
+  } else transmitPending(rec);
+  if (uploadedFor && room !== currentRoom && rec.state !== 'sending') toast('附件已上传，待发至 ' + rec.label);
+  // 从历史定位页主动发送时回到最新，避免待确认气泡被隐藏。
+  if (historyMode && room === currentRoom) loadHistory(room);
+  return true;
+}
+function transmitPending(rec) {
+  if (isAiRoom(rec.room) && aiSettingBusy) { rec.state = 'failed'; rec.reason = '设置应用后请点重试'; renderPendingMessages(); return; }
+  if (!transportReady()) { rec.state = 'waiting'; rec.reason = '等待重新连接'; renderPendingMessages(); return; }
+  clearTimeout(rec.timer);
+  rec.state = 'sending'; rec.reason = '';
+  renderPendingMessages();
+  try {
+    WS.send(JSON.stringify(rec.payload));
+    rec.timer = setTimeout(() => {
+      if (!pendingSends.has(rec.key) || rec.state !== 'sending') return;
+      rec.state = 'failed'; rec.reason = '尚未收到服务器确认';
+      renderPendingMessages();
+    }, 12000);
+  } catch (_) {
+    rec.state = 'waiting'; rec.reason = '连接断开，待确认'; renderPendingMessages();
+  }
+}
+function renderPendingMessages() {
+  const box = $('msgs');
+  if (!box) return;
+  box.querySelectorAll('.pending-msg').forEach(el => el.remove());
+  if (historyLoading || historyMode) return;
+  pendingSends.forEach(rec => {
+    if (rec.room !== currentRoom) return;
+    const el = document.createElement('div'); el.className = 'msg self pending-msg';
+    el.dataset.key = rec.key;
+    const body = document.createElement('div'); body.className = 'msg-body';
+    const bubble = document.createElement('div'); bubble.className = 'bubble';
+    bubble.textContent = rec.payload.msgType === 'text' ? rec.payload.content : rec.payload.msgType === 'sticker' ? '[表情包]' : '[附件] ' + (rec.payload.file?.name || '');
+    const status = document.createElement('div'); status.className = 'msg-time pending-state';
+    status.textContent = rec.state === 'sending' ? '发送中…' : (rec.reason || '发送未确认');
+    if (rec.state !== 'sending') {
+      const retry = document.createElement('button'); retry.type = 'button'; retry.className = 'f-btn'; retry.textContent = '重试';
+      retry.onclick = () => {
+        if (isAiRoom(rec.room) && aiSettingBusy) return toast('小火人设置正在应用，请稍候');
+        transmitPending(rec);
+      };
+      const dismiss = document.createElement('button'); dismiss.type = 'button'; dismiss.className = 'f-btn'; dismiss.textContent = '移除';
+      dismiss.onclick = () => {
+        // 未确认的发送可能已经落库，移除只清理本地状态，不谎称撤回。
+        clearTimeout(rec.timer); pendingSends.delete(rec.key); renderPendingMessages();
+        toast('已移除本地待确认记录，已送达的消息不会被撤回');
+      };
+      status.appendChild(retry); status.appendChild(dismiss);
+    }
+    body.appendChild(bubble); body.appendChild(status); el.appendChild(body);
+    const empty = box.querySelector('.empty-tip'); if (empty) empty.remove();
+    box.appendChild(el);
+  });
+}
+function resolvePendingByMessage(m) {
+  const key = m && m.clientMessageId;
+  if (!key || !pendingSends.has(key) || (ME && Number(m.fromId) !== Number(ME.id))) return;
+  const rec = pendingSends.get(key);
+  clearTimeout(rec.timer); pendingSends.delete(key);
+  if (rec.room === currentRoom) renderPendingMessages();
+}
+function handleChatAck(m) {
+  const rec = pendingSends.get(m.clientMessageId);
+  if (rec) { clearTimeout(rec.timer); pendingSends.delete(rec.key); if (rec.room === currentRoom) renderPendingMessages(); }
+  if (m.message) onIncoming(m.message, true);
+}
+function handleChatError(m) {
+  const rec = pendingSends.get(m.clientMessageId); if (!rec) return;
+  clearTimeout(rec.timer); rec.state = 'failed'; rec.reason = m.reason || '发送失败';
+  if (rec.room === currentRoom) renderPendingMessages();
+  else toast('发送失败，请返回 ' + rec.label + ' 查看');
+}
+function markSendsDisconnected() {
+  pendingSends.forEach(rec => {
+    if (rec.state === 'sending') {
+      clearTimeout(rec.timer); rec.state = 'waiting'; rec.reason = '连接断开，待确认';
+    }
+  });
+  renderPendingMessages();
+}
+function retryUnconfirmedSends() {
+  pendingSends.forEach(rec => { if (rec.state === 'waiting') transmitPending(rec); });
+}
+
 function send() {
   const inp = $('input'); const v = inp.value.trim();
   if (!v) return;
-  if (!WS || WS.readyState !== 1) return toast('连接断开，正在重连…');
+  if (Array.from(v).length > 4000) return toast('消息超过 4000 字，请分段发送');
   const payload = { type: 'chat', msgType: 'text', content: v };
   if (currentRoom !== 'group' && currentPeer) payload.to = currentPeer.id;
-  if (currentRoom === 'group' && mentionPick.size) {         // 只带上文本里仍然存在的 @对象
+  if (currentRoom === 'group' && mentionPick.size) {
     const ms = [];
     mentionPick.forEach((id, name) => { if (v.indexOf('@' + name) >= 0) ms.push(id); });
     if (ms.length) payload.mentions = ms;
   }
-  WS.send(JSON.stringify(payload));
+  if (!queueChatMessage(payload, currentRoom)) return;
   inp.value = ''; inp.style.height = 'auto';
   mentionPick.clear();
   hideMentionPop();
+  if (!historyMode) scrollBottom();
 }
-/* 上传进度 + 取消：同一时间只跑一个，40MB 视频能看见百分比，也能中途放弃 */
-let upXHR = null;
-function uploadAndSend(file) {
-  if (!file) return;
+
+/* 附件直接发送：选图 / 粘贴 → 上传 → 发送（恢复 v2 行为，不做二次确认） */
+let upXHR = null, selectedFileTarget = null;
+function pickChatFile(inputId) {
+  selectedFileTarget = { room: currentRoom, peerId: currentPeer?.id || null, label: $('chName').textContent };
+  $(inputId).click();
+}
+function uploadAndSend(file, target) {
+  if (!file || !ME) return;
   if (file.size > 50 * 1024 * 1024) return toast('文件超过 50MB 限制');
   if (upXHR) return toast('上一个文件还在上传，请稍候');
+  const t = target || { room: currentRoom, peerId: currentPeer?.id || null };
+  const room = t.room || currentRoom;
+  const targetLabel = t.label || (room === 'group' ? '群聊大厅' : displayNameForId(t.peerId, '原私聊'));
   const tip = $('upTip');
   tip.innerHTML = '上传中 <b>0%</b> · <button type="button" class="up-cancel">取消</button>';
   const pctEl = tip.querySelector('b');
@@ -1554,21 +2705,22 @@ function uploadAndSend(file) {
   xhr.onload = () => {
     let d = {};
     try { d = JSON.parse(xhr.responseText || '{}'); } catch (_) {}
-    if (!d.ok) { finish(); return toast(d.error || '上传失败'); }
+    if (xhr.status < 200 || xhr.status >= 300 || !d.ok || !d.url) { finish(); return toast(d.error || '上传失败'); }
     finish();
     const payload = { type: 'chat', msgType: d.isVideo ? 'video' : (d.isImage ? 'image' : 'file'), content: '', file: { url: d.url, name: d.name, size: d.size } };
-    if (currentRoom !== 'group' && currentPeer) payload.to = currentPeer.id;
-    WS.send(JSON.stringify(payload));
+    if (room !== 'group' && t.peerId != null) payload.to = t.peerId;
+    queueChatMessage(payload, room, targetLabel);
   };
   xhr.onerror = () => { finish(); toast('上传失败'); };
   xhr.onabort = () => { finish(); toast('已取消上传'); };
   const fd = new FormData(); fd.append('file', file);
-  xhr.open('POST', '/api/upload');
-  xhr.send(fd);
+  xhr.open('POST', '/api/upload'); xhr.send(fd);
 }
-
-$('fileInput').addEventListener('change', e => { const f = e.target.files[0]; e.target.value = ''; if (f) uploadAndSend(f); });
-$('anyInput').addEventListener('change', e => { const f = e.target.files[0]; e.target.value = ''; if (f) uploadAndSend(f); });
+['fileInput', 'anyInput'].forEach(id => $(id).addEventListener('change', e => {
+  const f = e.target.files[0], target = selectedFileTarget;
+  selectedFileTarget = null; e.target.value = '';
+  if (f) uploadAndSend(f, target);
+}));
 $('avatarInput').addEventListener('change', e => { const f = e.target.files[0]; e.target.value = ''; if (f) uploadAvatar(f); });
 
 /* ---- @提及：输入框触发 ---- */
@@ -1746,6 +2898,17 @@ async function togglePin(peerId, pinned) {
   const inp = $('noteInput'); if (!inp) return;
   inp.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); saveNote(); } });
 })();
+/* 登录 / 注册：输入框里按回车直接提交（密码框回车即登录） */
+(function bindAuthEnter() {
+  const box = $('login'); if (!box) return;
+  box.addEventListener('keydown', e => {
+    if (e.key !== 'Enter' || e.isComposing) return;
+    const t = e.target;
+    if (!t || t.tagName !== 'INPUT') return;
+    e.preventDefault();
+    doAuth();
+  });
+})();
 /* ---- 「重新编辑」---- */
 $('msgs').addEventListener('click', e => {
   const b = e.target.closest('.recall-edit'); if (!b) return;
@@ -1754,32 +2917,65 @@ $('msgs').addEventListener('click', e => {
 });
 
 document.addEventListener('paste', e => {
-  const items = e.clipboardData?.items || [];
+  if (!ME) return;
   const inProfile = $('profileModal').classList.contains('on');
+  // 非聊天输入框或其他弹窗内粘贴文件时不得触发聊天附件。
+  if (!inProfile && (e.target !== $('input') || document.querySelector('.modal.on'))) return;
+  const items = e.clipboardData?.items || [];
   for (const it of items) {
-    if (it.kind === 'file') {
-      const f = it.getAsFile();
-      if (!f) continue;
-      e.preventDefault();
-      if (inProfile) { toast('🖼 正在上传头像：' + (f.name || '粘贴的图片')); uploadAvatar(f); }
-      else { toast('📎 正在上传：' + (f.name || '粘贴的文件')); uploadAndSend(f); }
-      break;
-    }
+    if (it.kind !== 'file') continue;
+    const file = it.getAsFile();
+    if (!file) continue;
+    e.preventDefault();
+    if (inProfile) {
+      if (file.type.startsWith('image/')) uploadAvatar(file);
+      else toast('头像仅支持图片');
+    } else uploadAndSend(file);
+    break;
   }
 });
-
 /* 滚动：更新“是否贴底”状态；滑到顶部附近则加载更早的消息 */
 $('msgs').addEventListener('scroll', () => {
   const box = $('msgs');
+  const st = box.scrollTop;
+  if (st < msgsPrevScrollTop - 1 && performance.now() - programmaticScrollAt > 120) unreadBatchOnScrollUp();
+  else if (unreadBatchRoom === currentRoom) unreadBatchVisible = unreadBatchVisibleIds();
+  msgsPrevScrollTop = st;
   autoStick = (box.scrollHeight - box.scrollTop - box.clientHeight) < 120;
   // 用户自己滚动（排除上面补位置引起的那次）→ 结束锚点校正，不跟用户抢滚动条
   if (anchorJob && performance.now() - programmaticScrollAt > 120) anchorJob.alive = false;
+  renderChatJumps();
+  scheduleMarkVisibleRead();
   if (box.scrollTop < 80 && hasMore && !loadingMore) loadMore();
 });
 
+function resumeVisibleRead() {
+  if (ME && chatViewUncovered()) { renderChatJumps(); scheduleMarkVisibleRead(); }
+}
+document.addEventListener('visibilitychange', () => { if (!document.hidden) { loadUnread(); resumeVisibleRead(); } });
+window.addEventListener('focus', resumeVisibleRead);
+// Re-evaluate after a dialog, lightbox or mobile drawer closes (no scroll is required).
+const readOverlayWatch = new MutationObserver(resumeVisibleRead);
+document.querySelectorAll('.modal, #mask, #lightbox').forEach(el => readOverlayWatch.observe(el,{ attributes:true, attributeFilter:['class'] }));
+
+function closeHeadMore() {
+  const extra = $('headExtra'), btn = $('headMore');
+  if (extra) extra.classList.remove('on');
+  if (btn) btn.setAttribute('aria-expanded', 'false');
+}
+function toggleHeadMore() {
+  const extra = $('headExtra'), btn = $('headMore');
+  const open = extra.classList.toggle('on');
+  btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+}
+document.addEventListener('click', e => {
+  if (e.target.closest('#headMore')) return;
+  if (e.target.closest('#headExtra button') || !e.target.closest('#headExtra')) closeHeadMore();
+  if (!document.querySelector('.modal.on')) scheduleMarkVisibleRead();
+});
 /* 侧栏 */
 function openSidebar() { $('sidebar').classList.add('open'); $('mask').classList.add('on'); }
-function closeSidebar() { $('sidebar').classList.remove('open'); $('mask').classList.remove('on'); }
+function closeSidebar() { $('sidebar').classList.remove('open'); $('mask').classList.remove('on'); scheduleMarkVisibleRead(); }
 
 /* ---------------- 积分：每日签到 + 积分商城 + 转账 ---------------- */
 let POINTS = { enabled: false, balance: 0, signedToday: false, days: [] };
@@ -1904,7 +3100,7 @@ function renderWalletItems(items) {
       <div class="nm">${esc(it.name || '商品')}</div>
       <div class="ds">${esc(it.description || '')}</div>
       <div class="pr">${price} 积分${stock}</div>
-      <button class="wallet-btn" onclick="redeemItem(${Number(it.id) || 0})">兑换</button>
+      <button class="wallet-btn" onclick="redeemItem(${Number(it.id) || 0})" ${it.stock === 0 ? 'disabled aria-label="已兑完"' : ''}>${it.stock === 0 ? '已兑完' : '兑换'}</button>
     </div>`;
   }).join('');
 }
@@ -1927,11 +3123,15 @@ function renderWalletLogs(logs) {
   }).join('');
 }
 
+const walletRedeeming = new Set();
 async function redeemItem(id) {
+  if (walletRedeeming.has(id)) return;
   const it = WALLET_ITEMS.find(x => x.id === id);
   const name = it ? it.name : '该商品';
   const price = it ? it.price : 0;
+  if (it && it.stock === 0) return;
   if (!confirm(`确认用 ${price} 积分兑换「${name}」？`)) return;
+  walletRedeeming.add(id);
   try {
     const r = await fetch('/api/points/redeem', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -1940,16 +3140,22 @@ async function redeemItem(id) {
     const d = await r.json();
     if (!r.ok || !d.ok) return toast('❌ ' + (d.error || d.detail || '兑换失败'));
     toast('✅ 兑换成功');
-    refreshWallet();
-  } catch (e) { toast('❌ 兑换失败'); }
+    await refreshWallet();
+  } catch (e) { toast('❌ 无法确认兑换结果，请先查看我的订单'); }
+  finally { walletRedeeming.delete(id); }
 }
 
+let walletTransferBusy = false;
 async function submitTransfer() {
+  if (walletTransferBusy) return;
   const to = $('walletTo').value.trim();
-  const amount = parseInt($('walletAmount').value, 10);
+  const rawAmount = $('walletAmount').value.trim();
+  const amount = Number(rawAmount);
   const remark = $('walletRemark').value.trim();
   if (!to) return toast('请输入对方用户名或昵称');
-  if (!amount || amount <= 0) return toast('请输入正确的积分数量');
+  if (!/^\d+$/.test(rawAmount) || !Number.isSafeInteger(amount) || amount <= 0) return toast('转账积分必须是正整数');
+  walletTransferBusy = true;
+  const btn = $('walletTransferBtn'); if (btn) btn.disabled = true;
   try {
     const r = await fetch('/api/points/transfer', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -1957,11 +3163,12 @@ async function submitTransfer() {
     });
     const d = await r.json();
     if (!r.ok || !d.ok) return toast('❌ ' + (d.error || d.detail || '转账失败'));
-    toast(`✅ 已转账 ${amount} 积分给 ${to}`);
+    toast(`✅ 已转账 ${amount} 积分给 ${d.toUsername || to}`);
     $('walletAmount').value = '';
     $('walletRemark').value = '';
     refreshWallet();
-  } catch (e) { toast('❌ 转账失败'); }
+  } catch (e) { toast('❌ 无法确认转账结果，请先核对积分明细'); }
+  finally { walletTransferBusy = false; if (btn) btn.disabled = false; }
 }
 
 /* ---------------- 我的订单（兑换记录 + 管理员兑现内容） ---------------- */
@@ -2532,6 +3739,20 @@ function showRpPop(amount, assetName, asset) {
 function hideRpPop() { const pop = $('rpGrabPop'); if (pop) pop.classList.remove('on'); }
 
 ['rpTotal', 'rpPer', 'rpCount'].forEach(id => { const el = $(id); if (el) el.addEventListener('input', syncRPSendUI); });
+
+/* ---------------- 全局：Esc 关闭当前打开的弹窗 / 浮层 ---------------- */
+(function bindGlobalEsc() {
+  document.addEventListener('keydown', function (e) {
+    if (e.key !== 'Escape') return;
+    var closed = false;
+    if ($('headExtra').classList.contains('on')) { closeHeadMore(); closed = true; }
+    if ($('searchModal').classList.contains('on')) { closeSearch(); closed = true; }
+    document.querySelectorAll('.modal.on').forEach(function (m) { m.classList.remove('on'); closed = true; });
+    var gr = $('gachaResult'); if (gr && gr.classList.contains('on')) { gr.classList.remove('on'); closed = true; }
+    var sp = $('stickerModal'); if (sp && sp.classList.contains('on')) { sp.classList.remove('on'); closed = true; }
+    if (closed) { e.preventDefault(); scheduleMarkVisibleRead(); }
+  });
+})();
 
 /* ---------------- 启动 ---------------- */
 (async function boot() {

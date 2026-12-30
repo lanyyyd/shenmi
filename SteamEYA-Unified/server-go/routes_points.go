@@ -472,27 +472,16 @@ func registerPointsRoutes(a *App) {
 		_ = readJSON(r, &body)
 		uid := asInt(u["id"])
 		iid := asInt(body["itemId"])
-		item := queryMap("SELECT * FROM point_items WHERE id = ? AND active = 1", iid)
-		if item == nil {
-			fail(w, 404, "商品不存在或已下架")
+		balance, rid, name, err := walletRedeem(uid, iid)
+		if err != nil {
+			if p, ok := err.(walletProblem); ok {
+				fail(w, p.status, p.text)
+			} else {
+				fail(w, 500, "兑换未完成，请刷新余额和订单后重试")
+			}
 			return
 		}
-		if asInt(item["stock"]) == 0 {
-			fail(w, 400, "库存不足")
-			return
-		}
-		price := asInt(item["price"])
-		if pointsBalance(uid) < price {
-			fail(w, 400, "积分不足")
-			return
-		}
-		balance := pointsAdd(uid, -price, "redeem", asStr(item["name"]), "兑换商品")
-		if asInt(item["stock"]) > 0 {
-			execUpdate("UPDATE point_items SET stock = stock - 1 WHERE id = ? AND stock > 0", iid)
-		}
-		rid := execSQL(`INSERT INTO point_redemptions (user_id, item_id, item_name, price, status, created_at)
-			VALUES (?,?,?,?, 'redeemed', ?)`, uid, iid, asStr(item["name"]), price, nowMs())
-		_ = levelGrant(uid, "redeem", asStr(item["name"]), "兑换商品", 1.0)
+		_ = levelGrant(uid, "redeem", name, "兑换商品", 1.0)
 		okJSON(w, map[string]any{"ok": true, "balance": balance, "redemptionId": rid})
 	})
 
@@ -501,48 +490,37 @@ func registerPointsRoutes(a *App) {
 		if !ok {
 			return
 		}
-		var body map[string]any
-		_ = readJSON(r, &body)
-		uid := asInt(u["id"])
-		amount := asInt(body["amount"])
-		to := strings.TrimSpace(asStr(body["to"]))
-		remark := truncateRunes(asStr(body["remark"]), 200)
-		if amount <= 0 {
-			fail(w, 400, "转账积分需大于 0")
+		var body struct {
+			To     string          `json:"to"`
+			Amount json.RawMessage `json:"amount"`
+			Remark string          `json:"remark"`
+		}
+		if readJSON(r, &body) != nil {
+			fail(w, 400, "转账参数格式有误")
 			return
 		}
+		amount, valid := walletAmount(body.Amount)
+		if !valid {
+			fail(w, 400, "转账积分必须是正整数")
+			return
+		}
+		to := strings.TrimSpace(body.To)
 		if to == "" {
 			fail(w, 400, "请填写对方用户名或昵称")
 			return
 		}
-		target := queryMap("SELECT * FROM users WHERE username = ?", to)
-		if target == nil {
-			target = queryMap("SELECT * FROM users WHERE nickname = ?", to)
-		}
-		if target == nil {
-			fail(w, 404, "对方用户不存在")
+		uid := asInt(u["id"])
+		balance, target, err := walletTransfer(uid, asStr(u["username"]), to, amount, truncateRunes(body.Remark, 200))
+		if err != nil {
+			if p, ok := err.(walletProblem); ok {
+				fail(w, p.status, p.text)
+			} else {
+				fail(w, 500, "转账未完成，请刷新积分明细后重试")
+			}
 			return
 		}
-		if asInt(target["id"]) == uid {
-			fail(w, 400, "不能给自己转账")
-			return
-		}
-		if target["is_active"] != nil && !asBool(target["is_active"]) {
-			fail(w, 400, "对方账号不可用")
-			return
-		}
-		if pointsBalance(uid) < amount {
-			fail(w, 400, "积分不足")
-			return
-		}
-		rm := remark
-		if rm == "" {
-			rm = "转账"
-		}
-		balance := pointsAdd(uid, -amount, "transfer_out", asStr(target["username"]), rm)
-		pointsAdd(asInt(target["id"]), amount, "transfer_in", asStr(u["username"]), rm)
-		_ = levelGrant(uid, "transfer", asStr(target["username"]), "转账", 1.0)
-		okJSON(w, map[string]any{"ok": true, "balance": balance})
+		_ = levelGrant(uid, "transfer", target, "转账", 1.0)
+		okJSON(w, map[string]any{"ok": true, "balance": balance, "toUsername": target})
 	})
 
 	a.mux.HandleFunc("GET /api/points/orders", func(w http.ResponseWriter, r *http.Request) {

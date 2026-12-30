@@ -4,8 +4,11 @@ import (
 	"encoding/json"
 	"io"
 	"log"
+	"mime"
 	"net"
 	"net/http"
+	"os"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -37,6 +40,7 @@ func newApp(cfg *Config) *App {
 	registerAIRoutes(a)
 	registerEatRoutes(a)
 	registerMiscRoutes(a)
+	registerQAV2Routes(a)
 	registerStatsRoutes(a)
 	a.registerStatic()
 	startActiveSpeak(a)
@@ -115,7 +119,14 @@ func (a *App) resolveUser(r *http.Request) User {
 		sess := queryMap("SELECT * FROM sessions WHERE token = ?", token)
 		if sess != nil {
 			if u := a.loadUser(asInt(sess["user_id"])); u != nil && asBool(u["is_active"]) {
-				_, _ = db.Exec("UPDATE sessions SET last_seen = ? WHERE token = ?", nowMs(), token)
+				// Last activity is displayed at minute granularity. Coalesce repeated
+				// authenticated polling into at most one SQLite write per 30 seconds.
+				now := nowMs()
+				cutoff := now - 30_000
+				if asInt(sess["last_seen"]) <= cutoff {
+					// Recheck in SQL for simultaneous requests carrying the same session.
+					_, _ = db.Exec("UPDATE sessions SET last_seen = ? WHERE token = ? AND last_seen <= ?", now, token, cutoff)
+				}
 				return u
 			}
 		}
@@ -190,14 +201,16 @@ func userPublic(u User) map[string]any {
 		nickname = asStr(u["username"])
 	}
 	return map[string]any{
-		"id":       uid,
-		"username": asStr(u["username"]),
-		"nickname": nickname,
-		"avatar":   asStr(u["avatar"]),
-		"email":    asStr(u["email"]),
-		"isAdmin":  asBool(u["is_admin"]),
-		"exp":      exp,
-		"level":    levelOf(exp),
+		"id":         uid,
+		"username":   asStr(u["username"]),
+		"nickname":   nickname,
+		"avatar":     asStr(u["avatar"]),
+		"title":      asStr(u["title"]),
+		"titleColor": asStr(u["title_color"]),
+		"email":      asStr(u["email"]),
+		"isAdmin":    asBool(u["is_admin"]),
+		"exp":        exp,
+		"level":      levelOf(exp),
 	}
 }
 
@@ -223,14 +236,113 @@ func (a *App) logAction(u User, action, detail string, r *http.Request) {
 }
 
 // ---------- 静态资源 ----------
+
+// Browser-visible resources are files, never a browsable directory. This keeps old
+// capability URLs for ordinary media/files while no longer disclosing their names.
+// Internal upload parts and group/save storage have dedicated API download routes.
+func blockedUploadPath(name string) bool {
+	parts := strings.Split(name, "/")
+	if strings.Contains(name, "\\") {
+		return true
+	}
+	for _, part := range parts {
+		if part == "" || strings.HasPrefix(part, ".") {
+			return true
+		}
+	}
+	switch parts[0] {
+	case "group-uploads", "groupfiles", "saves", "saves-tmp":
+		return true
+	}
+	return false
+}
+
+// The web root still serves index.html, but no auto-generated file indexes or
+// old manually kept backup scripts/styles from the source tree.
+type staticWebFS struct{ root http.Dir }
+
+func (fs staticWebFS) Open(name string) (http.File, error) {
+	for _, part := range strings.Split(name, "/") {
+		if strings.HasPrefix(part, ".") || strings.HasSuffix(part, ".bak") || strings.Contains(part, ".bak-") {
+			return nil, os.ErrNotExist
+		}
+	}
+	f, err := fs.root.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if info.IsDir() {
+		idx, err := fs.root.Open(path.Join(name, "index.html"))
+		if err != nil {
+			_ = f.Close()
+			return nil, os.ErrNotExist
+		}
+		stat, err := idx.Stat()
+		_ = idx.Close()
+		if err != nil || !stat.Mode().IsRegular() {
+			_ = f.Close()
+			return nil, os.ErrNotExist
+		}
+	}
+	return f, nil
+}
+
 func (a *App) registerStatic() {
-	uploads := http.StripPrefix("/uploads/", http.FileServer(http.Dir(a.cfg.UploadDir)))
+	uploads := http.Dir(a.cfg.UploadDir)
 	a.mux.Handle("/uploads/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		name := strings.TrimPrefix(r.URL.Path, "/uploads/")
+		if blockedUploadPath(name) {
+			w.Header().Set("Cache-Control", "no-store")
+			http.NotFound(w, r)
+			return
+		}
+		f, err := uploads.Open(name)
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		defer f.Close()
+		info, err := f.Stat()
+		if err != nil || !info.Mode().IsRegular() {
+			http.NotFound(w, r)
+			return
+		}
+		// Attachments may contain arbitrary user content. Only actual media MIME
+		// types are inline; HTML/JS/CSS and other file types become downloads.
+		// CSP also prevents executable SVG/HTML content if navigated to directly.
+		ct := mime.TypeByExtension(strings.ToLower(path.Ext(name)))
+		if ct == "" { // older uploads may have no extension
+			var head [512]byte
+			n, _ := f.Read(head[:])
+			if _, err := f.Seek(0, io.SeekStart); err != nil {
+				http.NotFound(w, r)
+				return
+			}
+			ct = http.DetectContentType(head[:n])
+		}
+		if strings.HasPrefix(ct, "image/") || strings.HasPrefix(ct, "video/") || strings.HasPrefix(ct, "audio/") {
+			w.Header().Set("Content-Type", ct)
+		} else {
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.Header().Set("Content-Disposition", "attachment")
+		}
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Content-Security-Policy", "sandbox; script-src 'none'; object-src 'none'; base-uri 'none'")
 		w.Header().Set("Cache-Control", "public, max-age=2592000, immutable")
 		w.Header().Set("Accept-Ranges", "bytes")
-		uploads.ServeHTTP(w, r)
+		http.ServeContent(w, r, info.Name(), info.ModTime(), f)
 	}))
-	web := http.FileServer(http.Dir(a.cfg.WebDir))
+	web := http.FileServer(staticWebFS{root: http.Dir(a.cfg.WebDir)})
 	a.mux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := r.URL.Path
 		if p == "/" || strings.HasSuffix(p, ".html") || strings.HasSuffix(p, ".js") || strings.HasSuffix(p, ".css") {

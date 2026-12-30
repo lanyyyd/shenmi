@@ -1,9 +1,47 @@
 package main
 
 import (
+	"database/sql"
+	"errors"
 	"net/http"
 	"strings"
 )
+
+// An offline draft keeps its original audience. An unresolved private addressee
+// is a pending delivery, never an instruction to send to the group.
+func syncRecipient(room, name string) (any, string) {
+	room, name = strings.TrimSpace(room), strings.TrimSpace(name)
+	if name == "" && (room == "" || room == "group") {
+		return nil, ""
+	}
+	if name == "" {
+		return nil, "私聊缺少收件人，请确认用户名"
+	}
+	if room == "group" {
+		return nil, "群聊标记与私聊收件人不一致，请确认会话"
+	}
+	var id int64
+	err := db.QueryRow("SELECT id FROM users WHERE username=?", name).Scan(&id)
+	if err == nil {
+		return id, ""
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return nil, "暂时无法查询收件人"
+	}
+	// One statement verifies uniqueness without a lookup/count race.
+	var matches int
+	err = db.QueryRow("SELECT COUNT(*), COALESCE(MIN(id),0) FROM (SELECT id FROM users WHERE nickname=? LIMIT 2)", name).Scan(&matches, &id)
+	if err != nil {
+		return nil, "暂时无法查询收件人"
+	}
+	if matches == 0 {
+		return nil, "找不到私聊收件人，请确认用户名"
+	}
+	if matches != 1 {
+		return nil, "私聊收件人昵称重名，请使用唯一用户名"
+	}
+	return id, ""
+}
 
 func registerSyncRoutes(a *App) {
 	// 推送离线消息（幂等）
@@ -21,6 +59,8 @@ func registerSyncRoutes(a *App) {
 			return
 		}
 		accepted, skipped := int64(0), int64(0)
+		pending := []map[string]string{}
+		status := http.StatusConflict
 		for _, mv := range msgList {
 			m, ok := mv.(map[string]any)
 			if !ok {
@@ -47,24 +87,10 @@ func registerSyncRoutes(a *App) {
 					sender = row
 				}
 			}
-			// 目标
-			var toID any
-			room := asStr(m["room"])
-			if room == "" {
-				room = "group"
-			}
-			if room != "group" {
-				tname := asStr(m["to_username"])
-				var trow map[string]any
-				if tname != "" {
-					trow = queryMap("SELECT * FROM users WHERE username = ?", tname)
-					if trow == nil {
-						trow = queryMap("SELECT * FROM users WHERE COALESCE(NULLIF(nickname, ''), username) = ? ORDER BY id LIMIT 1", tname)
-					}
-				}
-				if trow != nil {
-					toID = asInt(trow["id"])
-				}
+			toID, why := syncRecipient(asStr(m["room"]), asStr(m["to_username"]))
+			if why != "" {
+				pending = append(pending, map[string]string{"client_msg_id": cid, "reason": why})
+				continue
 			}
 			msgType := asStr(m["type"])
 			switch msgType {
@@ -98,11 +124,25 @@ func registerSyncRoutes(a *App) {
 			if toID != nil {
 				roomFinal = chatPMRoom(asInt(sender["id"]), asInt(toID))
 			}
-			execSQL(`INSERT INTO messages (room, from_id, to_id, type, content, file_path, file_name, file_size,
+			_, insertErr := db.Exec(`INSERT INTO messages (room, from_id, to_id, type, content, file_path, file_name, file_size,
 				mentions, created_at, install_id, client_msg_id, synced) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,1)`,
 				roomFinal, asInt(sender["id"]), toID, msgType, content, fileURL, fileName, fileSize,
 				mentions, createdAt, installID, cid)
+			if insertErr != nil {
+				// A concurrent retry may already have committed this local id.
+				if queryMap("SELECT id FROM messages WHERE install_id=? AND client_msg_id=?", installID, cid) != nil {
+					skipped++
+					continue
+				}
+				status = http.StatusServiceUnavailable
+				pending = append(pending, map[string]string{"client_msg_id": cid, "reason": "消息未写入，请稍后重试"})
+				continue
+			}
 			accepted++
+		}
+		if len(pending) > 0 {
+			writeJSON(w, status, map[string]any{"ok": false, "accepted": accepted, "skipped": skipped, "pending": pending, "msg": "部分离线消息未同步，请保留待发送记录并按提示重试"})
+			return
 		}
 		okJSON(w, map[string]any{"ok": true, "accepted": accepted, "skipped": skipped})
 	})

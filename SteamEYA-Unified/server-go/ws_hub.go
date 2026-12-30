@@ -139,6 +139,7 @@ func (h *Hub) onlineSnapshot() map[string]any {
 			users[uid] = map[string]any{
 				"id": asInt(u["id"]), "username": asStr(u["username"]), "nickname": asStr(u["nickname"]),
 				"avatar": asStr(u["avatar"]), "displayName": displayNameOf(u), "devices": []any{},
+				"title": asStr(u["title"]), "titleColor": asStr(u["title_color"]),
 				"activity": activityOf(uid),
 			}
 			order = append(order, uid)

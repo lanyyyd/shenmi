@@ -5,6 +5,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"html"
@@ -706,6 +707,95 @@ func cloudCheckDouyin(cmap map[string]string) map[string]any {
 		"msg": "抖音接口需要浏览器签名，服务端无法在线确认登录态" + extra + "；上号若仍无登录态请重新抓取"}
 }
 
+// ---------- Trae（自定义游戏）登录态检测 ----------
+
+// traeTokenAPI 是 Trae web IDE 取访问令牌的接口：带 Cookie 请求，登录态有效返回 200 与 Result.Token，失效返回 401。
+const traeTokenAPI = "https://api.trae.cn/cloudide/api/v3/common/GetUserToken"
+
+// cloudIsTraeGame 按 cloud_games 里的名称/地址识别 Trae。
+func cloudIsTraeGame(game string) bool {
+	row := queryMap("SELECT name, url FROM cloud_games WHERE game_key=?", game)
+	if row == nil {
+		return false
+	}
+	text := strings.ToLower(asStr(row["name"]) + " " + asStr(row["url"]))
+	return strings.Contains(text, "trae")
+}
+
+// cloudJWTExp 取 JWT 载荷里的 exp（秒），解析失败返回 0。
+func cloudJWTExp(token string) int64 {
+	parts := strings.Split(token, ".")
+	if len(parts) < 2 {
+		return 0
+	}
+	seg := parts[1]
+	if pad := len(seg) % 4; pad != 0 {
+		seg += strings.Repeat("=", 4-pad)
+	}
+	raw, err := base64.URLEncoding.DecodeString(seg)
+	if err != nil {
+		return 0
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return 0
+	}
+	return asInt(payload["exp"])
+}
+
+// cloudTraeToken 请求 Trae 的 GetUserToken，返回 HTTP 状态码与解析后的 JSON。
+func cloudTraeToken(cookieStr string) (int, map[string]any, error) {
+	req, err := http.NewRequest(http.MethodPost, traeTokenAPI, strings.NewReader("{}"))
+	if err != nil {
+		return 0, nil, err
+	}
+	req.Header.Set("Cookie", cookieStr)
+	req.Header.Set("User-Agent", cloudUA)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/plain, */*")
+	req.Header.Set("Referer", "https://www.trae.cn/")
+	req.Header.Set("Origin", "https://www.trae.cn")
+	client := &http.Client{Timeout: 12 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return resp.StatusCode, nil, err
+	}
+	var data map[string]any
+	if err := json.Unmarshal(raw, &data); err != nil {
+		return resp.StatusCode, nil, fmt.Errorf("响应不是合法 JSON")
+	}
+	return resp.StatusCode, data, nil
+}
+
+// cloudCheckTrae Trae 登录态检测：以 X-Cloudide-Session 为准，服务端在线换一次访问令牌确认。
+func cloudCheckTrae(cmap map[string]string) map[string]any {
+	if cmap["X-Cloudide-Session"] == "" && cmap["sid_guard"] == "" {
+		return map[string]any{"valid": false, "msg": "Cookie 中缺少 X-Cloudide-Session，未登录，请重新抓取"}
+	}
+	status, data, err := cloudTraeToken(cloudCookieString(cmap))
+	if err != nil {
+		return map[string]any{"valid": nil, "msg": "检测请求失败：" + err.Error()}
+	}
+	result, _ := data["Result"].(map[string]any)
+	token := asStr(result["Token"])
+	if status == http.StatusOK && token != "" {
+		msg := "Cookie 有效"
+		if exp := cloudJWTExp(token); exp > 0 {
+			msg = "Cookie 有效（接口访问令牌有效至 " + time.Unix(exp, 0).In(bjLoc).Format("2006-01-02 15:04") + "）"
+		}
+		return map[string]any{"valid": true, "msg": msg, "game_uid": asStr(result["UserID"])}
+	}
+	if status == http.StatusUnauthorized || status == http.StatusForbidden {
+		return map[string]any{"valid": false, "msg": "Trae 返回未授权，登录态已失效，请重新抓取"}
+	}
+	return map[string]any{"valid": nil, "msg": fmt.Sprintf("Trae 返回异常（HTTP %d），无法确认登录态", status)}
+}
+
 // cloudCheckCookieValid 与 Python check_cookie_valid 一一对应。
 func cloudCheckCookieValid(cookies any, game, comboToken string) map[string]any {
 	cfg, known := cloudGames[game]
@@ -718,6 +808,9 @@ func cloudCheckCookieValid(cookies any, game, comboToken string) map[string]any 
 		// 自定义游戏里的抖音：登录态以关键票据是否存在为准，服务端再轻量探测一次。
 		if cloudIsDouyinGame(game) {
 			return cloudCheckDouyin(cmap)
+		}
+		if cloudIsTraeGame(game) {
+			return cloudCheckTrae(cmap)
 		}
 		return map[string]any{"valid": true, "msg": "自定义游戏不做有效性校验", "nickname": "", "game_uid": ""}
 	}
@@ -994,13 +1087,25 @@ func cloudUploadHandler(a *App) http.HandlerFunc {
 		}
 		result := cloudCheckCookieValid(cookies, game, comboToken)
 		_, builtin := cloudGames[game]
+		// 客户端只在服务端判定不出来时才有发言权；服务端明确判定失效时不能被覆盖成「有效」。
 		if v, _ := payload["valid"].(bool); v && !builtin {
-			result["valid"] = true
-			result["msg"] = "本地浏览器确认已登录"
+			if rv, ok := result["valid"].(bool); !ok || rv {
+				result["valid"] = true
+				result["msg"] = "本地浏览器确认已登录"
+			}
 		}
 		gameUID := strings.TrimSpace(asStr(result["game_uid"]))
 		if len(gameUID) > 64 {
 			gameUID = gameUID[:64]
+		}
+		// 上号器回传时可能只拿到非 httpOnly 的 Cookie（如 Trae 只剩 gfkadpd），
+		// 这种残缺上传识别不出账号身份；同游戏已有记录时直接拒绝，避免生成空账号把真账号顶掉。
+		if gameUID == "" {
+			if existing := queryMap("SELECT id FROM cloud_cookies WHERE user_id = ? AND game = ? LIMIT 1",
+				asInt(user["id"]), game); existing != nil {
+				fail(w, 400, "未识别到账号身份，可能只回传了非登录 Cookie，请用能导出 httpOnly Cookie 的方式重新抓取")
+				return
+			}
 		}
 		blob, err := encryptBlob(a.cfg, cookies)
 		if err != nil {
@@ -1199,8 +1304,14 @@ func cloudDownloadHandler(a *App) http.HandlerFunc {
 			row = queryMap("SELECT data, combo_token, updated_at, game_uid FROM cloud_cookies WHERE user_id=? AND game=? AND game_uid=?",
 				ownerID, game, uid)
 		} else {
-			row = queryMap("SELECT data, combo_token, updated_at, game_uid FROM cloud_cookies WHERE user_id=? AND game=? "+
-				"ORDER BY updated_at DESC, id DESC LIMIT 1", ownerID, game)
+			// 没指定 uid 时优先取身份明确且有效的账号，避免残缺上传的空账号把真账号顶掉。
+			row = queryMap("SELECT data, combo_token, updated_at, game_uid FROM cloud_cookies "+
+				"WHERE user_id=? AND game=? AND game_uid<>'' AND valid=1 ORDER BY updated_at DESC, id DESC LIMIT 1",
+				ownerID, game)
+			if row == nil {
+				row = queryMap("SELECT data, combo_token, updated_at, game_uid FROM cloud_cookies WHERE user_id=? AND game=? "+
+					"ORDER BY updated_at DESC, id DESC LIMIT 1", ownerID, game)
+			}
 		}
 		if row == nil {
 			fail(w, 404, "该账号尚未上传该游戏的 Cookie")

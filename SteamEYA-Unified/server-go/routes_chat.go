@@ -326,7 +326,8 @@ func chatShapeMsg(a *App, r map[string]any, viewer User) map[string]any {
 	recalled := asBool(r["recalled"])
 	isAdmin := viewer != nil && asBool(viewer["is_admin"])
 	isSender := viewer != nil && asInt(r["from_id"]) == asInt(viewer["id"])
-	hide := recalled && !isAdmin && !isSender
+	invite := asStr(r["type"]) == "eat_invite"
+	hide := recalled && (invite || (!isAdmin && !isSender))
 	fromExp := asInt(r["from_exp"])
 
 	typ := asStr(r["type"])
@@ -362,6 +363,14 @@ func chatShapeMsg(a *App, r map[string]any, viewer User) map[string]any {
 		"fileSize":   fileSize,
 		"recalled":   recalled,
 		"createdAt":  asInt(r["created_at"]),
+	}
+	if invite {
+		out["type"] = "text" // old clients render the plain, non-interactive fallback
+		if !hide && viewer != nil && !asBool(viewer["is_ai"]) && chatInRoom(asInt(viewer["id"]), asStr(r["room"])) {
+			out["eatInviteId"] = asInt(r["id"])
+		} else {
+			out["content"] = ""
+		}
 	}
 	if isSender && asStr(r["send_key"]) != "" {
 		out["clientMessageId"] = asStr(r["send_key"])
@@ -920,7 +929,7 @@ func registerChatRoutes(a *App) {
 				onlineMap[asInt(x["id"])] = x
 			}
 		}
-		rows := queryMaps(`SELECT u.id, u.username, u.nickname, u.avatar, u.last_login_at, u.is_ai,
+		rows := queryMaps(`SELECT u.id, u.username, u.nickname, u.avatar, u.title, u.title_color, u.last_login_at, u.is_ai,
 			(SELECT MAX(o.last_seen) FROM online o WHERE o.user_id = u.id) AS online_seen,
 			(SELECT MAX(s.last_seen) FROM sessions s WHERE s.user_id = u.id) AS session_seen,
 			(SELECT MAX(m.created_at) FROM messages m WHERE m.from_id = u.id) AS msg_seen,
@@ -953,6 +962,7 @@ func registerChatRoutes(a *App) {
 			out = append(out, map[string]any{
 				"id": asInt(row["id"]), "username": asStr(row["username"]), "nickname": asStr(row["nickname"]),
 				"avatar": asStr(row["avatar"]), "displayName": displayNameOf(row),
+				"title": asStr(row["title"]), "titleColor": asStr(row["title_color"]),
 				"level": levelOf(exp), "exp": exp, "online": info != nil, "lastSeen": lastSeen,
 				"activity": activity, "devices": devices, "isAi": asBool(row["is_ai"]),
 			})
@@ -1123,6 +1133,9 @@ func registerChatRoutes(a *App) {
 		sender := r.URL.Query().Get("sender")
 		room := r.URL.Query().Get("room")
 		frm := parseIntSafe(r.URL.Query().Get("frm"))
+		if r.URL.Query().Get("frm") == "" {
+			frm = parseIntSafe(r.URL.Query().Get("from"))
+		}
 		to := parseIntSafe(r.URL.Query().Get("to"))
 		limit := parseIntSafe(r.URL.Query().Get("limit"))
 		if r.URL.Query().Get("limit") == "" {
@@ -1131,15 +1144,23 @@ func registerChatRoutes(a *App) {
 		if limit > 200 {
 			limit = 200
 		}
-		offset := parseIntSafe(r.URL.Query().Get("offset"))
+		offset := max(int64(0), parseIntSafe(r.URL.Query().Get("offset")))
+		if frm > 0 && to > 0 && frm > to {
+			chatErr(w, "开始日期不能晚于结束日期", 400)
+			return
+		}
+		snapshot := asInt(queryMap("SELECT COALESCE(MAX(id),0) AS mid FROM messages")["mid"])
+		if raw := r.URL.Query().Get("snapshot"); raw != "" {
+			snapshot = min(snapshot, max(int64(0), parseIntSafe(raw)))
+		}
 
 		if room != "" && !chatInRoom(asInt(u["id"]), room) {
 			chatErr(w, "无权查看该会话", 403)
 			return
 		}
 		limit = max(int64(1), limit)
-		where := []string{"m.recalled=0"}
-		params := []any{}
+		where := []string{"m.recalled=0", "m.id<=?"}
+		params := []any{snapshot}
 		uid := asInt(u["id"])
 		if room == "group" {
 			where = append(where, "m.room='group'")
@@ -1150,11 +1171,14 @@ func registerChatRoutes(a *App) {
 			where = append(where, "(m.room='group' OR m.from_id=? OR m.to_id=?)")
 			params = append(params, uid, uid)
 		}
-		if typ == "text" || typ == "file" || typ == "image" || typ == "video" || typ == "redpacket" || typ == "sticker" {
+		if typ == "media" {
+			// 兼容旧消息中以 file 存储的视频；新格式仍直接按 image / video 分类。
+			where = append(where, "(m.type IN ('image','video') OR (m.type='file' AND (LOWER(m.file_name) LIKE '%.mp4' OR LOWER(m.file_name) LIKE '%.webm' OR LOWER(m.file_name) LIKE '%.ogv' OR LOWER(m.file_name) LIKE '%.ogg' OR LOWER(m.file_name) LIKE '%.m4v' OR LOWER(m.file_name) LIKE '%.mov')))")
+		} else if typ == "text" {
+			where = append(where, "m.type IN ('text','eat_invite')")
+		} else if typ == "file" || typ == "image" || typ == "video" || typ == "redpacket" || typ == "sticker" {
 			where = append(where, "m.type=?")
 			params = append(params, typ)
-		} else if typ == "image" || typ == "video" || typ == "media" {
-			where = append(where, "m.type IN ('image','video')")
 		}
 		if q != "" {
 			like := "%" + q + "%"
@@ -1172,7 +1196,10 @@ func registerChatRoutes(a *App) {
 				params = append(params, like, like)
 			}
 		}
-		if sender != "" {
+		if senderID := parseIntSafe(r.URL.Query().Get("sender_id")); senderID > 0 {
+			where = append(where, "m.from_id=?")
+			params = append(params, senderID)
+		} else if sender != "" {
 			like := "%" + sender + "%"
 			where = append(where, "(w.nickname LIKE ? OR w.username LIKE ?)")
 			params = append(params, like, like)
@@ -1189,16 +1216,20 @@ func registerChatRoutes(a *App) {
 			COALESCE(w.avatar,'') AS from_avatar, COALESCE(e.exp, 0) AS from_exp
 			FROM messages m LEFT JOIN users w ON w.id = m.from_id
 			LEFT JOIN user_exp e ON e.user_id = m.from_id WHERE ` + strings.Join(where, " AND ") +
-			" ORDER BY m.id DESC LIMIT ? OFFSET ?"
-		params = append(params, limit, offset)
+			" ORDER BY m.created_at DESC,m.id DESC LIMIT ? OFFSET ?"
+		params = append(params, limit+1, offset)
 		rows := queryMaps(sql, params...)
+		hasMore := int64(len(rows)) > limit
+		if hasMore {
+			rows = rows[:limit]
+		}
 		msgs := make([]map[string]any, 0, len(rows))
 		for _, row := range rows {
 			msgs = append(msgs, chatShapeMsg(a, row, u))
 		}
 		chatOKJSON(w, map[string]any{
 			"messages": msgs, "count": len(rows),
-			"hasMore": int64(len(rows)) == limit, "nextOffset": offset + int64(len(rows)),
+			"hasMore": hasMore, "nextOffset": offset + int64(len(rows)), "snapshot": snapshot,
 		})
 	})
 

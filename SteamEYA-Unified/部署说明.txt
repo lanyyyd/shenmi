@@ -1,0 +1,40 @@
+神·魔法武器 — 服务端源码包
+========================================
+
+【内容】
+  server/   后端网关（FastAPI），含 app/routers/cloud.py 的
+            「云账号后台删除自定义游戏名」接口
+  web/      前端与各管理后台网页
+            admin-cloud.html 新增「游戏名管理」区块
+
+【本次新增功能】
+  后台管理页（/admin-cloud.html）新增「游戏名管理」区块，
+  可删除用户自定义的游戏名：
+    - 删除后该游戏名不再出现在客户端的游戏列表里
+    - 连带删除该游戏下所有云端 Cookie（否则会留下孤儿记录）
+    - 内置游戏（原神/星穹铁道/异环/哔哩哔哩）不允许删除
+    - 操作会写入 logs 表留痕
+
+  新增接口：
+    GET    /api/cloud/admin/games          列出全部游戏
+    DELETE /api/cloud/admin/games/{key}    删除自定义游戏
+
+【部署步骤】
+  1. 备份现有目录
+       cd /opt/shenmi（或你的部署目录）
+       cp -r server server.bak.$(date +%F)
+
+  2. 覆盖新文件（保留 data/ 数据目录不要动）
+       unzip -o shenmi-server-and-web.zip
+
+  3. 重启服务
+       systemctl restart shenmi   # 或你的服务名
+
+  4. 验证
+       curl -H "Cookie: token=xxx" http://127.0.0.1:8999/api/cloud/admin/games
+     应能看到内置 4 个 + 自定义游戏的列表。
+
+【注意】
+  · data/ 目录（数据库 unified.db、上传文件、主密钥）不在包里，
+    部署时不要覆盖，否则用户数据会丢。
+  · 数据库不需要手动改表，新增功能没有改表结构。

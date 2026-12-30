@@ -16,7 +16,9 @@ CREATE TABLE IF NOT EXISTS users (
     last_login_at INTEGER,
     reg_ip        TEXT DEFAULT '',
     last_ip       TEXT DEFAULT '',
-    token_version INTEGER DEFAULT 0
+    token_version INTEGER DEFAULT 0,
+    title         TEXT DEFAULT '',
+    title_color   TEXT DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS sessions (
     token      TEXT PRIMARY KEY,
@@ -560,4 +562,38 @@ CREATE TABLE IF NOT EXISTS user_client_settings (
     value      TEXT NOT NULL DEFAULT '{}',
     updated_at INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS ai_user_settings (
+    user_id          INTEGER PRIMARY KEY,
+    global_prompt    TEXT NOT NULL DEFAULT '',
+    model            TEXT NOT NULL DEFAULT '',
+    reasoning_effort TEXT NOT NULL DEFAULT '',
+    quiz_mode        INTEGER NOT NULL DEFAULT 0,
+    updated_at       INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS ai_context_state (
+    user_id               INTEGER NOT NULL,
+    ai_id                 INTEGER NOT NULL,
+    summary               TEXT NOT NULL DEFAULT '',
+    summary_until_msg_id  INTEGER NOT NULL DEFAULT 0,
+    cleared_after_msg_id  INTEGER NOT NULL DEFAULT 0,
+    last_prompt_tokens    INTEGER NOT NULL DEFAULT 0,
+    compressed_at         INTEGER NOT NULL DEFAULT 0,
+    updated_at            INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (user_id, ai_id)
+);
+CREATE TABLE IF NOT EXISTS quiz_lookup_logs (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id             INTEGER,
+    room                TEXT DEFAULT '',
+    msg_id              INTEGER DEFAULT 0,
+    source_type         TEXT DEFAULT '',
+    question_text       TEXT DEFAULT '',
+    stem_norm           TEXT DEFAULT '',
+    course_id           TEXT DEFAULT '',
+    matched_question_id INTEGER DEFAULT 0,
+    score               REAL DEFAULT 0,
+    result              TEXT DEFAULT '',
+    created_at          INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_quiz_log_created ON quiz_lookup_logs(created_at);
 `

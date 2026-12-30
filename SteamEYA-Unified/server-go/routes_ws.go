@@ -141,7 +141,16 @@ func registerWSRoutes(a *App) {
 					client.send(map[string]any{"type": "recall_fail", "id": rid, "reason": "只能撤回 2 分钟内的消息"})
 					continue
 				}
-				execUpdate("UPDATE messages SET recalled = 1, recalled_at = ? WHERE id = ?", nowMs(), rid)
+				if execUpdate("UPDATE messages SET recalled = 1, recalled_at = ? WHERE id = ? AND recalled=0", nowMs(), rid) == 0 {
+					continue
+				}
+				if asStr(row["type"]) == "eat_invite" {
+					var to *int64
+					if n := asInt(row["to_id"]); n > 0 {
+						to = &n
+					}
+					inviteInvalidate(a, rid, asStr(row["room"]), asInt(row["from_id"]), to)
+				}
 				rc := map[string]any{
 					"type": "recall", "id": rid, "room": asStr(row["room"]),
 					"toId": chatNullableInt(row["to_id"]), "fromId": asInt(row["from_id"]),
@@ -262,7 +271,7 @@ func registerWSRoutes(a *App) {
 				confirm(payload)
 			}
 			// 私聊发给小火人 / 群里 @ 小火人 → 异步流式回复
-			aiMaybeReply(a, asInt(me["id"]), toID, asStr(payload["room"]), mentions)
+			aiMaybeReply(a, asInt(me["id"]), toID, asStr(payload["room"]), mentions, payload)
 
 			if toID == nil {
 				grantExpQuiet(asInt(me["id"]), "group_msg", "", "群聊发言")

@@ -98,6 +98,7 @@ function toast(msg) {
 async function API(path, opt) {
   opt = opt || {};
   var init = { method: opt.method || 'GET', credentials: 'same-origin', headers: {} };
+  if (opt.signal) init.signal = opt.signal;
   if (opt.json !== undefined) {
     init.body = JSON.stringify(opt.json);
     init.headers['Content-Type'] = 'application/json';
@@ -181,14 +182,19 @@ var state = { me: null, users: [], stores: [], dishes: [], reviews: [], wall: []
 var currentTab = 'home';
 var currentStore = null;
 var currentStoreDishes = [];
-var spinning = false;
+var spinning = false, savingTask = false, pickingStore = false;
+var wheelMode = 'food', drinkGroup = '全部', lastDrink = '', spinSerial = 0, spinAnim = null, spinFace = null;
+var storeNavSeq = 0, summarySeq = 0, formSession = null;
+var reviewSeq=0, reviewOffset=0, reviewMore=false, reviewLoading=false;
+var drinkMemory = Object.create(null);
+var wheelDefs=[], wheelDishes=[], wheelReady=false, wheelFetchSeq=0, wheelBusy=false, wheelTimer=null, wheelDraft=null, wheelMembers=[], memberSeq=0;
 var wheelRotation = -Math.PI / 2;
 var reviewDraft = { parentId: null, storeId: null, dishId: null, rating: 0, image: '', images: [] };
 var RV_MAX_IMGS = 9;
 var formSave = null;
 var formData = {};
 var infoPrimaryFn = null;
-var infoSecondaryFn = null;
+var infoSecondaryFn = null, infoWaitForPrimary = false;
 
 /* ============================ 登录 / 会话 ============================ */
 function deviceId() {
@@ -202,7 +208,16 @@ function deviceId() {
 }
 
 function needLogin() {
-  state.me = null;
+  if(window.EatInviteShare) window.EatInviteShare.close();
+  stopWheelPolling(); wheelFetchSeq++;wheelBusy=false;wheelReady=false;wheelDefs=[];wheelDishes=[];wheelDraft=null;memberSeq++;wheelMembers=[];clearWheelEditorFields();stopSpin(); storeNavSeq++; summarySeq++; reviewSeq++;reviewLoading=false;reviewMore=false;reviewOffset=0; formSession = null;
+  state.me = null; wheelMode = 'food'; drinkGroup = '全部'; lastDrink = '';
+  currentStore = null; currentStoreDishes = []; state.stores = []; state.dishes = [];
+  state.task = null; state.overridden = false; state.reviews = []; state.wall = []; state.users = [];
+  $$('.mask.show,.viewer-mask.show').forEach(function(el){el.classList.remove('show');});
+  reviewDraft = null;
+  $('#reviewMask').classList.remove('show');
+  $('#infoMask').classList.remove('show');
+  $('#resultArea').innerHTML = '';
   if (typeof stopImgPolling === 'function') stopImgPolling();
   $('#loginScreen').style.display = 'flex';
   $('#app').style.display = 'none';
@@ -236,6 +251,8 @@ function enterApp() {
   $('#loginScreen').style.display = 'none';
   $('#app').style.display = 'block';
   updateHeaderUser();
+  var previous=drinkRead("mode");wheelMode=previous==="drink" || /^custom:\d+$/.test(previous)?previous:"food";
+  renderWheelControls();
   boot();
 }
 
@@ -263,7 +280,7 @@ $('#loginBtn').addEventListener('click', doLogin);
 $('#loginPass').addEventListener('keydown', function (e) { if (e.key === 'Enter') doLogin(); });
 
 $('#logoutBtn').addEventListener('click', async function () {
-  try { await API('/api/logout', { method: 'POST' }); } catch (e) {}
+  try { await API('/api/logout', { method: 'POST' }); } catch (e) { if (e.status !== 401) { fail(e); return; } }
   needLogin();
   toast('已退出登录');
 });
@@ -293,6 +310,7 @@ async function popTaskOnLoad() {
     var r = await API('/api/eat/task');
     state.task = r.task || null;
     state.overridden = !!r.overridden;
+    syncTaskMode();
     if (state.task) showTaskModal();
   } catch (e) { /* 未登录等情况忽略 */ }
 }
@@ -344,18 +362,34 @@ function stopImgPolling() {
 async function refreshStore() {
   if (!currentStore) return;
   try {
-    var r = await API('/api/eat/stores/' + encodeURIComponent(currentStore.id) + '/dishes');
+    var seq = storeNavSeq, id = currentStore.id;
+    var r = await API('/api/eat/stores/' + encodeURIComponent(id) + '/dishes');
+    if (seq !== storeNavSeq || !currentStore || String(id) !== String(currentStore.id) || !$('#page-store').classList.contains('active')) return;
     currentStore = r.store;
     currentStoreDishes = r.dishes || [];
     renderStore();
   } catch (e) { /* 忽略 */ }
 }
-async function loadReviews() {
-  var r = await API('/api/eat/reviews?limit=50&offset=0');
-  state.reviews = r.reviews || [];
-  renderReviews();
-  renderMyReviews();
+function syncReviewMore(){
+  ['#reviewMore','#mineMore'].forEach(function(id){
+    var el=$(id);el.hidden=!reviewMore;el.disabled=reviewLoading;
+    el.textContent=reviewLoading?'加载中…':(id==='#mineMore'?'继续查找更早的记录':'加载更早的评价');
+  });
 }
+async function loadReviews(append) {
+  if(append && (reviewLoading || !reviewMore)) return;
+  var owner=state.me, seq=++reviewSeq, offset=append?reviewOffset:0;
+  reviewLoading=true;syncReviewMore();
+  try{
+    var r=await API('/api/eat/reviews?limit=50&offset='+offset);
+    if(seq!==reviewSeq || owner!==state.me)return;
+    var rows=r.reviews || [], items=append?state.reviews.slice():[], ids=new Set(items.map(function(x){return String(x.id);}));
+    rows.forEach(function(x){var id=String(x.id);if(!ids.has(id)){items.push(x);ids.add(id);}});
+    state.reviews=items;reviewOffset=offset+rows.length;reviewMore=!!r.hasMore && rows.length>0;
+    renderReviews();renderMyReviews();
+  }finally{if(seq===reviewSeq){reviewLoading=false;syncReviewMore();}}
+}
+['#reviewMore','#mineMore'].forEach(function(id){$(id).addEventListener('click',function(){loadReviews(true).catch(fail);});});
 
 /* ============================ 页面切换 ============================ */
 /* 手机返回键：把「首页 → 店铺 → 菜品」的层级写进浏览器历史，返回时逐级回退 */
@@ -372,11 +406,13 @@ function activatePage(name) {
 }
 
 function showTab(name, fromPop) {
+  storeNavSeq++;
+  if (currentTab === 'wheel' && name !== 'wheel') {stopSpin();stopWheelPolling();}
   currentTab = name;
   activatePage(name);
   $$('#tabbar .tab').forEach(function (t) { t.classList.toggle('active', t.dataset.tab === name); });
   $('#storeAction').style.display = 'none';
-  if (name === 'wheel') drawWheel();
+  if (name === 'wheel') { renderWheelControls(); drawWheel();startWheelPolling(); }
   if (name === 'review') loadReviews().catch(fail);
   if (name === 'mine') loadMine().catch(fail);
   if (!fromPop) replacePage({ page: name });
@@ -419,8 +455,11 @@ function canEditStore(s) { return !!(state.me && (state.me.isAdmin || s.ownerId 
 function canEditDish(d) { return !!(state.me && (state.me.isAdmin || d.ownerId === state.me.id)); }
 
 async function openStore(id, fromPop) {
+  var seq = ++storeNavSeq;
   try {
     var r = await API('/api/eat/stores/' + encodeURIComponent(id) + '/dishes');
+    if (seq !== storeNavSeq || !state.me) return false;
+    if(currentTab==='wheel'){stopSpin();stopWheelPolling();}
     currentStore = r.store;
     currentStoreDishes = r.dishes || [];
     renderStore();
@@ -432,7 +471,8 @@ async function openStore(id, fromPop) {
       pushPage({ page: 'store', storeId: String(id) });
     }
     if (hasPendingImages()) startImgPolling();
-  } catch (e) { fail(e); }
+    return true;
+  } catch (e) { if (seq === storeNavSeq) fail(e); return false; }
 }
 
 function renderStore() {
@@ -515,7 +555,7 @@ function openDishDetail(id, fromPop) {
       '被吃过 ' + Number(d.eatCount || 0) + ' 次' +
     '</div>';
   $('#dishMask').classList.add('show');
-  if (!fromPop) pushPage({ page: 'dish', dishId: String(id) });
+  if (!fromPop) pushPage({ page: 'dish', dishId: String(id), storeId: String(s.id) });
 }
 
 function closeDishDetail(noHistory) {
@@ -528,7 +568,11 @@ function closeDishDetail(noHistory) {
 
 window.addEventListener('popstate', function (e) {
   var st = e.state || { page: 'home' };
-  if (st.page === 'dish') { return; }          // 前进回到菜品时保持当前弹层
+  if (st.page === 'dish') {
+    if (currentStore && String(st.storeId || currentStore.id) === String(currentStore.id)) openDishDetail(st.dishId,true);
+    else if (st.storeId) openStore(st.storeId,true).then(function(ok){ if (ok && navState().page === 'dish') openDishDetail(st.dishId,true); });
+    return;
+  }
   $('#dishMask').classList.remove('show');
   if (st.page === 'store') {
     if (!currentStore || String(currentStore.id) !== String(st.storeId)) {
@@ -543,16 +587,13 @@ window.addEventListener('popstate', function (e) {
   showTab(st.page || 'home', true);
 });
 
-async function eatThisDish() {
-  if (!state.me) { needLogin(); toast('请先登录'); return; }
-  if (!dishDetail) return;
-  try {
-    var r = await API('/api/eat/choose', { method: 'POST', json: { dishId: Number(dishDetail.id) } });
-    state.task = r.task || null;
-    state.overridden = !r.global;
-    closeDishDetail();
-    toast('已生成任务，快去吃吧！');
-  } catch (e) { fail(e); }
+function eatThisDish() {
+  if (!state.me || !dishDetail || savingTask) return;
+  var d = dishDetail;
+  var t = {dishId:d.id, dishName:d.name, storeName:(currentStore || {}).name, location:(currentStore || {}).location,
+    rating:(currentStore || {}).rating, price:d.price};
+  closeDishDetail();
+  showConfirmTask(t);
 }
 $('#eatThisDishBtn').addEventListener('click', eatThisDish);
 $('#dishCancel').addEventListener('click', function () { closeDishDetail(); });
@@ -564,13 +605,17 @@ $('#storeAction').addEventListener('click', pickFromStore);
 async function pickFromStore() {
   if (!state.me) { needLogin(); toast('请先登录'); return; }
   if (!currentStore) return;
+  if (pickingStore || savingTask) return;
   if (!currentStoreDishes.length) { toast('这家店还没有菜品哦～'); return; }
   try {
-    var r = await API('/api/eat/pick', { method: 'POST', json: { storeId: Number(currentStore.id) } });
-    state.task = r.task || null;
-    state.overridden = !r.global;
-    showConfirmTask(r.task);
+    var store = currentStore;
+    pickingStore = true;
+    $('#eatHereBtn').disabled = true;
+    var r = await API('/api/eat/candidate?storeId=' + encodeURIComponent(store.id));
+    if (!r.candidate) throw Error('服务端未返回候选菜品，请核实网关版本');
+    if (currentStore && String(currentStore.id) === String(store.id) && $('#page-store').classList.contains('active')) showConfirmTask(r.candidate);
   } catch (e) { fail(e); }
+  finally { pickingStore = false; $('#eatHereBtn').disabled = false; }
 }
 
 /* ============================ 通用信息 / 确认弹窗 ============================ */
@@ -584,11 +629,29 @@ function showInfo(opts) {
   $('#infoPrimary').style.display = (opts.primaryText === null) ? 'none' : 'inline-flex';
   $('#infoSecondary').style.display = (opts.secondaryText === null) ? 'none' : 'inline-flex';
   $('#infoSecondary').textContent = opts.secondaryText || (opts.primaryText === null ? '关闭' : '取消');
+  infoWaitForPrimary = !!opts.waitForPrimary;
+  $('#infoPrimary').disabled = false;
+  $('#infoSecondary').disabled = false;
   infoPrimaryFn = opts.onPrimary || null;
   infoSecondaryFn = opts.onSecondary || null;
   $('#infoMask').classList.add('show');
 }
-$('#infoPrimary').addEventListener('click', function () {
+$('#infoPrimary').addEventListener('click', async function () {
+  if (infoWaitForPrimary && infoPrimaryFn) {
+    var fn = infoPrimaryFn;
+    this.disabled = true;
+    $('#infoSecondary').disabled = true;
+    var done = false;
+    try { done = await fn(); }
+    finally {
+      if (fn === infoPrimaryFn) {
+        this.disabled = false;
+        $('#infoSecondary').disabled = false;
+        if (done) $('#infoMask').classList.remove('show');
+      }
+    }
+    return;
+  }
   $('#infoMask').classList.remove('show');
   if (infoPrimaryFn) infoPrimaryFn();
 });
@@ -603,14 +666,37 @@ function taskBoxHtml(task) {
     '<div class="tmeta">🍽️ ' + esc(task.storeName) + '<br>📍 ' + esc(task.location || '') +
     '<br>价格 ¥' + money(task.price) + '<br>⭐ ' + ratingText(task.rating) + '</div></div>';
 }
+function scopePicker(id) {
+  return '<label class="eat-scope">任务范围<select id="' + id + '"><option value="personal">仅我自己</option>' +
+    '<option value="shared">全员共享（替换当前共享任务）</option></select></label>';
+}
+function syncTaskMode() { $('#againBtn').hidden = wheelMode !== 'food' || !state.overridden; }
+async function confirmCandidate(task, scope, btn) {
+  if (!task || !state.me || savingTask || (scope !== 'personal' && scope !== 'shared')) return false;
+  var owner = state.me;
+  var picker = btn ? $('#wheelScope') : $('#modalScope');
+  savingTask = true;
+  if (picker) picker.disabled = true;
+  if (btn) btn.disabled = true;
+  try {
+    var r = await API('/api/eat/task/confirm', {method:'POST', json:{dishId:Number(task.dishId),scope:scope}});
+    if (state.me !== owner) return false;
+    if (!r.ok || !r.task) throw Error('服务端未确认保存，请刷新后核实');
+    state.task = r.task;
+    state.overridden = !r.global;
+    syncTaskMode();
+    toast(r.global ? '已更新今天的共享任务' : '已保存今天的个人任务');
+    return true;
+  } catch (e) { fail(e); return false; }
+  finally { savingTask = false; if (btn) btn.disabled = false; if (picker) picker.disabled = false; }
+}
 function showConfirmTask(task) {
   if (!task) return;
   showInfo({
-    title: '🍽️ 就决定是你了',
-    sub: '帮你从这家店挑了一个～',
-    body: taskBoxHtml(task),
-    primaryText: '就吃这个了！',
-    onPrimary: function () { toast('已生成任务，快去吃吧！'); },
+    title: '确认今天的菜品', sub:'这是候选结果，取消不会改变任何任务。',
+    body: taskBoxHtml(task) + scopePicker('modalScope'),
+    primaryText: '确认任务', waitForPrimary: true,
+    onPrimary: function () { return confirmCandidate(task, $('#modalScope').value); },
     secondaryText: '再想想'
   });
 }
@@ -618,103 +704,436 @@ function showConfirmTask(task) {
 /* ============================ 转盘 ============================ */
 var WHEEL_COLORS = ['#FFB020', '#FF8A00', '#FFC53D', '#FFD97A', '#FF9E2C', '#FFB84D'];
 
-function wheelItems() {
-  return state.dishes.map(function (d) {
-    return { id: d.id, name: d.name, price: d.price, storeId: d.storeId, storeName: d.storeName || '', location: d.location || '' };
-  });
+function drinkKey(key){return 'eat.wheel.v1.'+String(state.me && state.me.id)+'.'+key;}
+function drinkRead(key){
+  var k=drinkKey(key); if (Object.prototype.hasOwnProperty.call(drinkMemory,k)) return drinkMemory[k];
+  try{return localStorage.getItem(k)||'';}catch(e){return '';}
 }
+function drinkWrite(key,value){var k=drinkKey(key);drinkMemory[k]=value;try{localStorage.setItem(k,value);return true;}catch(e){return false;}}
+function localDay(){var d=new Date();return [d.getFullYear(),d.getMonth()+1,d.getDate()].join('-');}
+function drinkToday(){
+  try{var v=JSON.parse(drinkRead('pick')||'null');return v && v.day===localDay() && typeof v.name==='string' ? v.name : '';}catch(e){return '';}
+}
+function activeWheel(){return wheelDefs.find(function(w){return w.kind==='custom'?'custom:'+w.id===wheelMode:w.kind===wheelMode;})||null;}
+function getDrinkGroups(){
+  var w=activeWheel(),groups=[];
+  if(w && w.kind==='drink') (w.items||[]).forEach(function(it){if(groups.indexOf(it.group)<0)groups.push(it.group);});
+  return ['全部'].concat(groups);
+}
+function wheelLabel(w){return w.name+(w.kind==='custom'?' · '+(w.editable?'我创建的':(w.ownerName||'其他成员')):'');}
+function setWheelSync(text){var el=$('#wheelSync');if(el.textContent!==text)el.textContent=text;}
+var WHEEL_TAU=Math.PI*2;
+function wheelWeightUnits(value){
+  if(value===undefined||value===null)value=1;
+  if(typeof value==='string'&&!value.trim())return null;
+  var n=Number(value),u=Math.round(n*100);
+  return (Number.isFinite(n)&&n>=0&&n<=10000&&Math.abs(n*100-u)<=1e-7)?u:null;
+}
+function wheelSegments(items){
+  var weights=items.map(function(it){return wheelWeightUnits(it.weight)||0;});
+  var total=weights.reduce(function(a,b){return a+b;},0),start=0,out=[];
+  if(!total)return out;
+  weights.forEach(function(u,index){
+    if(u<=0)return;
+    var end=start+u;
+    out.push({index:index,units:u,total:total,start:start,end:end,
+      a0:start/total*WHEEL_TAU,a1:end/total*WHEEL_TAU,mid:(start+end)/2/total*WHEEL_TAU});
+    start=end;
+  });
+  return out;
+}
+function pickWeightedIndex(items,random){
+  var segs=wheelSegments(items);if(!segs.length)return -1;
+  var r=Math.max(0,Math.min(1-Number.EPSILON,Number(random)));
+  if(!Number.isFinite(r))return -1;
+  var at=r*segs[0].total;
+  var hit=segs.find(function(x){return at<x.end;});
+  return (hit||segs[segs.length-1]).index;
+}
+function percentLabel(units,total){
+  if(units===null||total<=0)return '—';
+  if(!units)return '0%';
+  if(units===total)return '100%';
+  var pct=units/total*100;
+  if(pct<0.01)return '<0.01%';
+  if(pct>99.99)return '>99.99%';
+  return String(Math.round(pct*100)/100)+'%';
+}
+function renderWheelControls(){
+  var w=activeWheel(), drink=wheelMode==='drink', food=wheelMode==='food';
+  $('#page-wheel').dataset.mode=wheelMode;
+  $$('[data-wheel-mode]').forEach(function(b){b.setAttribute('aria-pressed',String(b.dataset.wheelMode===wheelMode));b.disabled=savingTask;});
+  $('#customWheelSelect').innerHTML='<option value="">选择可见转盘…</option>'+wheelDefs.filter(function(x){return x.kind==='custom';}).map(function(x){return '<option value="custom:'+x.id+'">'+esc(wheelLabel(x))+'</option>';}).join('');
+  $('#customWheelSelect').value=food||drink?'':wheelMode;$('#customWheelSelect').disabled=savingTask||!wheelReady;
+  $('#wheelEdit').hidden=!(w&&w.editable);$('#wheelEdit').disabled=savingTask||!wheelReady;
+  $('#wheelNew').disabled=!wheelReady;
+  var groups=getDrinkGroups();if(groups.indexOf(drinkGroup)<0)drinkGroup='全部';
+  $('#drinkFilters').hidden=!drink;
+  $('#drinkOptions').hidden=!w;
+  var opts=wheelItems(), custom=!!(w&&w.kind==='custom'), slices=wheelSegments(opts), total=slices.length?slices[0].total:0;
+  $('#drinkOptionList').innerHTML=opts.map(function(it){
+    var title=it.name+(it.storeName?' · '+it.storeName:'');
+    if(custom){var u=wheelWeightUnits(it.weight);title+=' · '+percentLabel(u,total)+(u===0?'（不参与）':'');}
+    return '<li>'+esc(title)+'</li>';
+  }).join('');
+  $('#drinkFilters').innerHTML=groups.map(function(g){
+    return '<button type="button" data-drink-group="'+esc(g)+'" aria-pressed="'+String(g===drinkGroup)+'">'+esc(g)+'</button>';
+  }).join('');
+  $('#wheelNotice').textContent=food?'全员共用菜品转盘，抽到的真实店铺菜可确认任务。':drink?'全员共用饮料转盘，可先选分类再抽一杯。':(w?wheelLabel(w)+' · '+(w.visibility==='public'?'全员可见':w.visibility==='selected'?'指定成员可见':'仅自己可见'):'请选择可见的自定义转盘。');
+  $('#wheelTip').textContent=food?'💡 只有真实店铺菜品并明确确认后，才会更新个人或共享用餐任务。普通候选仅供参考。':drink?'饮料选择仍只记录在本机当前账号，不替换用餐任务或计入餐费。':'抽取结果仅供参考，不会更新任何人的用餐任务。';
+  var chosen=drink ? drinkToday() : '';
+  $('#dailyDrink').hidden=!chosen;$('#dailyDrink').textContent=chosen ? '今天已选：'+chosen : '';
+  syncTaskMode(); syncWheelButton();
+}
+function syncWheelButton(){
+  var items=wheelItems(), n=items.length, active=wheelSegments(items).length, drink=wheelMode==='drink';
+  $('#spinBtn').disabled=!wheelReady||!active||spinning||savingTask;
+  $('#spinBtn').textContent=spinning?'转盘挑选中…':(drink?'抽一杯饮料':wheelMode==='food'?'🎯 抽一道菜':'🎯 开始抽取');
+  $('#wheelCount').textContent=(drink?drinkGroup:'候选')+' · '+n+' 项'+(wheelMode.indexOf('custom:')===0?'（'+active+' 项可抽）':'');
+}
+function stopSpin(){
+  spinSerial++;spinning=false;
+  if(spinAnim){spinAnim.cancel();spinAnim=null;}spinFace=null;
+  var c=$('#wheelCanvas');if(c)c.style.transform='';
+}
+function selectWheel(next){
+  if(savingTask||next===wheelMode)return;
+  stopSpin();wheelMode=next;drinkGroup='全部';lastDrink='';drinkWrite('mode',next);wheelRotation=-Math.PI/2;
+  $('#resultArea').innerHTML='';renderWheelControls();drawWheel();
+}
+$$('[data-wheel-mode]').forEach(function(b){b.addEventListener('click',function(){selectWheel(b.dataset.wheelMode);});});
+$('#customWheelSelect').addEventListener('change',function(){if(this.value)selectWheel(this.value);else if(wheelMode.indexOf('custom:')===0)selectWheel('food');});
+$('#drinkFilters').addEventListener('click',function(e){
+  var b=e.target.closest('[data-drink-group]');if(!b||b.dataset.drinkGroup===drinkGroup)return;
+  stopSpin();drinkGroup=b.dataset.drinkGroup;wheelRotation=-Math.PI/2;
+  $('#resultArea').innerHTML='';renderWheelControls();drawWheel();
+});
+function wheelItems(){
+  var w=activeWheel();if(!w)return [];
+  var items=(w.items||[]).map(function(x,i){
+    var item={id:'manual:'+i,name:x.name,group:x.group||''};
+    if(w.kind==='custom')item.weight=x.weight==null?1:x.weight;
+    return item;
+  });
+  if(w.kind==='drink') return items.filter(function(x){return drinkGroup==='全部'||x.group===drinkGroup;});
+  if(w.kind==='food'&&w.autoDishes){
+    var excluded=new Set((w.excludedDishIds||[]).map(String));
+    items=wheelDishes.filter(function(d){return !excluded.has(String(d.id));}).map(function(d){
+      return {id:'dish:'+d.id,dishId:d.id,name:d.name,price:d.price,storeId:d.storeId,storeName:d.storeName||'',location:d.location||''};
+    }).concat(items);
+  }
+  return items;
+}
+function wheelSignature(){var w=activeWheel();return JSON.stringify([w&&w.id,w&&w.revision,wheelItems()]);}
+function acceptWheelList(r){
+  var old=wheelSignature(), before=activeWheel();
+  var defs=r.wheels||[];
+  var catalog=r.dishes||[];
+  var change=JSON.stringify([wheelDefs,wheelDishes])!==JSON.stringify([defs,catalog]);
+  wheelDefs=defs;wheelDishes=catalog;wheelReady=true;
+  if(!activeWheel()) {wheelMode='food';drinkGroup='全部';drinkWrite('mode','food');}
+  var after=wheelSignature();
+  if(old!==after){
+    var during=spinning;stopSpin();wheelRotation=-Math.PI/2;$('#resultArea').innerHTML='';
+    if(during&&before)toast('转盘内容已更新，请重新抽取');
+  }
+  if(change||old!==after){renderWheelControls();drawWheel();}
+  else syncWheelButton();
+  if(wheelDraft){
+    var remote=wheelDefs.find(function(x){return x.id===wheelDraft.id;});
+    if(wheelDraft.id&&(!remote||remote.revision!==wheelDraft.revision)){
+      $('#wheelEditStatus').textContent='服务器转盘已更新；你的未保存内容仍保留，请先加载最新版再合并。';
+      $('#wheelReloadDraft').hidden=false;
+    }
+  }
+  var w=activeWheel();
+  setWheelSync(w?(w.kind==='custom'?(w.editable?'我的转盘':'共享 · 只可查看'):'全员共享 · 每人可编辑')+' · 已同步':'无可见转盘');
+}
+async function loadWheels(force){
+  if(!state.me)return false;
+  if(wheelBusy&&!force)return false;
+  var seq=++wheelFetchSeq,owner=state.me;
+  wheelBusy=true;
+  try{
+    var r=await API('/api/eat/wheels');
+    if(seq!==wheelFetchSeq||owner!==state.me)return false;
+    if(!Array.isArray(r.wheels))throw Error('请先升级服务端，无法加载共享转盘');
+    acceptWheelList(r);return true;
+  }catch(e){
+    if(seq!==wheelFetchSeq||owner!==state.me)return false;
+    if(e.status===401){needLogin();return false;}
+    setWheelSync('同步失败 · 请检查连接或服务端版本');
+    return false;
+  }finally{if(seq===wheelFetchSeq)wheelBusy=false;}
+}
+function startWheelPolling(){
+  if(!state.me||currentTab!=='wheel'||document.hidden)return;
+  loadWheels(true);if(!wheelTimer)wheelTimer=setInterval(function(){if(!document.hidden&&currentTab==='wheel')loadWheels(false);},5000);
+}
+function stopWheelPolling(){if(wheelTimer){clearInterval(wheelTimer);wheelTimer=null;}}
+if(document.addEventListener)document.addEventListener('visibilitychange',function(){if(document.hidden)stopWheelPolling();else if(state.me&&currentTab==='wheel')startWheelPolling();});
+window.addEventListener('focus',function(){if(state.me&&currentTab==='wheel'&&!document.hidden)loadWheels(false);});
+
+/* Wheel editor: separate draft prevents live sync from replacing unsaved edits. */
+function draftError(message){$('#wheelEditStatus').textContent=message||'';}
+function renderWheelMembers(){
+  if(!wheelDraft)return;
+  var q=$('#wheelMemberSearch').value.trim().toLowerCase();
+  var selected=wheelDraft.viewerSet;
+  // Display saved IDs that no longer resolve so the user can explicitly remove them.
+  var rows=wheelMembers.slice(),ids=new Set(rows.map(function(x){return Number(x.id);}));
+  selected.forEach(function(id){if(!ids.has(id))rows.push({id:id,username:'不可用成员 #'+id,nickname:''});});
+  rows=rows.filter(function(m){return !q||(m.username+' '+(m.nickname||'')).toLowerCase().indexOf(q)>=0;});
+  $('#wheelViewerCount').textContent='已选 '+selected.size+' 人（自己始终可见）';
+  $('#wheelMembers').innerHTML=rows.map(function(m){return '<label><input type="checkbox" data-viewer-id="'+Number(m.id)+'" '+(selected.has(Number(m.id))?'checked':'')+'>'+esc(m.username+(m.nickname&&m.nickname!==m.username?' · '+m.nickname:''))+'</label>';}).join('')||'<div class="empty">没有匹配的成员</div>';
+}
+function renderWheelDishes(){
+  if(!wheelDraft)return;
+  var on=$('#wheelAutoDishes').checked,q=$('#wheelDishSearch').value.trim().toLowerCase();
+  $('#wheelDishFields').hidden=!on;
+  var excluded=wheelDraft.excludedSet;
+  var num=wheelDishes.filter(function(d){return !excluded.has(Number(d.id));}).length;
+  $('#wheelDishCount').textContent='已纳入 '+num+' / '+wheelDishes.length+' 道店铺菜';
+  $('#wheelDishList').innerHTML=wheelDishes.filter(function(d){return !q||(d.name+' '+d.storeName).toLowerCase().indexOf(q)>=0;}).map(function(d){
+    return '<label><input type="checkbox" data-wheel-dish="'+Number(d.id)+'" '+(!excluded.has(Number(d.id))?'checked':'')+'>'+esc(d.name+' · '+d.storeName)+'</label>';
+  }).join('')||'<div class="empty">没有匹配的菜品</div>';
+}
+function syncDraftVisibility(){
+  $('#wheelViewerFields').hidden=$('#wheelVisibility').value!=='selected';
+  if($('#wheelVisibility').value==='selected')renderWheelMembers();
+}
+async function fetchWheelMembers(draft){
+  var seq=++memberSeq;
+  try{var r=await API('/api/eat/wheel-members');if(seq!==memberSeq||draft!==wheelDraft)return;
+    wheelMembers=r.members||[];renderWheelMembers();
+  }catch(e){if(seq===memberSeq&&draft===wheelDraft)draftError('成员列表加载失败，可以关闭后重试。');}
+}
+function weightNameKey(name){return name.toLowerCase();}
+function customOptionNames(){return $('#wheelItemsEdit').value.split(/\r?\n/).map(function(n){return n.trim();}).filter(Boolean);}
+function weightDraftRows(d){
+  var names=customOptionNames(),old=d.weightNames||[],newKeys=new Set(names.map(weightNameKey));
+  var prevMap=d.weights;
+  names.forEach(function(name,i){
+    var key=weightNameKey(name);
+    if(!prevMap.has(key)){
+      var oldKey=old[i]!==undefined?weightNameKey(old[i]):null;
+      if(old.length===names.length&&oldKey!==null&&!newKeys.has(oldKey)&&prevMap.has(oldKey))prevMap.set(key,prevMap.get(oldKey));
+      else prevMap.set(key,'1');
+    }
+  });
+  d.weightNames=names;
+  return names.map(function(name){return {name:name,value:prevMap.get(weightNameKey(name))};});
+}
+function updateWeightTotal(d){
+  if(!d||d.kind!=='custom')return;
+  var rows=weightDraftRows(d), units=rows.map(function(x){return wheelWeightUnits(x.value);});
+  var valid=units.every(function(x){return x!==null;}),total=units.reduce(function(a,b){return a+(b||0);},0);
+  var labels=$$('#wheelWeightRows [data-weight-pct]');
+  labels.forEach(function(out,i){
+    var u=units[i],input=out.parentNode.querySelector('input');
+    out.textContent=valid?percentLabel(u,total):u===0?'0%':'—';
+    out.parentNode.classList.toggle('zero',u===0);
+    input.setAttribute('aria-invalid',String(u===null));
+  });
+  var box=$('#wheelWeightTotal'),dup=new Set(rows.map(function(x){return weightNameKey(x.name);})).size!==rows.length;
+  var error=!rows.length?'请先添加候选':rows.length>120?'最多 120 个候选':dup?'候选名称不能重复':!valid?'请输入 0–10000 的数字，最多两位小数':total===0?'至少一个候选的权重必须大于 0':'';
+  box.classList.toggle('invalid',!!error);
+  box.textContent=error||( '权重合计 '+String(total/100)+' · 实际总占比 100%（逐项显示最多两位小数）');
+  if(d.validationError&&$('#wheelEditStatus').textContent===d.validationError){
+    d.validationError=error;draftError(error);
+  }
+  return {error:error,total:total,rows:rows,units:units};
+}
+function renderWeightRows(d){
+  if(!d||d.kind!=='custom')return;
+  var list=weightDraftRows(d);
+  $('#wheelWeightRows').innerHTML=list.slice(0,120).map(function(x,i){
+    return '<label class="wheel-weight-row"><span class="weight-name">'+esc(x.name)+'</span>'+
+      '<input type="number" min="0" max="10000" step="0.01" inputmode="decimal" data-weight-index="'+i+'" aria-label="'+esc(x.name+' 的权重')+'" value="'+esc(x.value)+'">'+
+      '<output data-weight-pct aria-label="'+esc(x.name+' 的实际占比')+'"></output></label>';
+  }).join('')||'<div class="empty">先在上面添加候选名称</div>';
+  updateWeightTotal(d);
+}
+$('#wheelItemsEdit').addEventListener('input',function(){var d=wheelDraft;if(d&&d.kind==='custom'&&!d.saving)renderWeightRows(d);});
+$('#wheelWeightRows').addEventListener('input',function(e){
+  var d=wheelDraft;if(!d||d.kind!=='custom'||d.saving||e.target.dataset.weightIndex==null)return;
+  var name=d.weightNames[Number(e.target.dataset.weightIndex)];if(name===undefined)return;
+  d.weights.set(weightNameKey(name),e.target.value);updateWeightTotal(d);
+});
+$('#wheelEqualWeights').addEventListener('click',function(){
+  var d=wheelDraft;if(!d||d.kind!=='custom'||d.saving)return;
+  weightDraftRows(d).forEach(function(x){d.weights.set(weightNameKey(x.name),'1');});renderWeightRows(d);
+});
+function openWheelEditor(w){
+  if(w&&!w.editable)return;
+  var kind=w?w.kind:'custom',custom=kind==='custom';
+  wheelDraft={id:w?w.id:0,kind:kind,revision:w?w.revision:0,viewerSet:new Set((w&&w.viewers||[]).map(Number)),excludedSet:new Set((w&&w.excludedDishIds||[]).map(Number)),saving:false};
+  var d=wheelDraft;
+  d.weights=new Map();d.weightNames=[];
+  if(custom)(w&&w.items||[]).forEach(function(x){d.weights.set(weightNameKey(x.name),String(x.weight==null?1:x.weight));});
+  $('#wheelWeightFields').hidden=!custom;
+  $('#wheelEditTitle').textContent=w?'编辑'+w.name:'新建自定义转盘';
+  $('#wheelEditHint').textContent=custom?'创建者可以编辑，选择谁能够看到并抽取。':'所有登录成员都可以修改此预设；保存后同步给大家。';
+  $('#wheelCustomFields').hidden=!custom;$('#wheelFoodFields').hidden=kind!=='food';
+  $('#wheelName').value=w?w.name:'';$('#wheelVisibility').value=custom?(w?w.visibility:'private'):'public';
+  $('#wheelMemberSearch').value='';$('#wheelDishSearch').value='';$('#wheelAutoDishes').checked=!!(w&&w.autoDishes);
+  $('#wheelItemsLabel').textContent=kind==='food'?'手动候选（不含店铺菜品）':'转盘候选';
+  $('#wheelItemsTip').textContent=kind==='drink'?'每行一个，可写「分类 | 名称」，不写分类则归入其他。最多 120 个候选。':'每行一个名称，最多 120 个。'+(kind==='food'?'手动候选只抽名称，不产生用餐任务。':'');
+  $('#wheelItemsEdit').value=(w&&w.items||[]).map(function(i){return kind==='drink'?(i.group||'其他')+' | '+i.name:i.name;}).join('\n');
+  if(custom)renderWeightRows(d);
+  $('#wheelEqualWeights').disabled=false;
+  $('#wheelDelete').hidden=!(custom&&w);$('#wheelReloadDraft').hidden=true;
+  $('#wheelSave').disabled=false;$('#wheelCancel').disabled=false;$('#wheelDelete').disabled=false;
+  draftError('');renderWheelDishes();syncDraftVisibility();$('#wheelEditMask').classList.add('show');
+  if(custom){wheelMembers=[];fetchWheelMembers(d);$('#wheelName').focus();}
+  else $('#wheelItemsEdit').focus();
+}
+function clearWheelEditorFields(){
+  ['#wheelName','#wheelItemsEdit','#wheelMemberSearch','#wheelDishSearch'].forEach(function(id){$(id).value='';});
+  ['#wheelWeightRows','#wheelMembers','#wheelDishList'].forEach(function(id){$(id).innerHTML='';});
+  ['#wheelWeightTotal','#wheelEditTitle','#wheelEditHint','#wheelEditStatus','#wheelViewerCount','#wheelDishCount'].forEach(function(id){$(id).textContent='';});
+}
+function closeWheelEditor(){if(wheelDraft&&wheelDraft.saving)return;wheelDraft=null;memberSeq++;$('#wheelEditMask').classList.remove('show');clearWheelEditorFields();}
+function draftPayload(d){
+  var weights=d.kind==='custom'?updateWeightTotal(d):null;
+  if(weights&&weights.error)throw Error(weights.error);
+  var rows=$('#wheelItemsEdit').value.split(/\r?\n/).map(function(x){return x.trim();}).filter(Boolean);
+  return {name:$('#wheelName').value.trim(),visibility:$('#wheelVisibility').value,revision:d.revision,items:rows.map(function(row){
+    if(d.kind==='drink'){var i=row.indexOf('|');return {name:i<0?row:row.slice(i+1).trim(),group:i<0?'其他':row.slice(0,i).trim()};}
+    return d.kind==='custom'?{name:row,weight:wheelWeightUnits(d.weights.get(weightNameKey(row)))/100}:{name:row};
+  }),viewers:Array.from(d.viewerSet),autoDishes:$('#wheelAutoDishes').checked,excludedDishIds:Array.from(d.excludedSet)};
+}
+$('#wheelNew').addEventListener('click',function(){openWheelEditor(null);});
+$('#wheelEdit').addEventListener('click',function(){openWheelEditor(activeWheel());});
+$('#wheelCancel').addEventListener('click',closeWheelEditor);
+$('#wheelVisibility').addEventListener('change',syncDraftVisibility);
+$('#wheelMemberSearch').addEventListener('input',renderWheelMembers);
+$('#wheelDishSearch').addEventListener('input',renderWheelDishes);
+$('#wheelAutoDishes').addEventListener('change',renderWheelDishes);
+$('#wheelMembers').addEventListener('change',function(e){if(!wheelDraft||!e.target.dataset.viewerId)return;var id=Number(e.target.dataset.viewerId);if(e.target.checked)wheelDraft.viewerSet.add(id);else wheelDraft.viewerSet.delete(id);$('#wheelViewerCount').textContent='已选 '+wheelDraft.viewerSet.size+' 人（自己始终可见）';});
+$('#wheelDishList').addEventListener('change',function(e){if(!wheelDraft||!e.target.dataset.wheelDish)return;var id=Number(e.target.dataset.wheelDish);if(e.target.checked)wheelDraft.excludedSet.delete(id);else wheelDraft.excludedSet.add(id);var num=wheelDishes.filter(function(x){return !wheelDraft.excludedSet.has(Number(x.id));}).length;$('#wheelDishCount').textContent='已纳入 '+num+' / '+wheelDishes.length+' 道店铺菜';});
+$('#wheelReloadDraft').addEventListener('click',async function(){
+  if(!wheelDraft||wheelDraft.saving||!window.confirm('加载最新版会丢弃未保存编辑。确定？'))return;
+  var id=wheelDraft.id;if(await loadWheels(true)){var w=wheelDefs.find(function(x){return x.id===id;});if(w&&w.editable)openWheelEditor(w);else{closeWheelEditor();toast('转盘已不可编辑');}}
+});
+function lockWheelDraft(d,lock){d.saving=lock;$('#wheelSave').disabled=lock;$('#wheelCancel').disabled=lock;$('#wheelDelete').disabled=lock;$('#wheelEqualWeights').disabled=lock;$$('#wheelEditMask input,#wheelEditMask textarea,#wheelEditMask select').forEach(function(el){el.disabled=lock;});}
+$('#wheelSave').addEventListener('click',async function(){
+  var d=wheelDraft;if(!d||d.saving)return;
+  var body;try{body=draftPayload(d);d.validationError='';}catch(e){d.validationError=e.message;draftError(e.message);return;}
+  lockWheelDraft(d,true);draftError('正在保存…');var ok=false;
+  try{
+    var r=await API('/api/eat/wheels'+(d.id?'/'+d.id:''),{method:d.id?'PUT':'POST',json:body});
+    if(wheelDraft!==d)return;
+    if(!r.wheel)throw Error('保存响应不完整');
+    ok=true;
+    // Invalidate any older in-flight poll. Show the acknowledged definition immediately.
+    wheelFetchSeq++;wheelBusy=false;
+    var defs=wheelDefs.filter(function(x){return x.id!==r.wheel.id;}).concat([r.wheel]);
+    acceptWheelList({wheels:defs,dishes:wheelDishes});
+    lockWheelDraft(d,false);closeWheelEditor();selectWheel(r.wheel.kind==='custom'?'custom:'+r.wheel.id:r.wheel.kind);
+    toast('转盘已保存并同步');loadWheels(true);
+  }catch(e){if(wheelDraft!==d)return;draftError(e.message||'保存失败，请重试');if(e.status===409){$('#wheelReloadDraft').hidden=false;loadWheels(true);}else if(e.status===401)needLogin();}
+  finally{if(!ok&&wheelDraft===d)lockWheelDraft(d,false);}
+});
+$('#wheelDelete').addEventListener('click',async function(){
+  var d=wheelDraft;if(!d||d.kind!=='custom'||!d.id||d.saving||!window.confirm('删除此转盘？已共享的成员也将不能再查看。'))return;
+  lockWheelDraft(d,true);
+  try{await API('/api/eat/wheels/'+d.id+'?revision='+d.revision,{method:'DELETE'});if(wheelDraft!==d)return;
+    wheelFetchSeq++;wheelBusy=false;acceptWheelList({wheels:wheelDefs.filter(function(x){return x.id!==d.id;}),dishes:wheelDishes});
+    lockWheelDraft(d,false);closeWheelEditor();toast('转盘已删除');loadWheels(true);
+  }catch(e){if(wheelDraft===d){draftError(e.message||'删除失败');if(e.status===409)$('#wheelReloadDraft').hidden=false;lockWheelDraft(d,false);}}
+});
 
 function drawWheel() {
-  var c = $('#wheelCanvas');
-  if (!c) return;
-  var ctx = c.getContext('2d');
-  var items = wheelItems();
-  var R = c.width / 2;
-  ctx.clearRect(0, 0, c.width, c.height);
-  var emptyEl = $('#wheelEmpty');
-  if (!items.length) { if (emptyEl) emptyEl.style.display = 'block'; return; }
-  if (emptyEl) emptyEl.style.display = 'none';
-
-  var seg = (Math.PI * 2) / items.length;
-  for (var i = 0; i < items.length; i++) {
-    var a0 = i * seg + wheelRotation;
-    ctx.beginPath();
-    ctx.moveTo(R, R);
-    ctx.arc(R, R, R - 16, a0, a0 + seg);
-    ctx.closePath();
-    ctx.fillStyle = WHEEL_COLORS[i % WHEEL_COLORS.length];
-    ctx.fill();
-    ctx.strokeStyle = '#FFFFFF';
-    ctx.lineWidth = 3;
-    ctx.stroke();
-
-    ctx.save();
-    ctx.translate(R, R);
-    ctx.rotate(a0 + seg / 2);
-    ctx.textAlign = 'right';
-    ctx.textBaseline = 'middle';
-    ctx.fillStyle = '#FFFFFF';
-    ctx.font = '700 22px system-ui,"PingFang SC",sans-serif';
-    var label = items[i].name + '·' + items[i].storeName;
-    if (label.length > 10) label = label.slice(0, 10) + '…';
-    ctx.fillText(label, R - 30, 0);
-    ctx.restore();
+  var c=$('#wheelCanvas');if(!c)return;
+  var ctx=c.getContext('2d'),items=spinFace||wheelItems(),slices=wheelSegments(items),R=c.width/2;
+  var custom=wheelMode.indexOf('custom:')===0;
+  if(!spinning)syncWheelButton();
+  ctx.clearRect(0,0,c.width,c.height);
+  var emptyEl=$('#wheelEmpty');
+  emptyEl.textContent=custom&&items.length?'暂无可抽候选，至少一个权重需大于 0。':'暂无候选，可编辑转盘添加。';
+  emptyEl.style.display=slices.length?'none':'block';
+  for(var n=0;n<slices.length;n++){
+    var slice=slices[n],i=slice.index,item=items[i],span=slice.a1-slice.a0,a0=slice.a0+wheelRotation;
+    ctx.beginPath();ctx.moveTo(R,R);ctx.arc(R,R,R-16,a0,a0+span);ctx.closePath();
+    ctx.fillStyle=wheelMode==='drink'?['#277b70','#407c8b','#34705d','#576c95'][i%4]:WHEEL_COLORS[i%WHEEL_COLORS.length];ctx.fill();
+    // Do not obscure very small probability slices with a fixed 3px stroke.
+    if(!custom||span>0.005){ctx.strokeStyle='#FFFFFF';ctx.lineWidth=custom?Math.min(3,span*(R-16)/4):3;ctx.stroke();}
+    var label=item.name+(item.storeName?'·'+item.storeName:'');
+    if(label.length>10)label=label.slice(0,10)+'…';
+    ctx.save();ctx.translate(R,R);ctx.rotate(a0+span/2);
+    ctx.textAlign='right';ctx.textBaseline='middle';ctx.fillStyle='#FFFFFF';ctx.font='700 22px system-ui,"PingFang SC",sans-serif';
+    if(custom){
+      // Keep radial lettering out of the adjacent wedge. The complete list shows all names/percentages.
+      var room=R-30-Math.max(88,25/Math.max(span,0.000001));
+      if(room<30){ctx.restore();continue;}
+      var rawChars=Array.from(item.name),chars=rawChars.slice(0,10);
+      function display(){return chars.join('')+(chars.length<rawChars.length?'…':'');}
+      while(chars.length&&ctx.measureText(display()).width>room)chars.pop();
+      if(!chars.length){ctx.restore();continue;}
+      label=display();
+    }
+    ctx.fillText(label,R-30,0);ctx.restore();
   }
-
-  ctx.beginPath();
-  ctx.arc(R, R, 72, 0, Math.PI * 2);
-  ctx.fillStyle = '#FFFFFF';
-  ctx.fill();
-  ctx.strokeStyle = '#FF8A00';
-  ctx.lineWidth = 10;
-  ctx.stroke();
-  ctx.fillStyle = '#E06A00';
-  ctx.font = '900 26px system-ui';
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  ctx.fillText('抽', R, R);
 }
 
 async function doSpin() {
-  if (spinning) return;
-  if (!state.me) { needLogin(); toast('请先登录'); return; }
-  var items = wheelItems();
-  if (!items.length) { toast('还没有菜品可以抽～'); return; }
-  try {
-    var r = await API('/api/eat/spin', { method: 'POST' });
-    state.task = r.task || null;
-    state.overridden = !r.global;
-    var t = r.task;
-    var idx = items.findIndex(function (x) { return x.id === t.dishId && x.storeId === t.storeId; });
-    if (idx < 0) idx = items.findIndex(function (x) { return x.id === t.dishId; });
-    if (idx < 0) idx = Math.floor(Math.random() * items.length);
-    spinToIndex(idx, items.length, function () { showResult(t); });
-  } catch (e) { fail(e); }
-}
-
-function spinToIndex(idx, total, done) {
-  spinning = true;
-  $('#spinBtn').disabled = true;
-  $('#resultArea').innerHTML = '';
-  var seg = (Math.PI * 2) / total;
-  var base = -(idx + 0.5) * seg;
-  var cur = ((wheelRotation % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2);
-  var delta = ((base - cur) + Math.PI * 2) % (Math.PI * 2) + Math.PI * 2 * 5;
-  var start = wheelRotation, target = wheelRotation + delta;
-  var t0 = performance.now(), dur = 3600;
-  function frame(now) {
-    var p = Math.min(1, (now - t0) / dur);
-    var ease = 1 - Math.pow(1 - p, 3);
-    wheelRotation = start + (target - start) * ease;
-    drawWheel();
-    if (p < 1) requestAnimationFrame(frame);
-    else {
-      spinning = false;
-      $('#spinBtn').disabled = false;
-      if (done) done();
+  if(spinning||savingTask||!wheelReady)return;
+  if(!state.me){needLogin();return;}
+  var items=wheelItems();if(!wheelSegments(items).length)return;
+  var token=++spinSerial, signature=wheelSignature(), mode=wheelMode;
+  try{
+    spinning=true;syncWheelButton();$('#resultArea').innerHTML='';
+    if(!await loadWheels(true)){if(token===spinSerial)throw Error('同步失败，请联网后再抽');return;}
+    if(token!==spinSerial||signature!==wheelSignature())return;
+    items=wheelItems();
+    var pool=mode==='drink'?items.filter(function(it){return items.length===1||it.name!==lastDrink;}):items;
+    var pick=mode.indexOf('custom:')===0?pickWeightedIndex(items,Math.random()):-1;
+    var chosen=mode.indexOf('custom:')===0?items[pick]:pool[Math.floor(Math.random()*pool.length)],idx=items.indexOf(chosen),candidate=null;
+    if(!chosen)throw Error('没有可抽取的候选');
+    if(chosen.dishId){
+      var r=await API('/api/eat/candidate?dishId='+encodeURIComponent(chosen.dishId));
+      if(token!==spinSerial)return;
+      candidate=r.candidate;if(!candidate||String(candidate.dishId)!==String(chosen.dishId))throw Error('菜品已变动，请重新抽取');
     }
+    spinFace=items;
+    spinToIndex(idx,items.length,function(){
+      if(token!==spinSerial)return;
+      if(mode==='drink'){lastDrink=chosen.name;showDrinkResult(chosen);}
+      else if(candidate)showResult(candidate);
+      else {
+        var segs=wheelSegments(items), pct=mode.indexOf('custom:')===0&&segs.length?'本项占比 '+percentLabel(wheelWeightUnits(chosen.weight),segs[0].total)+' · ':'';
+        $('#resultArea').innerHTML='<div class="result-card"><div class="big">🎉 抽到了：<em id="plainWheelName">'+esc(chosen.name)+'</em></div><div class="line">'+esc(pct)+'普通候选，不创建用餐任务。可以再抽。</div></div>';
+        if(window.EatInviteShare) window.EatInviteShare.attach({kind:mode==='food'?'food':null,name:chosen.name});
+      }
+    });
+  }catch(e){if(token===spinSerial){stopSpin();syncWheelButton();fail(e);}}
+}
+function spinToIndex(idx,total,done) {
+  var token=spinSerial,tau=WHEEL_TAU;
+  var slice=wheelSegments(spinFace||wheelItems()).find(function(x){return x.index===idx;});
+  if(!slice){stopSpin();syncWheelButton();toast('候选不可抽取，请重试');return;}
+  var target=-slice.mid;
+  var delta=((target-wheelRotation)%tau+tau)%tau+tau*4, c=$('#wheelCanvas');
+  drawWheel();
+  function finish(){
+    if(token!==spinSerial)return;
+    if(spinAnim){spinAnim.cancel();spinAnim=null;}
+    wheelRotation=target;spinning=false;drawWheel();spinFace=null;syncWheelButton();done();
   }
-  requestAnimationFrame(frame);
+  if(!c.animate || (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches)){finish();return;}
+  spinAnim=c.animate([{transform:'rotate(0rad)'},{transform:'rotate('+delta+'rad)'}],
+      {duration:2800,easing:'cubic-bezier(.14,.65,.15,1)',fill:'forwards'});
+  spinAnim.onfinish=finish;
+}
+function showDrinkResult(item){
+  $('#resultArea').innerHTML='<div class="result-card"><div class="big">今天来杯 <em id="drinkName">'+esc(item.name)+'</em></div>'+
+    '<div class="line">'+esc(item.group)+' · 不喜欢可以再抽一杯</div><button type="button" class="btn btn-primary" id="keepDrink">今天就喝这个</button></div>';
+  if(window.EatInviteShare) window.EatInviteShare.attach({kind:'drink',name:item.name});
+  $('#keepDrink').addEventListener('click',function(){
+    var saved=drinkWrite('pick',JSON.stringify({day:localDay(),name:item.name}));
+    renderWheelControls();this.disabled=true;this.textContent=saved?'已记下今天的选择':'本页已记下（浏览器不允许保存）';
+  });
 }
 
 function showResult(task) {
@@ -724,22 +1143,34 @@ function showResult(task) {
     '<div class="line">🍽️ ' + esc(task.storeName) + ' · ¥' + money(task.price) + '</div>' +
     '<div class="line">📍 ' + esc(task.location || '') + '</div>' +
     '<div class="line">⭐ ' + ratingText(task.rating) + '</div>' +
-    '<button class="btn btn-primary" id="resultEatBtn" style="margin-top:14px;">就吃这个了！</button>' +
+    scopePicker('wheelScope') +
+    '<button class="btn btn-primary" id="resultEatBtn" style="margin-top:14px;">确认任务</button>' +
   '</div>';
-  $('#resultEatBtn').addEventListener('click', function () { toast('已生成任务，快去吃吧！'); });
+  if(window.EatInviteShare) window.EatInviteShare.attach({kind:'food',name:task.dishName,dishId:Number(task.dishId)});
+  $('#resultEatBtn').addEventListener('click', async function () {
+    var btn = this;
+    if (await confirmCandidate(task, $('#wheelScope').value, btn)) {
+      $('#resultArea').textContent = '已确认：' + task.dishName + (state.overridden ? '（仅我自己）' : '（全员共享）');
+      if(window.EatInviteShare) window.EatInviteShare.attach({kind:'food',name:task.dishName,dishId:Number(task.dishId)});
+    }
+  });
 }
 
 $('#spinBtn').addEventListener('click', doSpin);
-
 $('#againBtn').addEventListener('click', async function () {
-  if (spinning) return;
-  if (!state.me) { needLogin(); toast('请先登录'); return; }
+  if (!state.me || savingTask || spinning || !state.overridden) return;
+  savingTask = true;
+  this.disabled = true;
   try {
-    await API('/api/eat/task/other', { method: 'POST' });
-    state.overridden = true;
-    $('#resultArea').innerHTML = '<div class="tip-note">🔄 已重置你自己的转盘，之后抽取只对自己生效。</div>';
-    toast('已重置你自己的转盘，之后抽取只对自己生效');
+    var r = await API('/api/eat/task/rejoin', {method:'POST'});
+    if (!r.ok) throw Error('恢复失败');
+    state.task = r.task || null;
+    state.overridden = false;
+    syncTaskMode();
+    $('#resultArea').textContent = state.task ? ('当前共享任务：' + state.task.dishName) : '当前尚无共享任务';
+    toast('已恢复今天的共享任务');
   } catch (e) { fail(e); }
+  finally { savingTask = false; this.disabled = false; }
 });
 
 /* ============================ 评价 feed ============================ */
@@ -924,7 +1355,7 @@ function openReviewEditor(opts) {
     dishId: opts.dishId != null ? opts.dishId : null,
     rating: Number(opts.rating || 0),
     image: imgs[0] || '',
-    images: imgs
+    images: imgs, uploading:false, submitting:false, uploadStatus:''
   };
 
   $('#reviewTitle').textContent = editing
@@ -962,7 +1393,7 @@ function openReviewEditor(opts) {
   $('#rvComment').value = opts.comment || '';
   $('#rvFile').value = '';
   renderReviewImgs();
-  $('#rvSubmit').textContent = editing ? '保存修改' : '提交';
+  syncReviewControls(reviewDraft);
   $('#reviewMask').classList.add('show');
 }
 
@@ -973,6 +1404,7 @@ function updateReviewStars() {
 }
 $$('#rvStars span').forEach(function (s) {
   s.addEventListener('click', function () {
+    if (!reviewDraft || reviewDraft.submitting) return;
     reviewDraft.rating = Number(s.dataset.v);
     updateReviewStars();
   });
@@ -993,6 +1425,7 @@ function renderReviewImgs() {
 $('#rvPreview').addEventListener('click', function (e) {
   var rm = e.target.closest('[data-rm-thumb]');
   if (rm) {
+    if (!reviewDraft || reviewDraft.submitting) return;
     reviewDraft.images.splice(Number(rm.dataset.rmThumb), 1);
     reviewDraft.image = reviewDraft.images[0] || '';
     renderReviewImgs();
@@ -1002,27 +1435,59 @@ $('#rvPreview').addEventListener('click', function (e) {
   if (im && safeUrl(im.getAttribute('src'))) openViewer(im.getAttribute('src'));
 });
 
+function syncReviewControls(d) {
+  if (!d || d !== reviewDraft) return;
+  $('#rvSubmit').disabled = d.uploading || d.submitting;
+  $('#rvFile').disabled = d.uploading || d.submitting;
+  $('#rvCancel').disabled = d.submitting;
+  $('#rvComment').disabled = d.submitting;
+  $('#rvStore').disabled = d.submitting;
+  $('#rvDish').disabled = d.submitting;
+  $$('#rvGuests input, #rvPreview button').forEach(function(el) { el.disabled = d.submitting; });
+  $('#rvSubmit').textContent = d.uploading ? '正在上传图片…' : d.submitting ? '保存中…' : d.editId != null ? '保存修改' : '提交';
+  $('#rvUploadStatus').textContent = d.uploadStatus || '';
+}
+function closeReview() {
+  reviewDraft = null; // All pending uploads belong to the old draft and can no longer change the UI.
+  $('#reviewMask').classList.remove('show');
+}
 $('#rvFile').addEventListener('change', async function (e) {
   var files = e.target.files ? Array.prototype.slice.call(e.target.files) : [];
   e.target.value = '';
-  if (!files.length) return;
-  var over = false;
-  for (var i = 0; i < files.length; i++) {
-    if (reviewDraft.images.length >= RV_MAX_IMGS) { over = true; break; }
-    try {
-      toast('图片上传中…');
-      var url = await uploadImage(files[i]);
-      if (url && reviewDraft.images.indexOf(url) < 0 && reviewDraft.images.length < RV_MAX_IMGS) {
-        reviewDraft.images.push(url);
+  var d = reviewDraft;
+  if (!files.length || !d || d.uploading || d.submitting) return;
+  var num = Math.min(files.length, RV_MAX_IMGS - d.images.length);
+  d.uploading = true;
+  var failed = [], uploaded = 0;
+  try {
+    for (var i = 0; i < num && d === reviewDraft; i++) {
+      d.uploadStatus = '正在上传图片 ' + (i + 1) + '/' + num;
+      syncReviewControls(d);
+      try {
+        var url = await uploadImage(files[i]);
+        if (d !== reviewDraft) return;
+        if (!url) throw Error('上传没有返回图片');
+        if (d.images.indexOf(url) < 0) d.images.push(url);
+        d.image = d.images[0] || '';
+        uploaded++;
+        renderReviewImgs();
+      } catch (err) {
+        if (d !== reviewDraft) return;
+        if (err.status === 401) { fail(err); return; }
+        failed.push(files[i].name || ('图片 ' + (i + 1)));
       }
-    } catch (err) { fail(err); }
+    }
+    d.uploadStatus = '已上传 ' + uploaded + ' 张。' + (failed.length ? '失败：' + failed.join('、') + '。可重新选择上传。' : '') +
+      (num < files.length ? '最多可附 9 张。' : '');
+  } finally {
+    d.uploading = false;
+    syncReviewControls(d);
   }
-  reviewDraft.image = reviewDraft.images[0] || '';
-  renderReviewImgs();
-  toast(over ? '最多 9 张图片' : '图片已上传');
 });
 
 async function submitReview() {
+  var d = reviewDraft;
+  if (!d || d.uploading || d.submitting) return;
   var storeId = reviewDraft.storeId, dishId = reviewDraft.dishId;
   if (!reviewDraft.parentId && reviewDraft.dishId == null) {
     storeId = $('#rvStore').value ? Number($('#rvStore').value) : null;
@@ -1048,21 +1513,39 @@ async function submitReview() {
     payload.dishId = dishId;
     payload.guestIds = guestIds;
   }
+  d.submitting = true;
+  syncReviewControls(d);
   try {
     var r = editing
-      ? await API('/api/eat/reviews/' + encodeURIComponent(reviewDraft.editId), { method: 'PUT', json: payload })
+      ? await API('/api/eat/reviews/' + encodeURIComponent(d.editId), { method: 'PUT', json: payload })
       : await API('/api/eat/reviews', { method: 'POST', json: payload });
-    $('#reviewMask').classList.remove('show');
+    if (d !== reviewDraft) return;
+    if (!r.ok) throw Error('服务端未确认保存，请重试');
+    closeReview();
     if (editing) toast('评价已更新');
-    else toast(reviewDraft.parentId
-      ? (r.taskCompleted ? '跟评已发布，任务完成 ✅' : '跟评已发布')
-      : '评价已发布');
+    else toast(d.parentId ? (r.taskCompleted ? '跟评已发布，任务完成 ✅' : '跟评已发布') : '评价已发布');
     await loadReviews();
     if (currentTab === 'mine') loadMine().catch(fail);
-  } catch (e) { fail(e); }
+   } catch (e) {
+    if (d === reviewDraft) {
+      if ((e.status === 404 || e.status === 409) && !editing && !d.parentId) {
+        try {
+          var fresh=await Promise.all([API('/api/eat/stores'),API('/api/eat/dishes')]);
+          if(d!==reviewDraft)return;
+          state.stores=fresh[0].stores||[];state.dishes=fresh[1].dishes||[];
+          d.storeId=null;d.dishId=null;$('#reviewTarget').style.display='none';$('#reviewPick').style.display='block';
+          $('#reviewSub').textContent='原菜品已变更，评语、图片和评分已保留。请选择新菜品再提交。';
+          $('#rvStore').innerHTML='<option value="">重新选择店铺</option>'+state.stores.map(function(s){return '<option value="'+esc(s.id)+'">'+esc(s.name)+'</option>';}).join('');
+          $('#rvDish').innerHTML='<option value="">请先重新选择店铺</option>';
+        } catch(refreshError){ /* Keep the draft if refresh is temporarily unavailable. */ }
+      }
+      if(d===reviewDraft)fail(e);
+    }
+  }
+  finally { d.submitting = false; syncReviewControls(d); }
 }
 $('#rvSubmit').addEventListener('click', submitReview);
-$('#rvCancel').addEventListener('click', function () { $('#reviewMask').classList.remove('show'); });
+$('#rvCancel').addEventListener('click', function () { if (reviewDraft && !reviewDraft.submitting) closeReview(); });
 
 /* ============================ 我的 ============================ */
 async function loadMine() {
@@ -1070,6 +1553,7 @@ async function loadMine() {
     var t = await API('/api/eat/task');
     state.task = t.task || null;
     state.overridden = !!t.overridden;
+    syncTaskMode();
   } catch (e) { if (e.status !== 401) fail(e); }
   renderMineTask();
   await Promise.all([
@@ -1098,7 +1582,9 @@ function renderMineTask() {
 }
 
 async function loadSummary() {
-  var r = await API('/api/eat/summary?period=' + state.period);
+  var period=state.period, seq=++summarySeq;
+  var r = await API('/api/eat/summary?period=' + period);
+  if (seq !== summarySeq || period !== state.period || !state.me) return;
   $('#statCount').textContent = r.count || 0;
   $('#statSpend').textContent = '¥' + money(r.spend);
   $('#statTop').textContent = r.topDish || r.topStore || '—';
@@ -1117,11 +1603,12 @@ $$('.seg-btn').forEach(function (b) {
 function renderMyReviews() {
   var box = $('#mineRecords');
   if (!state.me) { box.innerHTML = ''; return; }
-  var mine = state.reviews.filter(function (r) {
+  var records=[];state.reviews.forEach(function(r){records.push(r);(r.sames||[]).forEach(function(child){records.push(child);});});
+  var mine = records.filter(function (r) {
     if (r.user && String(r.user.id) === String(state.me.id)) return true;
     return (r.guests || []).some(function (g) { return String(g.id) === String(state.me.id); });
   });
-  if (!mine.length) { box.innerHTML = '<div class="empty">还没有评价，快去抽一个任务吧～</div>'; return; }
+  if (!mine.length) { box.innerHTML = '<div class="empty">'+(reviewMore?'这批记录里还没有你的评价，可继续向前查找。':'还没有评价，快去抽一个任务吧～')+'</div>'; return; }
   box.innerHTML = mine.map(function (r) {
     return '<div class="rec-item">' + imgTag(r.dishImage, r.dishName, 'rec-img') +
       '<div class="r-body"><div class="r-top"><div>' +
@@ -1219,6 +1706,8 @@ $('#exportWallBtn').addEventListener('click', function () { exportWall().catch(f
 function openForm(title, sub, fields, onSave, ai) {
   formSave = onSave;
   formData = {};
+  formSession = {uploading:false,saving:false};
+  $('#formSave').disabled=false;$('#formCancel').disabled=false;
   $('#formTitle').textContent = title;
   $('#formSub').textContent = sub || '';
   $('#formSub').style.display = sub ? 'block' : 'none';
@@ -1236,7 +1725,7 @@ function openForm(title, sub, fields, onSave, ai) {
     }
     if (f.type === 'number') {
       return '<div class="field"><label>' + esc(f.label) + '</label>' +
-        '<input type="number" data-k="' + f.key + '" value="' + esc(f.value == null ? '' : f.value) + '" placeholder="' + esc(f.placeholder || '') + '"></div>';
+        '<input type="number" step="any" min="0" data-k="' + f.key + '" value="' + esc(f.value == null ? '' : f.value) + '" placeholder="' + esc(f.placeholder || '') + '"></div>';
     }
     return '<div class="field"><label>' + esc(f.label) + '</label>' +
       '<input type="text" data-k="' + f.key + '" value="' + esc(f.value == null ? '' : f.value) + '" placeholder="' + esc(f.placeholder || '') + '"></div>';
@@ -1335,14 +1824,16 @@ $('#formFields').addEventListener('click', function (e) {
 $('#formFields').addEventListener('change', async function (e) {
   var fk = e.target.getAttribute('data-fk');
   if (fk && e.target.files && e.target.files[0]) {
+    var session=formSession, data=formData, input=e.target;
+    if(!session || session.uploading || session.saving)return;
+    session.uploading=true;input.disabled=true;$('#formSave').disabled=true;
     try {
-      toast('图片上传中…');
-      var url = await uploadImage(e.target.files[0]);
-      formData[fk] = url;
-      var pv = $('[data-pv="' + fk + '"]');
-      if (pv) { pv.src = url; pv.style.display = 'block'; }
-      toast('图片已上传');
-    } catch (err) { fail(err); }
+      toast('图片上传中…');var url=await uploadImage(input.files[0]);
+      if(session!==formSession)return;if(!url)throw Error('未收到图片地址，请重试');
+      data[fk]=url;
+      var pv=$('[data-pv="'+fk+'"]');if(pv){pv.src=url;pv.style.display='block';}toast('图片已上传');
+    }catch(err){if(session===formSession){input.value='';fail(err);}}
+    finally{if(session===formSession){session.uploading=false;input.disabled=false;$('#formSave').disabled=false;}}
     return;
   }
   var k = e.target.getAttribute('data-k');
@@ -1351,15 +1842,16 @@ $('#formFields').addEventListener('change', async function (e) {
 
 $('#formSave').addEventListener('click', async function () {
   $$('#formFields [data-k]').forEach(function (el) { formData[el.getAttribute('data-k')] = el.value; });
-  if (!formSave) return;
-  $('#formSave').disabled = true;
+  var session=formSession;
+  if (!formSave || !session || session.uploading || session.saving) return;
+  session.saving=true;$('#formCancel').disabled=true;$('#formSave').disabled = true;
   try {
     await formSave(formData);
-    $('#formMask').classList.remove('show');
-  } catch (e) { fail(e); }
-  finally { $('#formSave').disabled = false; }
+    if(session===formSession){$('#formMask').classList.remove('show');formSession=null;}
+  } catch (e) { if(session===formSession) fail(e); }
+  finally { if(session===formSession){session.saving=false;$('#formCancel').disabled=false;$('#formSave').disabled=false;} }
 });
-$('#formCancel').addEventListener('click', function () { $('#formMask').classList.remove('show'); });
+$('#formCancel').addEventListener('click', function () { if(formSession && formSession.saving)return;formSession=null;$('#formMask').classList.remove('show'); });
 
 /* ---- 添加店铺 ---- */
 function openAddStore() {
@@ -1375,7 +1867,7 @@ function openAddStore() {
       json: { name: String(fd.name).trim(), location: String(fd.location || '').trim(), image: fd.image || '' }
     });
     toast('✅ 店铺已添加');
-    await loadStores();
+    await loadStores().catch(function(){toast('店铺已保存，列表未刷新，请刷新页面');});
   });
 }
 $('#addStoreBtn').addEventListener('click', openAddStore);
@@ -1390,18 +1882,18 @@ function openDishForm(presetStoreId) {
   openForm('＋ 添加菜品', '给店里加一道菜，它会出现在转盘上', [
     { key: 'storeId', label: '所属店铺', type: 'select', value: sid, options: state.stores.map(function (s) { return { value: s.id, label: s.name }; }) },
     { key: 'name', label: '菜品名称', type: 'text', placeholder: '比如：鲜肉小笼' },
-    { key: 'price', label: '价格（元）', type: 'number', placeholder: '比如：18' },
+    { key: 'price', label: '价格（元，免费填 0）', type: 'number', placeholder: '比如：18' },
     { key: 'image', label: '图片（可选，可留空）', type: 'file' }
   ], async function (fd) {
     if (!String(fd.name || '').trim()) throw new Error('请填写菜品名称');
-    if (!(Number(fd.price) > 0)) throw new Error('请填写正确的价格');
+    if (!String(fd.price == null ? '' : fd.price).trim() || !Number.isFinite(Number(fd.price)) || Number(fd.price) < 0) throw new Error('价格须为非负数，免费请填 0');
     await API('/api/eat/dishes', {
       method: 'POST',
       json: { storeId: Number(fd.storeId), name: String(fd.name).trim(), price: Number(fd.price), image: fd.image || '' }
     });
     toast('✅ 菜品已添加');
-    await loadDishes();
-    if (currentStore && String(currentStore.id) === String(fd.storeId)) await openStore(currentStore.id);
+    await loadDishes().catch(function(){toast('菜品已保存，列表未刷新，请刷新页面');});
+    if ($('#page-store').classList.contains('active') && currentStore && String(currentStore.id) === String(fd.storeId)) await refreshStore();
   });
 }
 $('#addDishBtn').addEventListener('click', function () { openDishForm(null); });
@@ -1452,10 +1944,11 @@ function editDish(id) {
   if (!d) return;
   openForm('编辑菜品', '修改菜品信息', [
     { key: 'name', label: '菜品名称', type: 'text', value: d.name },
-    { key: 'price', label: '价格（元）', type: 'number', value: d.price },
+    { key: 'price', label: '价格（元，免费填 0）', type: 'number', value: d.price },
     { key: 'image', label: '更换图片（可选，留空不变）', type: 'file' }
   ], async function (fd) {
     if (!String(fd.name || '').trim()) throw new Error('请填写菜品名称');
+    if (!String(fd.price == null ? '' : fd.price).trim() || !Number.isFinite(Number(fd.price)) || Number(fd.price) < 0) throw new Error('价格须为非负数，免费请填 0');
     var payload = { name: String(fd.name).trim(), price: Number(fd.price) };
     if (fd.image) payload.image = fd.image;
     await API('/api/eat/dishes/' + d.id, { method: 'PUT', json: payload });

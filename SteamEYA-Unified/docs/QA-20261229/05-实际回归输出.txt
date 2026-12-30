@@ -1,0 +1,254 @@
+基线: c7977d3284b6722f027db0d261d014871ea4ab014157218002d0f09178c326bb
+上传即发布修正基线：QA2 0787fd51c3888a1dd9c7c1abe602b245719ea7073f6cd6401da4c227ac5a2019
+Go 1.26.0 / Chromium 151.0.7922.34 / Node 24.24.0
+原包全套回归复跑 exit=0; 修正版最终全套回归 exit=0; Go race exit=0
+
+Go 命名测试 49/49（0失败、0跳过）
+TestAIEstimateTextTokens
+TestAIParseModelsResponse
+TestAICompressThreshold
+TestAICompressRowsWithFakeSummarizer
+TestAIPrivateContextAutoCompress
+TestAIStreamCallOptsAndUsage
+TestAIPrivateClearContext
+TestAISaveConfigModelMeta
+TestAIPrivateRoutes
+TestAIPrivateWSReplyUsesUserModel
+TestWalletAmountIsAnExactPositiveInteger
+TestWalletTransferRecipientAndRollback
+TestWalletConcurrentLastItem
+TestWalletTwoTransfersShareOneBalance
+TestWalletFreeAndFailedCheckout
+TestConfigAIIdentityBackfillDoesNotAdoptHumanOrDuplicate
+TestPanelFragmentsDefaultThreshold
+TestQuizRankedRepliesWithIndependentAI
+TestQuizAdminMultipleReadOnly
+TestQuizCrossCourseScopeAndOrder
+TestQAResolveBareStemNoPartialImport
+TestQACriticalDifferences
+TestQuizParseTextQuestion
+TestQuizLooksLikeQuestion
+TestQuizReplyNonQuestionFallsBack
+TestQuizActionShortenAndRegenerate
+TestQuizCleanFromParsed
+TestQuizStemOnlyMatchesChoice
+TestQuizFindBankAnswerPendingAndConflict
+TestQuizPrivateWSFlow
+TestQuizImageOCRFlow
+TestQuizSettingsToggle
+TestQuizAdminTestMatchAndLogs
+TestQuizImageFragmentStreamsRankedAndCapped
+TestAdminInviteCapRejectsAccidentalUnlimited
+TestAdminInstallerStageDoesNotPublish
+TestAdminInstallerUploadPublishesImmediately
+TestConversationHistory
+TestParallelChatRetry
+TestChatEchoAndAck
+TestEatPreviewConfirmAndRejoin
+TestEatReviewMenuConsistency
+TestSyncKeepsOfflineRecipientsAndPendingReceipts
+TestCustomWheelWeightsValidationMigrationAndSharing
+TestSharedWheelsVisibilityRevisionAndSeed
+TestSharedWheelMigrationPreservesLegacyRows
+TestStaticResourceAccessAndSafeContent
+TestTipDatabaseFailureIsNotSuccess
+TestWebChatSearchAndReconnect
+
+======= 修正版最终完整回归：实际 PASS、统计与 Go 结果 =======
+ok  	steameya	2.204s
+PASS: new batch shows after prior batch was cleared by first-visible message and acknowledged
+PASS weighted exact boundaries, cumulative geometry, legacy equal, zero/single, validation, and deterministic 100k distribution [ 12540, 0, 37526, 49934 ]
+PASS: eat.js real handlers with synthetic DOM/network: preview/reroll/cancel, explicit scopes and double-click protection, rejoin, pending upload, stale draft isolation, upload failure, retained input, submit retry.
+PASS: date/media search, 52-result pagination/snapshot, stale search, around, stale room, original attachment recipient/ack, idempotent retry, scroll/read cursor, reconnect, AI stream/model/draft, 320/360/390px toolbar
+PASS pending save list cannot render into users on navigation
+PASS ban names target, safe default, same-user request locked
+PASS route cancellation keeps user editor and original URL
+PASS latest query wins, mobile cards fit 320 px, named deletion cancels without mutation
+PASS ordinary settings protect drafts and release guard after save
+PASS expired login vs permission denied vs network and retry
+PASS: 390px Chromium UI — store cancel/confirm, wheel preview/reroll, personal/shared scope, rejoin, pending upload, cross-draft isolation, upload failure, submission retry.
+PASS four fixes; food/drink isolation, categories, reroll, persistence, empty list, late HTTP, mobile and account separation
+PASS gateway login, real WebSocket send/ACK and persisted history
+PASS admin overview
+PASS admin users
+PASS admin cloud
+PASS admin saves
+PASS admin steam
+PASS admin wallpapers
+PASS admin update
+PASS admin qa
+PASS admin tips
+PASS admin points
+PASS admin level
+PASS admin gacha
+PASS admin ai
+PASS admin ai-image
+PASS real food store, dish, candidate, personal task, independent drink and review write/read
+PASS logout confirmed on server, member registration, sign-in, wallet/orders, levels and non-admin gate
+PASS 75 distinct API paths observed; external browser requests blocked: []
+PASS hidden date retains active indicator, one-click reset keeps keyword, media toggle restores keyword
+PASS logout failure retains session and clearly offers retry; success actually expires session
+PASS course editor scroll/focus, unsaved route protection for course and prompt; saving releases guard
+PASS failed Tips weight/switch revert visibly; successful retry persists
+PASS two other open ordinary accounts observe edited shared drink preset
+PASS both ordinary members edit, stale draft conflict preserved/reloaded/retried
+PASS shared food exclusions do not delete dishes; manual draw writes no task; linked dish confirmation remains personal
+PASS private/default, selected by actual username, read-only recipient, public, revocation in open clients and old animation canceled
+PASS 320px mobile editor, failed save keeps input, confirmed owner delete
+PASS per-option decimals, normalized ratios, zero/all-zero and bounds, equal, reorder/rename, owner persistence and selected viewer sync on 320px
+PASS actual painted arcs 12.5/37.5/50; zero skipped; deterministic boundary draws and full-motion pointer consistent
+PASS weight-only update cancels old animation, single positive full circle, tiny slice skips text and stops correctly
+PASS selected share withdrawal removes weighted options/results and owner can still edit
+PASS three normal registrations & independent WS connections [2, 3, 4]
+PASS A group message → both B and C 
+PASS bidirectional PM & group observer isolation 
+PASS FIX: PM/group drafts restore independently, sent draft removed; C never sees draft 
+PASS FIX: member O'Neil opens correct conversation and receives PM 
+PASS FIX: offline upload resumes once, only to original PM 
+PASS PM search, date & media filters, retained keyword, jump back to hit 
+OBSERVE covered chat unread before/local/server 0 1 1
+PASS FIX: covered chat remains unread on UI and server 
+PASS closing modal acknowledges truly visible last message without manual scroll 
+PASS group file roundtrip and file-name search 
+PASS image upload, group media filter, viewer opener/closer 
+PASS sender recall delivered to observer and re-edit restores original text 
+PASS rapid PM → group switch ignores delayed previous history 
+PASS missed group message caught up after reconnect exactly once 
+PASS FIX: configuring real AI settings provisions the missing non-human identity for clean install 
+PASS real Go → local SSE AI → WS, private final reply persisted; quiz toggle persists 
+PASS quiz text miss → mock answer saved as pending; stem-only requery → bank answer + independent mock review 
+PASS 320px mobile member drawer and PM navigation {'doc': 320, 'viewport': 320}
+TOTAL 18 real-journey checks; 18 observed browser API paths; unexpected JS errors=0; local model calls 3
+PASS 3 real accounts; owner store edit, readonly controls, 320px; cancel/no write, shared/personal/rejoin
+PASS A: shared 豆腐, B records unrelated 青菜 -> taskCompleted=False, B task=豆腐
+PASS E: unreadable photo -> 已上传 0 张。失败：unreadable.png。可重新选择上传。
+PASS valid photo upload and review save; real publish/edit/like/follow-up roundtrip
+PASS B: edit dish 10.50 to -5 -> stored price=10.5
+PASS current-price cost estimate is displayed with explicit estimate label
+PASS C: removed selected dish while global task active -> C reload task=None
+PASS D: B drafted 豆腐 before A deleted it -> stale submit HTTP 409, persisted=False
+PASS 50+ real reviews across pages, mine older entry and guest-facing feed
+PASS store delete cascades reviews/dishes; 0 uncaught page errors
+PASS 01: 管理员界面创建普通用户、改昵称、拒绝零积分调整、实际发放23积分和7经验
+PASS 02: 单独浏览器会话普通用户不能打开后台，用户管理 API 拒绝
+PASS 03: 取消封禁不写入；确认封禁令另一账号会话失效；解封后重新登录
+PASS 04: 非法 -2 不写入、原限次3保留
+PASS 05: 空/小数/超限界面拦截；服务端拒绝5种无效，主动填0仍支持不限
+PASS 06: 邀请码新增、限次、停用、取消删除、确认删除
+PASS 07: 积分商品上架→双账号实际兑换→后台兑现→下架；可用原ID重新上架
+PASS 08: 实际建两卡池与实物奖；延迟 A→B 快切，B只展示B奖品，不被迟到的A覆盖
+PASS 09: 奖品下架后编辑器原ID恢复上架
+PASS 10: 真实课程新建、编辑聚焦、改名持久化、删除无题课程
+PASS 11: 题库延迟待核验→已核验筛选；只保留已核验结果
+PASS 12: 题库503状态、重试；两道合成题中勾选通过、验证答案B、剔除
+PASS 13: Tips 界面新增实际入库
+PASS 14: 壁纸本地PNG上传、显示、删除
+PASS 15: 更新管理按平台验证文件类型；未接触外部仓库/生产包
+PASS 16: 连续两次上传即发布，零激活动作；会员及公开 latest 立即更新、真实下载字节一致、旧版转历史、公告保存
+PASS 17: 电脑端单独上传即发布，手机端不串；空文件、真实数据库 INSERT 失败均不替换当前版、不残留新文件，保留表单
+PASS 18: 等级后台筛选、初始化只读预览、修改经验并读取结果
+PASS 19: Steam账号本地合成占位记录新增、改名、删除，未登录Steam
+PASS 20: 云管理定时检测保持关闭且保存时间、刷新核验，无外部检测
+PASS 21: 会员真实ZIP上传、后台按名查找、取消删除保留、确认删除
+PASS 22: 后台搜题测试匹配入口无需外部模型可返回解析和本地匹配状态
+PASS 23: 320px、390px 实际打开用户详情并关闭，桌面宽1366px完成上述流程
+RESULT: 23 journey groups; 82 unique method/path; Chromium 151.0.7922.34; no uncaught JS errors; no external services
+PASS 三个独立浏览器会话注册并建立真实 WS {}
+PASS 个人中心保存→刷新→等级排行 {}
+PASS 签到两次仅记账一次，已签显示当日实际所得 {}
+PASS 同昵称转账 {"balances": [30, 0, 0]}
+PASS 小数输入 {"balances": [30, 0, 0]}
+PASS API拒绝非整数、UI保留草稿 {}
+PASS 明确用户名转账→对方查看流水 {}
+PASS 慢响应时重复点击只发一笔 {}
+PASS 兑换取消无订单、确认扣款建单、库存售罄按钮 {"disabled": true}
+PASS 群红包：发出→另一会话领取→第三会话已领完 {}
+PASS 抽卡一次与奖励记录，仅本地虚拟积分 {}
+PASS 模拟一笔订单写入失败：HTTP、余额变化、剩余库存 {"status": 500, "balanceDelta": 0, "stock": 1}
+PASS 本地 GET /api/cloud/games {"keys": ["games", "ok"]}
+PASS 本地 GET /api/cloud/my {"keys": ["games", "ok"]}
+PASS 本地 GET /api/cloud/playing?game=pvz {"keys": ["ok", "playing"]}
+PASS 本地 GET /api/cloud/expiry-push {"keys": ["bound", "boundAt", "configured", "enabled", "nickname", "ok"]}
+PASS 本地 GET /api/save/games {"keys": ["games", "ok"]}
+PASS 本地 GET /api/lan/info {"keys": ["discoveryPort", "enabled", "installId", "lan_mode", "listenPort", "name"]}
+PASS 本地 GET /api/lan/identity {"keys": ["enabled", "ok"]}
+PASS 本地 GET /api/lan/peers {"keys": ["enabled", "ok", "peers"]}
+PASS 本地 GET /api/update/public/latest {"keys": ["available", "edition", "ok", "platform"]}
+PASS 本地 GET /api/update/latest {"keys": ["available", "edition", "ok", "platform"]}
+PASS 本地 GET /api/gacha/info {"keys": ["balance", "enabled", "ok", "pools", "rates"]}
+PASS 本地 GET /api/level/me {"keys": ["curThreshold", "enabled", "exp", "isMax", "level", "maxLevel"]}
+PASS 本地 GET /api/wallpapers {"keys": ["ok", "wallpapers"]}
+PASS 空 Steam 账号池不给假成功 {}
+PASS 单个模拟 Steam 账号由首名使用者领取、重复取回相同分配 {}
+PASS 云游戏在玩上报、另一会员读取、停止后消失 {}
+PASS 个人设置保存重读及账户隔离 {}
+PASS 群文件 API 分片上传、搜索、成员下载、上传者删除 {}
+PASS 云存档 ZIP 上传、列表、公示、已授权下载字节一致、撤回、删除 {}
+PASS 离线私聊：本地旧联系人名提示待处理 {}
+PASS 离线消息：正确联系人网页私聊可见，重复同步只写一条，第三人拉取不见 {}
+PASS 浏览器脚本异常 {"count": 0, "externalBlocked": []}
+TOTAL 34
+PASS fixed: anonymous directory listing 404; no attachment enumeration
+PASS: existing member direct file download bytes exact, Android-style authenticated and legacy known-link GET
+PASS fixed: HTML direct navigation is a download, not executed document; original bytes retained
+PASS real inline image transfer, exact bytes and range 206
+PASS fixed: unpublished chunk and metadata return 404
+PASS fixed: physical group-file URL denied; existing share-key download works
+PASS normal application JS loads, and synthetic local tests never contact external services
+SUMMARY 45 actual API responses; 15 distinct paths; three isolated browser contexts; baseline/fixed=fixed
+PASS fixed: 30 actual authenticated /api/me responses, session last_seen writes=1, last activity remains fresh
+
+======= 竞态检测 =======
+ok  	steameya	22.635s
+
+======= 上传直接发布独立专项和真实旧程序兼容 =======
+PASS 01: 管理员界面创建普通用户、改昵称、拒绝零积分调整、实际发放23积分和7经验
+PASS 02: 单独浏览器会话普通用户不能打开后台，用户管理 API 拒绝
+PASS 03: 取消封禁不写入；确认封禁令另一账号会话失效；解封后重新登录
+PASS 04: 非法 -2 不写入、原限次3保留
+PASS 05: 空/小数/超限界面拦截；服务端拒绝5种无效，主动填0仍支持不限
+PASS 06: 邀请码新增、限次、停用、取消删除、确认删除
+PASS 07: 积分商品上架→双账号实际兑换→后台兑现→下架；可用原ID重新上架
+PASS 08: 实际建两卡池与实物奖；延迟 A→B 快切，B只展示B奖品，不被迟到的A覆盖
+PASS 09: 奖品下架后编辑器原ID恢复上架
+PASS 10: 真实课程新建、编辑聚焦、改名持久化、删除无题课程
+PASS 11: 题库延迟待核验→已核验筛选；只保留已核验结果
+PASS 12: 题库503状态、重试；两道合成题中勾选通过、验证答案B、剔除
+PASS 13: Tips 界面新增实际入库
+PASS 14: 壁纸本地PNG上传、显示、删除
+PASS 15: 更新管理按平台验证文件类型；未接触外部仓库/生产包
+PASS 16: 连续两次上传即发布，零激活动作；会员及公开 latest 立即更新、真实下载字节一致、旧版转历史、公告保存
+PASS 17: 电脑端单独上传即发布，手机端不串；空文件、真实数据库 INSERT 失败均不替换当前版、不残留新文件，保留表单
+PASS 18: 等级后台筛选、初始化只读预览、修改经验并读取结果
+PASS 19: Steam账号本地合成占位记录新增、改名、删除，未登录Steam
+PASS 20: 云管理定时检测保持关闭且保存时间、刷新核验，无外部检测
+PASS 21: 会员真实ZIP上传、后台按名查找、取消删除保留、确认删除
+PASS 22: 后台搜题测试匹配入口无需外部模型可返回解析和本地匹配状态
+PASS 23: 320px、390px 实际打开用户详情并关闭，桌面宽1366px完成上述流程
+RESULT: 23 journey groups; 81 unique method/path; Chromium 151.0.7922.34; no uncaught JS errors; no external services
+PASS 新网页配真实旧 Go 程序：正常上传沿用旧发布接口，无二次激活；客户端 latest 即新版本（旧 Go 不具备本版事务/完整校验，请成套部署）。
+
+======= 以下为上轮基线专项原始证据（本轮完整回归已重复验证） =======
+======= 静态安全基线复现（本机合成数据） =======
+REPRO baseline: anonymous Chromium discovered and read private attachment via public directory index
+PASS: existing member direct file download bytes exact
+REPRO baseline: uploaded HTML runs a harmless JS marker as same-origin document
+PASS real inline image transfer, exact bytes and range 206
+REPRO baseline: anonymous read of unpublished chunk and upload metadata
+REPRO baseline: static path bypasses group file share link/download count
+PASS normal application JS loads, and synthetic local tests never contact external services
+SUMMARY 45 actual API responses; 15 distinct paths; three isolated browser contexts; baseline/fixed=baseline
+
+======= 静态资源Native兼容专项 =======
+PASS fixed: anonymous directory listing 404; no attachment enumeration
+PASS: existing member direct file download bytes exact, Android-style authenticated and legacy known-link GET
+PASS fixed: HTML direct navigation is a download, not executed document; original bytes retained
+PASS real inline image transfer, exact bytes and range 206
+PASS fixed: unpublished chunk and metadata return 404
+PASS fixed: physical group-file URL denied; existing share-key download works
+PASS normal application JS loads, and synthetic local tests never contact external services
+SUMMARY 47 actual API responses; 15 distinct paths; three isolated browser contexts; baseline/fixed=fixed
+
+======= SQLite 活跃时间写入前后 =======
+PASS baseline: 30 actual authenticated /api/me responses, session last_seen writes=30, last activity remains fresh
+PASS fixed: 30 actual authenticated /api/me responses, session last_seen writes=1, last activity remains fresh

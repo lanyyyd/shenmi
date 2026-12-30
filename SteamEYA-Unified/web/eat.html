@@ -4,7 +4,8 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <title>今天吃点啥</title>
-<link rel="stylesheet" href="/css/eat.css?v=10">
+<link rel="stylesheet" href="/css/eat.css?v=20261229weight">
+<link rel="stylesheet" href="/css/eat-invites.css?v=20261230invite">
 </head>
 <body>
 
@@ -56,20 +57,33 @@
   <!-- ---- 转盘 ---- -->
   <section class="page" id="page-wheel">
     <div class="page-title"><span class="dot"></span>全局大转盘</div>
-    <div class="wheel-notice">📢 此转盘为全局共享，所有人抽到同一个结果；点『我要吃别的』可单独重抽。</div>
+    <div class="wheel-modes" role="group" aria-label="转盘类型">
+      <button type="button" data-wheel-mode="food" aria-pressed="true">今天吃点啥</button>
+      <button type="button" data-wheel-mode="drink" aria-pressed="false">今天喝点啥</button>
+    </div>
+    <div class="wheel-library">
+      <label class="wheel-select-label">自定义转盘<select id="customWheelSelect"><option value="">选择可见转盘…</option></select></label>
+      <button type="button" class="btn btn-soft" id="wheelNew">＋ 新建</button>
+    </div>
+    <div class="wheel-library-meta"><span id="wheelSync" role="status">等待加载</span><button type="button" class="btn btn-ghost btn-sm" id="wheelEdit" hidden>编辑转盘</button></div>
+    <div id="drinkFilters" class="drink-filters" role="group" aria-label="饮料分类" hidden></div>
+    <details id="drinkOptions" hidden><summary>查看候选名单</summary><ul id="drinkOptionList"></ul></details>
+    <div id="dailyDrink" class="drink-today" aria-live="polite" hidden></div>
+    <div class="wheel-notice" id="wheelNotice">抽到的是候选菜。确认前可以再抽，不会修改任何人的任务。</div>
     <div class="wheel-wrap">
       <div class="wheel-stage">
         <div class="plate"></div>
-        <canvas id="wheelCanvas"></canvas>
+        <canvas id="wheelCanvas" role="img" aria-label="随机推荐转盘"></canvas><span class="wheel-hub" aria-hidden="true">抽</span>
         <div class="pointer"></div>
       </div>
+      <div id="wheelCount" class="wheel-count"></div>
       <div class="spin-btns">
         <button class="btn btn-primary" id="spinBtn">🎯 抽！</button>
-        <button class="btn btn-ghost" id="againBtn">🍽️ 我要吃别的</button>
+        <button class="btn btn-ghost" id="againBtn" hidden>恢复今天的共享任务</button>
       </div>
-      <div class="empty" id="wheelEmpty" style="display:none;">还没有菜品，先去「我的」页添加吧～</div>
-      <div id="resultArea" style="width:100%;"></div>
-      <div class="tip-note">💡 「我要吃别的」只会重置你自己的转盘，之后抽取只对你生效，不会影响别人看到的结果。</div>
+      <div class="empty" id="wheelEmpty" style="display:none;">暂无候选，可编辑转盘添加。</div>
+      <div id="resultArea" role="status" aria-live="polite" style="width:100%;"></div>
+      <div class="tip-note" id="wheelTip">💡 只有明确选择「全员共享」并确认，才会替换今天的共享任务。个人选择在次日自动重置。</div>
     </div>
   </section>
 
@@ -80,6 +94,7 @@
       <button class="btn btn-ghost btn-sm" id="newReviewBtn">✍️ 发评价</button>
     </div>
     <div id="reviewFeed"></div>
+    <button class="btn btn-soft" type="button" id="reviewMore" hidden>加载更早的评价</button>
   </section>
 
   <!-- ---- 我的 ---- -->
@@ -93,7 +108,7 @@
     </div>
     <div class="stat-row">
       <div class="stat"><div class="num" id="statCount">0</div><div class="lbl"><span id="statPeriod">本月</span>吃了（次）</div></div>
-      <div class="stat"><div class="num" id="statSpend">¥0</div><div class="lbl">花掉的银子</div></div>
+      <div class="stat"><div class="num" id="statSpend">¥0</div><div class="lbl">预计餐费（按当前菜价）</div></div>
       <div class="stat"><div class="num" id="statTop">—</div><div class="lbl" id="statTopLbl">最常吃的菜</div></div>
     </div>
 
@@ -107,6 +122,7 @@
 
     <div class="page-title" style="margin-top:16px;"><span class="dot"></span>我的评价</div>
     <div id="mineRecords"></div>
+    <button class="btn btn-soft" type="button" id="mineMore" hidden>继续查找更早的记录</button>
 
     <div class="wall-head">
       <div class="page-title"><span class="dot"></span>图片墙</div>
@@ -192,6 +208,7 @@
     <div class="field">
       <label>上传图片（可多选，最多 9 张，可不填）</label>
       <input type="file" id="rvFile" accept="image/*" multiple>
+      <div id="rvUploadStatus" role="status" aria-live="polite"></div>
       <div class="review-imgs edit" id="rvPreview"></div>
     </div>
     <div class="btn-row">
@@ -214,6 +231,36 @@
   </div>
 </div>
 
+<!-- ================= 共享转盘编辑 ================= -->
+<div class="mask" id="wheelEditMask">
+  <div class="modal wheel-editor" role="dialog" aria-modal="true" aria-labelledby="wheelEditTitle">
+    <h2 id="wheelEditTitle">编辑转盘</h2>
+    <div class="sub" id="wheelEditHint"></div>
+    <div id="wheelCustomFields">
+      <div class="field"><label for="wheelName">转盘名称</label><input id="wheelName" maxlength="40"></div>
+      <div class="field"><label for="wheelVisibility">可见范围</label><select id="wheelVisibility"><option value="private">私密 · 仅自己</option><option value="public">公开 · 所有登录成员</option><option value="selected">指定成员 · 选择用户名</option></select></div>
+      <div class="field" id="wheelViewerFields" hidden><label for="wheelMemberSearch">按用户名或昵称搜索</label><input id="wheelMemberSearch" placeholder="搜索成员"><div id="wheelViewerCount"></div><div id="wheelMembers" class="wheel-check-list"></div></div>
+    </div>
+    <div id="wheelFoodFields" hidden>
+      <label class="wheel-inline-check"><input type="checkbox" id="wheelAutoDishes"> 自动纳入真实店铺菜品（含以后新增）</label>
+      <div class="field" id="wheelDishFields"><label for="wheelDishSearch">勾选纳入的店铺菜品（不改变原店铺或评价）</label><input id="wheelDishSearch" placeholder="搜索菜或店铺"><div id="wheelDishCount"></div><div id="wheelDishList" class="wheel-check-list"></div></div>
+    </div>
+    <div class="field"><label for="wheelItemsEdit" id="wheelItemsLabel">候选内容</label><textarea id="wheelItemsEdit" rows="7" placeholder="每行一个候选"></textarea><span class="wheel-edit-tip" id="wheelItemsTip"></span></div>
+    <div id="wheelWeightFields" class="wheel-weight-fields" hidden>
+      <div class="wheel-weight-head"><strong>每项占比设置</strong><button type="button" class="btn btn-soft btn-sm" id="wheelEqualWeights">一键平均分配</button></div>
+      <p class="wheel-edit-tip">输入各项权重（可直接填百分数，合计 100 时即为实际 %）。不必凑够 100，系统会自动换算。允许 0–10000、最多两位小数；0 表示不参与抽取。</p>
+      <div class="wheel-weight-cols" aria-hidden="true"><span>候选</span><span>权重</span><span>实际占比</span></div>
+      <div id="wheelWeightRows" class="wheel-weight-rows"></div>
+      <p id="wheelWeightTotal" class="wheel-weight-total" role="status" aria-live="polite"></p>
+      <p class="wheel-edit-tip">新增候选默认权重 1；平均分配会让全部候选重新等概率（包括原来为 0 的项）。</p>
+    </div>
+    <div class="wheel-edit-error" id="wheelEditStatus" role="status"></div>
+    <button type="button" class="btn btn-soft btn-sm" id="wheelReloadDraft" hidden>加载服务器最新版</button>
+    <div class="btn-row"><button class="btn btn-primary" id="wheelSave">保存并同步</button><button class="btn btn-soft" id="wheelCancel">取消</button></div>
+    <button type="button" class="btn btn-ghost" id="wheelDelete" hidden>删除此自定义转盘</button>
+  </div>
+</div>
+
 <!-- ================= 图片查看器 ================= -->
 <div class="viewer-mask" id="viewerMask">
   <img id="viewerImg" alt="">
@@ -221,6 +268,19 @@
 
 <div class="toast" id="toast"></div>
 
-<script src="/js/eat.js?v=10"></script>
+<dialog class="invite-dialog" id="eatShareDialog" aria-labelledby="eatShareTitle">
+  <div class="invite-dialog-in">
+    <header class="invite-top"><h2 id="eatShareTitle" tabindex="-1">分享同行邀请</h2><button type="button" id="eatShareClose" class="invite-close">关闭</button></header>
+    <div class="invite-choice" id="eatShareName"></div>
+    <p class="invite-hint">只分享这次的结果。点选会话即发送，不会创建或替换用餐任务。</p>
+    <label id="eatShareType" hidden>邀请类型 <select id="eatShareKind"><option value="food">一起吃</option><option value="drink">一起喝</option></select></label>
+    <button type="button" class="invite-dest invite-group" id="eatShareGroup">发到群聊大厅</button>
+    <label class="invite-field" for="eatShareQuery">私发给好友（站内成员）</label><input type="search" id="eatShareQuery" placeholder="搜索用户名或昵称" autocomplete="off">
+    <div id="eatSharePeers" class="invite-peers" aria-label="可选择的成员"></div>
+    <p class="invite-status" id="eatShareFeedback" role="status" aria-live="polite"></p>
+  </div>
+</dialog>
+<script src="/js/eat-invite-share.js?v=20261230invite"></script>
+<script src="/js/eat.js?v=20261230invite"></script>
 </body>
 </html>

@@ -358,3 +358,58 @@ nav .tab.active .ic{filter:none;}
   font-size:13px;line-height:1.6;resize:vertical;font-family:inherit;}
 .ai-img-row{display:flex;align-items:center;gap:10px;margin-top:8px;}
 .ai-img-status{font-size:12px;color:var(--ink-soft);line-height:1.5;}
+
+/* Keep scope and pending state visible before a shared task or review is committed. */
+#againBtn[hidden]{display:none}
+.eat-scope{display:block;margin:12px 0;text-align:left;font-weight:600}
+.eat-scope select{display:block;margin-top:6px;width:100%;min-height:42px;border:1px solid #d5d8dd;border-radius:8px;background:#fff;color:#32291d;padding:6px}
+#rvUploadStatus{font-size:.9em;color:#80500a}
+
+/* Two independent wheels share the same stage. Keep the center cap still. */
+.wheel-modes{display:flex;gap:4px;padding:4px;background:#f5f1e9;border-radius:16px;margin:8px 0 12px}
+.wheel-modes button,.drink-filters button{border:0;background:transparent;color:#5f5147;cursor:pointer;font:inherit;font-size:14px;font-weight:700}
+.wheel-modes button{flex:1;padding:10px 4px;border-radius:12px}
+.wheel-modes button[aria-pressed="true"]{background:#fff;color:#944b00;box-shadow:0 2px 6px #71451420}
+#page-wheel[data-mode="drink"] .wheel-modes button[aria-pressed="true"]{color:#08635d}
+.drink-filters{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px}.drink-filters button{min-height:34px;padding:4px 11px;background:#edf4f3;border-radius:99px;color:#386560;font-size:13px}
+.drink-filters button[aria-pressed="true"]{background:#176d66;color:white}
+.drink-today{margin:8px 0;padding:10px 12px;background:#e7f5ef;border-radius:10px;color:#245849}
+.wheel-count{margin-top:12px;color:var(--ink-soft);font-size:13px}
+.wheel-hub{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);z-index:2;width:24%;height:24%;display:grid;place-items:center;border:4px solid #ff8a00;background:white;color:#a95700;border-radius:50%;font-weight:900;font-size:18px;pointer-events:none}
+#page-wheel[data-mode="drink"] .wheel-hub{color:#176d66;border-color:#289c91}
+#page-wheel[data-mode="drink"] .pointer{border-right-color:#237e74}
+#page-wheel [hidden]{display:none!important}
+@media(prefers-reduced-motion:reduce){#page-wheel .result-card{animation:none}}
+#drinkOptions{margin:8px 0 12px;color:#36615c;font-size:13px}#drinkOptions summary{cursor:pointer;padding:4px 0}#drinkOptionList{display:flex;flex-wrap:wrap;gap:6px;list-style:none;margin:8px 0;padding:0}#drinkOptionList li{padding:3px 8px;background:#edf4f3;border-radius:8px}
+#reviewMore,#mineMore{width:100%;margin:10px 0}#reviewMore[hidden],#mineMore[hidden]{display:none}
+
+/* Shared wheel library / editor. All controls wrap on narrow phones. */
+.wheel-library{display:flex;gap:8px;align-items:flex-end;margin:6px 0}.wheel-select-label{display:flex;flex-direction:column;gap:4px;min-width:0;flex:1;font-size:13px;color:var(--ink-soft)}
+.wheel-select-label select{width:100%;min-height:44px;padding:7px 10px;border:1px solid var(--line);background:#fff;border-radius:12px;font:inherit;color:var(--ink)}
+.wheel-library .btn{flex:0 0 auto;width:auto;padding-left:11px;padding-right:11px;min-height:44px}
+.wheel-library-meta{display:flex;gap:6px;align-items:center;justify-content:space-between;margin:6px 0 14px;font-size:12px;color:var(--ink-soft)}
+.wheel-library-meta .btn{width:auto;flex-shrink:0}.wheel-editor{max-height:min(88vh,880px);overflow:auto}.wheel-editor [hidden]{display:none!important}
+.wheel-inline-check,.wheel-check-list label{display:flex;gap:8px;align-items:center;line-height:1.5;min-height:38px;font-size:13px;color:var(--ink);overflow-wrap:anywhere}
+.wheel-inline-check input,.wheel-check-list input{width:19px;height:19px;flex:0 0 19px;margin:0}
+.wheel-check-list{max-height:190px;overflow:auto;border:1px solid var(--line);border-radius:10px;padding:5px 10px;margin:8px 0}
+.wheel-edit-tip{font-size:12px;color:var(--ink-soft);line-height:1.5}
+.wheel-edit-error{font-size:13px;color:#9f2929;min-height:1.2em;margin:8px 0;overflow-wrap:anywhere}
+#wheelDelete{width:100%;margin-top:10px;color:#a12b2b}
+
+/* Weighted custom options: numeric input, normalized percentage and total stay visible. */
+.wheel-weight-fields{margin:10px 0;padding:10px;border:1px solid var(--line);border-radius:13px;background:#fcfcfa}
+.wheel-weight-head{display:flex;flex-wrap:wrap;gap:6px;align-items:center;justify-content:space-between;margin-bottom:6px}
+.wheel-weight-head strong{font-size:14px;color:var(--ink)}
+.wheel-weight-head button{width:auto;min-height:36px}
+.wheel-weight-cols,.wheel-weight-row{display:grid;grid-template-columns:minmax(0,1fr) 82px 64px;gap:6px;align-items:center}
+.wheel-weight-cols{font-size:11px;font-weight:700;color:var(--ink-soft);margin-top:10px;padding-bottom:4px}
+.wheel-weight-rows{max-height:240px;overflow:auto;overscroll-behavior:contain}
+.wheel-weight-row{font-size:13px;padding:5px 0;border-top:1px solid var(--line)}
+.wheel-weight-row .weight-name{overflow-wrap:anywhere;min-width:0}
+.wheel-weight-row input{width:100%;min-width:0;border:1px solid var(--line);border-radius:8px;background:#fff;padding:6px;font:inherit;min-height:38px;text-align:center}
+.wheel-weight-row output{text-align:right;font-variant-numeric:tabular-nums;color:#176d66;font-weight:700;white-space:nowrap}
+.wheel-weight-row.zero output{color:var(--ink-soft)}
+.wheel-weight-row input[aria-invalid="true"]{border-color:#b63b3b}
+.wheel-weight-total{font-size:13px;font-weight:700;margin:8px 0;color:#176d66;line-height:1.5}
+.wheel-weight-total.invalid{color:#9f2929}
+@media(max-width:360px){.wheel-weight-cols,.wheel-weight-row{grid-template-columns:minmax(0,1fr) 74px 56px}.wheel-weight-fields{padding:8px}}

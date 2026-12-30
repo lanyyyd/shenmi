@@ -35,7 +35,7 @@ var (
 )
 
 // aiMaybeReply 在消息落库后调用：私聊发给小火人、群里 @ 小火人时异步回复。
-func aiMaybeReply(a *App, userID int64, toID *int64, room, mentions string) {
+func aiMaybeReply(a *App, userID int64, toID *int64, room, mentions string, trigger map[string]any) {
 	if !aiBool(aiGetConfig()["enabled"]) {
 		return
 	}
@@ -45,12 +45,12 @@ func aiMaybeReply(a *App, userID int64, toID *int64, room, mentions string) {
 	}
 	if toID != nil {
 		if *toID == aid {
-			go aiStreamReply(a, userID, aid, true)
+			go aiStreamReply(a, userID, aid, true, trigger)
 		}
 		return
 	}
 	if room == "group" && strings.Contains(mentions, fmt.Sprintf(",%d,", aid)) {
-		go aiStreamReply(a, userID, aid, false)
+		go aiStreamReply(a, userID, aid, false, nil)
 	}
 }
 
@@ -78,7 +78,7 @@ func aiDailyCount(room string, fromID int64) int64 {
 }
 
 // aiStreamReply 生成并推送一条流式回复，结束后落库。
-func aiStreamReply(a *App, userID, aid int64, isPrivate bool) {
+func aiStreamReply(a *App, userID, aid int64, isPrivate bool, trigger map[string]any) {
 	cfg := aiGetConfig()
 	if !aiBool(cfg["enabled"]) {
 		return
@@ -96,13 +96,7 @@ func aiStreamReply(a *App, userID, aid int64, isPrivate bool) {
 		return
 	}
 
-	persona := asStr(cfg["persona_group"])
-	if isPrivate {
-		persona = asStr(cfg["persona_private"])
-	}
-	msgs := []any{map[string]any{"role": "system", "content": persona}}
-	msgs = append(msgs, aiBuildMessages(a, room, !isPrivate, int(asInt(cfg["max_context"])))...)
-
+	sid := randomHex(16)
 	aiName, aiAvatar := aiDisplayName(), ""
 	if u := aiUser(); u != nil {
 		aiAvatar = asStr(u["avatar"])
@@ -110,7 +104,27 @@ func aiStreamReply(a *App, userID, aid int64, isPrivate bool) {
 			aiName = asStr(u["nickname"])
 		}
 	}
-	sid := randomHex(16)
+	// 刷题模式：私聊 + 用户开启 + 管理员总开关 + 触发消息是文字/图片
+	if isPrivate && aiBool(cfg["quiz_enabled"]) && aiUserQuizMode(userID) && trigger != nil {
+		if quizReply(a, cfg, userID, aid, trigger, sid, room, aiName, aiAvatar) {
+			return
+		}
+	}
+
+	persona := asStr(cfg["persona_group"])
+	opts := aiCallOpts{Model: aiCfgStr(cfg, "model"), ReasoningEffort: aiCfgStr(cfg, "reasoning_effort")}
+	var msgs []any
+	if isPrivate {
+		persona = asStr(cfg["persona_private"])
+		opts.Model, opts.ReasoningEffort = aiUserEffectiveModel(cfg, userID)
+		opts.MaxTokens = aiEffectiveMaxTokens(cfg, opts.Model)
+		msgs = aiPrivateMessages(a, cfg, userID, aid, persona, opts.Model, sid, room)
+	} else {
+		opts.MaxTokens = aiEffectiveMaxTokens(cfg, opts.Model)
+		msgs = []any{map[string]any{"role": "system", "content": persona}}
+		msgs = append(msgs, aiBuildMessages(a, room, true, int(asInt(cfg["max_context"])))...)
+	}
+
 	var toVal any
 	if isPrivate {
 		toVal = userID
@@ -141,9 +155,13 @@ func aiStreamReply(a *App, userID, aid int64, isPrivate bool) {
 			}
 		}
 	}
-	aiStreamCall(a, msgs, emit)
+	usagePrompt := aiStreamCall(a, msgs, opts, emit)
 	if buf.Len() > 0 {
 		aiSendFrame(a, target, map[string]any{"type": "ai_stream", "phase": "delta", "streamId": sid, "text": buf.String()})
+	}
+	if isPrivate && usagePrompt > 0 {
+		execUpdate("UPDATE ai_context_state SET last_prompt_tokens = ?, updated_at = ? WHERE user_id = ? AND ai_id = ?",
+			usagePrompt, nowMs(), userID, aid)
 	}
 
 	final := strings.TrimSpace(full.String())
@@ -246,7 +264,9 @@ func aiActiveSpeakOnce(a *App) {
 		map[string]any{"role": "system", "content": "现在群里安静下来了，主动抛一个轻松的话题或问一句，简短（不超过 2 句），别 @ 所有人。"},
 	}
 	msgs = append(msgs, aiBuildMessages(a, "group", true, int(asInt(cfg["max_context"])))...)
-	text := aiCollect(a, msgs)
+	opts := aiCallOpts{Model: aiCfgStr(cfg, "model"), ReasoningEffort: aiCfgStr(cfg, "reasoning_effort")}
+	opts.MaxTokens = aiEffectiveMaxTokens(cfg, opts.Model)
+	text := aiCollect(a, msgs, opts)
 	if strings.TrimSpace(text) == "" {
 		return
 	}
@@ -257,9 +277,9 @@ func aiActiveSpeakOnce(a *App) {
 	chatBroadcastChat(a, rep)
 }
 
-func aiCollect(a *App, msgs []any) string {
+func aiCollect(a *App, msgs []any, opts aiCallOpts) string {
 	var b strings.Builder
-	aiStreamCall(a, msgs, func(kind, text string) {
+	aiStreamCall(a, msgs, opts, func(kind, text string) {
 		if kind == "delta" {
 			b.WriteString(text)
 		}
@@ -305,7 +325,7 @@ func aiRecentRows(room string, limit int) []map[string]any {
 	}
 	rows := queryMaps(`SELECT m.*, COALESCE(NULLIF(w.nickname,''), w.username, '') AS from_name
 		FROM messages m LEFT JOIN users w ON w.id = m.from_id
-		WHERE m.room = ? AND m.recalled = 0 ORDER BY m.id DESC LIMIT ?`, room, limit)
+		WHERE m.room = ? AND m.recalled = 0 AND m.type <> 'eat_invite' ORDER BY m.id DESC LIMIT ?`, room, limit)
 	for i, j := 0, len(rows)-1; i < j; i, j = i+1, j-1 {
 		rows[i], rows[j] = rows[j], rows[i]
 	}
@@ -336,6 +356,11 @@ func aiImageDataURL(a *App, filePath string) string {
 func aiBuildMessages(a *App, room string, isGroup bool, limit int) []any {
 	rows := aiRecentRows(room, limit)
 	aid := aiUserID()
+	return aiRowsToMessages(a, rows, isGroup, aid)
+}
+
+// aiRowsToMessages 把消息行转换为模型消息（复刻媒体筛选与群聊发言人前缀）。
+func aiRowsToMessages(a *App, rows []map[string]any, isGroup bool, aid int64) []any {
 	mediaFrom := len(rows) - aiMediaContextMessages
 	if mediaFrom < 0 {
 		mediaFrom = 0
@@ -409,26 +434,41 @@ func aiChoices(obj map[string]any) []map[string]any {
 	return out
 }
 
-func aiStreamCall(a *App, msgs []any, emit func(kind, text string)) {
+type aiCallOpts struct {
+	Model           string
+	ReasoningEffort string
+	MaxTokens       int64
+}
+
+// aiStreamCall 调模型流式接口；opts 指定模型 / 推理强度 / 最大输出，返回供应商 usage 里的 prompt_tokens（没有则 0）。
+func aiStreamCall(a *App, msgs []any, opts aiCallOpts, emit func(kind, text string)) int64 {
 	cfg := aiGetConfig()
 	key := strings.TrimSpace(aiCfgStr(cfg, "api_key"))
 	if key == "" {
 		emit("error", "（小火人还没配置 API Key，请管理员在后台「AI 设置」里填写～）")
-		return
+		return 0
 	}
 	base := strings.TrimRight(strings.TrimSpace(aiCfgStr(cfg, "base_url")), "/")
 	if base == "" {
 		emit("error", "（小火人没配置接口地址）")
-		return
+		return 0
+	}
+	model := strings.TrimSpace(opts.Model)
+	if model == "" {
+		model = aiCfgStr(cfg, "model")
+	}
+	maxTok := opts.MaxTokens
+	if maxTok <= 0 {
+		maxTok = aiEffectiveMaxTokens(cfg, model)
 	}
 	body := map[string]any{
-		"model":      aiCfgStr(cfg, "model"),
+		"model":      model,
 		"messages":   msgs,
 		"stream":     true,
-		"max_tokens": asInt(cfg["max_tokens"]),
+		"max_tokens": maxTok,
 	}
-	if body["max_tokens"] == 0 {
-		body["max_tokens"] = 700
+	if eff := strings.TrimSpace(opts.ReasoningEffort); eff != "" {
+		body["reasoning_effort"] = eff
 	}
 	if t := aiFloatOr(cfg["temperature"], 0); t > 0 {
 		body["temperature"] = t
@@ -438,34 +478,44 @@ func aiStreamCall(a *App, msgs []any, emit func(kind, text string)) {
 	req, err := http.NewRequest("POST", base+"/chat/completions", bytes.NewReader(raw))
 	if err != nil {
 		emit("error", "（小火人开小差了："+err.Error()+"）")
-		return
+		return 0
 	}
 	req.Header.Set("Authorization", "Bearer "+key)
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := (&http.Client{Timeout: 5 * time.Minute}).Do(req)
+	resp, err := (&http.Client{Timeout: 10 * time.Minute}).Do(req)
 	if err != nil {
 		emit("error", "（小火人开小差了："+err.Error()+"）")
-		return
+		return 0
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 300))
 		log.Printf("AI 流式调用失败 HTTP %d: %s", resp.StatusCode, string(b))
 		emit("error", fmt.Sprintf("（小火人调用失败：HTTP %d）", resp.StatusCode))
-		return
+		return 0
+	}
+
+	var promptTokens int64
+	readUsage := func(obj map[string]any) {
+		if u, ok := obj["usage"].(map[string]any); ok {
+			if n := asInt(u["prompt_tokens"]); n > 0 {
+				promptTokens = n
+			}
+		}
 	}
 
 	ctype := strings.ToLower(resp.Header.Get("Content-Type"))
 	if strings.Contains(ctype, "json") && !strings.Contains(ctype, "event-stream") {
 		var data map[string]any
 		_ = json.NewDecoder(resp.Body).Decode(&data)
+		readUsage(data)
 		if choices := aiChoices(data); len(choices) > 0 {
 			msg, _ := choices[0]["message"].(map[string]any)
 			if text := asStr(msg["content"]); text != "" {
 				emit("delta", text)
 			}
 		}
-		return
+		return promptTokens
 	}
 
 	sc := bufio.NewScanner(resp.Body)
@@ -486,6 +536,7 @@ func aiStreamCall(a *App, msgs []any, emit func(kind, text string)) {
 		if json.Unmarshal([]byte(data), &obj) != nil {
 			continue
 		}
+		readUsage(obj)
 		for _, ch := range aiChoices(obj) {
 			piece := ""
 			if delta, ok := ch["delta"].(map[string]any); ok {
@@ -502,4 +553,5 @@ func aiStreamCall(a *App, msgs []any, emit func(kind, text string)) {
 	if err := sc.Err(); err != nil {
 		emit("error", "（小火人开小差了："+err.Error()+"）")
 	}
+	return promptTokens
 }

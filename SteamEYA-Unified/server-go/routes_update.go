@@ -87,7 +87,7 @@ func updateReleasesDir(a *App) string {
 	return dir
 }
 
-func updatePruneVersions(a *App, platform, edition string) int {
+func updatePruneVersions(a *App, platform, edition string, newlyStaged ...int64) int {
 	keep := int64(5)
 	if raw := strings.TrimSpace(getSetting("release_keep")); raw != "" {
 		if n, err := strconv.ParseInt(raw, 10, 64); err == nil {
@@ -114,6 +114,12 @@ func updatePruneVersions(a *App, platform, edition string) int {
 		return 0
 	}
 	keepIDs := map[int64]bool{}
+	// Staging may temporarily require live + candidate even when retention is one.
+	for _, id := range newlyStaged {
+		if id > 0 {
+			keepIDs[id] = true
+		}
+	}
 	for _, row := range rows {
 		if asBool(row["active"]) {
 			keepIDs[asInt(row["id"])] = true
@@ -132,9 +138,10 @@ func updatePruneVersions(a *App, platform, edition string) int {
 		if keepIDs[id] {
 			continue
 		}
-		_ = os.Remove(filepath.Join(dir, filepath.Base(asStr(row["file_path"]))))
-		execUpdate("DELETE FROM app_releases WHERE id = ?", id)
-		removed++
+		if execUpdate("DELETE FROM app_releases WHERE id = ? AND active = 0", id) > 0 {
+			_ = os.Remove(filepath.Join(dir, filepath.Base(asStr(row["file_path"]))))
+			removed++
+		}
 	}
 	return removed
 }
@@ -1363,7 +1370,10 @@ func registerUpdateRoutes(a *App) {
 		okJSON(w, map[string]any{"ok": true, "releases": out})
 	})
 
-	a.mux.HandleFunc("POST /api/admin/releases", func(w http.ResponseWriter, r *http.Request) {
+	// Normal uploads atomically become current as soon as the file and row are saved.
+	// The old QA2 /stage URL is retained only for old cached pages; the current
+	// admin UI never uses it and does not need a second activation.
+	uploadRelease := func(w http.ResponseWriter, r *http.Request) {
 		if _, ok := a.requireAdmin(w, r); !ok {
 			return
 		}
@@ -1371,6 +1381,7 @@ func registerUpdateRoutes(a *App) {
 			fail(w, 400, "上传失败：无法解析文件")
 			return
 		}
+		defer r.MultipartForm.RemoveAll()
 		file, hdr, err := r.FormFile("file")
 		if err != nil {
 			fail(w, 400, "请选择安装包文件")
@@ -1383,33 +1394,34 @@ func registerUpdateRoutes(a *App) {
 			return
 		}
 		notes := r.FormValue("notes")
-		p := updateNormPlatform(r.FormValue("platform"))
+		rawPlatform := strings.ToLower(strings.TrimSpace(r.FormValue("platform")))
+		if rawPlatform != "" && !updatePlatforms[rawPlatform] {
+			fail(w, 400, "不支持的客户端平台")
+			return
+		}
+		p := updateNormPlatform(rawPlatform)
 		e := "standard"
 		if p == "windows" {
-			e = updateNormEdition(r.FormValue("edition"))
+			rawEdition := strings.ToLower(strings.TrimSpace(r.FormValue("edition")))
+			if rawEdition != "" && !updateEditions[rawEdition] {
+				fail(w, 400, "不支持的电脑端版本分类")
+				return
+			}
+			e = updateNormEdition(rawEdition)
 		}
 		if hdr.Size > updateMaxInstaller {
 			fail(w, 413, "安装包超过 500MB")
 			return
 		}
 		rawName := hdr.Filename
-		if rawName == "" {
-			if p == "android" {
-				rawName = "app.apk"
-			} else {
-				rawName = "setup.exe"
-			}
-		}
 		ext := strings.ToLower(filepath.Ext(rawName))
-		if len(ext) > 12 {
-			ext = ext[:12]
+		expectedExt := ".exe"
+		if p == "android" {
+			expectedExt = ".apk"
 		}
-		if ext == "" {
-			if p == "android" {
-				ext = ".apk"
-			} else {
-				ext = ".exe"
-			}
+		if ext != expectedExt {
+			fail(w, 400, "当前平台仅支持 "+expectedExt+" 安装包")
+			return
 		}
 		name := fmt.Sprintf("%d-%s%s", nowMs(), updateTokenName(6), ext)
 		dir := updateReleasesDir(a)
@@ -1439,13 +1451,49 @@ func registerUpdateRoutes(a *App) {
 		}
 		sha := hex.EncodeToString(h.Sum(nil))
 
-		execUpdate("UPDATE app_releases SET active = 0 WHERE platform = ? AND COALESCE(edition, 'standard') = ?", p, e)
-		rid := execSQL(`INSERT INTO app_releases (version, notes, file_path, file_name, file_size, sha256,
-			platform, edition, active, created_at) VALUES (?,?,?,?,?,?,?,?,1,?)`,
-			version, notes, "/uploads/releases/"+name, rawName, size, sha, p, e, nowMs())
-		updatePruneVersions(a, p, e)
-		okJSON(w, map[string]any{"ok": true, "id": rid, "platform": p, "edition": e})
-	})
+		active := r.URL.Path != "/api/admin/releases/stage"
+		// Existing clients past and present may omit the flag; publish-on-upload is default.
+		if raw := strings.TrimSpace(r.FormValue("activate")); raw != "" {
+			flag, ferr := strconv.ParseBool(raw)
+			if ferr != nil {
+				_ = os.Remove(dest)
+				fail(w, 400, "activate 必须为布尔值")
+				return
+			}
+			active = active && flag
+		}
+		tx, err := db.Begin()
+		if err != nil {
+			_ = os.Remove(dest)
+			fail(w, 500, "版本未保存，请重试")
+			return
+		}
+		defer tx.Rollback()
+		if active {
+			_, err = tx.Exec("UPDATE app_releases SET active = 0 WHERE platform = ? AND COALESCE(edition, 'standard') = ?", p, e)
+		}
+		var rid int64
+		if err == nil {
+			res, e2 := tx.Exec(`INSERT INTO app_releases (version, notes, file_path, file_name, file_size, sha256,
+    platform, edition, active, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)`, version, notes, "/uploads/releases/"+name, rawName, size, sha, p, e, active, nowMs())
+			err = e2
+			if err == nil {
+				rid, err = res.LastInsertId()
+			}
+		}
+		if err == nil {
+			err = tx.Commit()
+		}
+		if err != nil {
+			_ = os.Remove(dest)
+			fail(w, 500, "版本未保存，当前下发版本未更改")
+			return
+		}
+		updatePruneVersions(a, p, e, rid)
+		okJSON(w, map[string]any{"ok": true, "id": rid, "platform": p, "edition": e, "active": active})
+	}
+	a.mux.HandleFunc("POST /api/admin/releases", uploadRelease)
+	a.mux.HandleFunc("POST /api/admin/releases/stage", uploadRelease)
 
 	a.mux.HandleFunc("POST /api/admin/releases/activate", func(w http.ResponseWriter, r *http.Request) {
 		if _, ok := a.requireAdmin(w, r); !ok {
@@ -1461,8 +1509,14 @@ func registerUpdateRoutes(a *App) {
 		}
 		p := updateNormPlatform(asStr(row["platform"]))
 		e := updateNormEdition(asStr(row["edition"]))
-		execUpdate("UPDATE app_releases SET active = 0 WHERE platform = ? AND COALESCE(edition, 'standard') = ?", p, e)
-		execUpdate("UPDATE app_releases SET active = 1 WHERE id = ?", rid)
+		// One SQLite statement, with an existence check inside the same write.
+		// A concurrent deletion must not clear the live slot.
+		if execUpdate(`UPDATE app_releases SET active = CASE WHEN id=? THEN 1 ELSE 0 END
+   WHERE platform=? AND COALESCE(edition,'standard')=? AND EXISTS (SELECT 1 FROM app_releases WHERE id=?)`, rid, p, e, rid) == 0 {
+			fail(w, 409, "版本状态已变化，请刷新后重试")
+			return
+		}
+		updatePruneVersions(a, p, e)
 		okJSON(w, map[string]any{"ok": true, "platform": p, "edition": e})
 	})
 

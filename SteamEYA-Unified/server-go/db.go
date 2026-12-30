@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"math"
+	"strconv"
 	"strings"
 	"time"
 
@@ -63,6 +65,9 @@ func initDB(cfg *Config) error {
 	ensureColumn("users", "is_ai", "INTEGER DEFAULT 0")
 	ensureColumn("users", "last_ip", "TEXT DEFAULT ''")
 	ensureColumn("users", "token_version", "INTEGER DEFAULT 0")
+	ensureColumn("users", "title", "TEXT DEFAULT ''")
+	ensureColumn("users", "title_color", "TEXT DEFAULT ''")
+	ensureColumn("ai_user_settings", "quiz_mode", "INTEGER NOT NULL DEFAULT 0")
 	// read_state.last_read_at：已读游标改按发送时间比较，老数据用 last_read_id 对应消息回填
 	if ensureColumn("read_state", "last_read_at", "INTEGER DEFAULT 0") {
 		execUpdate(`UPDATE read_state SET last_read_at = COALESCE(
@@ -81,6 +86,13 @@ func initDB(cfg *Config) error {
 	ensureColumn("ai_image_jobs", "extra_prompt", "TEXT DEFAULT ''")
 	ensureColumn("ai_image_jobs", "mode", "TEXT DEFAULT 'auto'")
 
+	if _, err := db.Exec(eatInviteSchema); err != nil {
+		return fmt.Errorf("同行邀请初始化失败: %w", err)
+	}
+	if err := initEatWheels(); err != nil {
+		return fmt.Errorf("转盘初始化失败: %w", err)
+	}
+
 	// 默认管理员
 	var n int
 	_ = db.QueryRow("SELECT COUNT(1) FROM users WHERE username = ?", cfg.AdminUser).Scan(&n)
@@ -90,6 +102,9 @@ func initDB(cfg *Config) error {
 		if err != nil {
 			return err
 		}
+	}
+	if err := ensureConfiguredAIUser(aiGetConfig()); err != nil {
+		return fmt.Errorf("AI 助手初始化失败: %w", err)
 	}
 	if getSetting("invite_config") == "" {
 		setSetting("invite_config", fmt.Sprintf(`{"required":%v}`, cfg.InviteNeeded))
@@ -107,6 +122,19 @@ func initDB(cfg *Config) error {
 	}
 	if getSetting("ai_config") == "" {
 		setSetting("ai_config", `{"name":"小火人","userId":"","avatar":"","enabled":false,"activeSpeak":false,"baseUrl":"","apiKey":"","model":""}`)
+	}
+	// 旧版 ai_config 升级：旧默认 max_tokens=700 改为 0（跟随模型最大输出，兜底 60000）。
+	// 只在配置里还没有新字段 auto_compress 时执行一次；管理员保存过新配置后不再改动。
+	if raw := getSetting("ai_config"); raw != "" {
+		var oldCfg map[string]any
+		if json.Unmarshal([]byte(raw), &oldCfg) == nil {
+			if _, hasNew := oldCfg["auto_compress"]; !hasNew {
+				if asInt(oldCfg["max_tokens"]) == 700 {
+					oldCfg["max_tokens"] = 0
+					setSetting("ai_config", aiJSONString(oldCfg))
+				}
+			}
+		}
 	}
 	if getSetting("ai_image_config") == "" {
 		setSetting("ai_image_config", `{"enabled":false,"baseUrl":"","apiKey":"","model":"","size":"1024x1024"}`)
@@ -245,6 +273,12 @@ func asInt(v any) int64 {
 		return int64(x)
 	case float64:
 		return int64(x)
+	case bool:
+		// 接口 JSON 里的布尔值（如 B 站 nav 的 isLogin）直接转 0/1
+		if x {
+			return 1
+		}
+		return 0
 	case []byte:
 		var n int64
 		fmt.Sscanf(string(x), "%d", &n)
@@ -265,6 +299,12 @@ func asStr(v any) string {
 		return x
 	case []byte:
 		return string(x)
+	case float64:
+		// JSON 数字默认是 float64，UID 这类整数不能输出成 1.23e+09
+		if x == math.Trunc(x) && math.Abs(x) < 1e15 {
+			return strconv.FormatInt(int64(x), 10)
+		}
+		return strconv.FormatFloat(x, 'f', -1, 64)
 	case nil:
 		return ""
 	}

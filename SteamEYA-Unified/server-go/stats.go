@@ -8,7 +8,8 @@ import (
 // registerStatsRoutes 提供后台首页「今日运行状态」所需的聚合数据。
 func registerStatsRoutes(a *App) {
 	a.mux.HandleFunc("GET /api/admin/dashboard", func(w http.ResponseWriter, r *http.Request) {
-		if _, ok := a.requireAdmin(w, r); !ok {
+		admin, ok := a.requireAdmin(w, r)
+		if !ok {
 			return
 		}
 		dayStart := bjDayStartMs()
@@ -30,13 +31,13 @@ func registerStatsRoutes(a *App) {
 			"groupMessages":   count("SELECT COUNT(1) FROM messages WHERE created_at >= ? AND room = 'group'", dayStart),
 			"privateMessages": count("SELECT COUNT(1) FROM messages WHERE created_at >= ? AND room <> 'group'", dayStart),
 			// cloud_login_logs.login_at 存的是秒，其余表是毫秒
-			"cloudLogins":     count("SELECT COUNT(1) FROM cloud_login_logs WHERE login_at >= ?", dayStart/1000),
-			"newUsers":        count("SELECT COUNT(1) FROM users WHERE created_at >= ?", dayStart),
-			"activeUsers":     count("SELECT COUNT(DISTINCT from_id) FROM messages WHERE created_at >= ?", dayStart),
-			"saveUploads":     count("SELECT COUNT(1) FROM cloud_saves WHERE created_at >= ?", dayStart),
-			"redPackets":      count("SELECT COUNT(1) FROM red_packets WHERE created_at >= ?", dayStart),
-			"pointsIssued":    count("SELECT COALESCE(SUM(delta),0) FROM point_logs WHERE created_at >= ? AND delta > 0", dayStart),
-			"pointsSpent":     count("SELECT COALESCE(SUM(-delta),0) FROM point_logs WHERE created_at >= ? AND delta < 0", dayStart),
+			"cloudLogins":  count("SELECT COUNT(1) FROM cloud_login_logs WHERE login_at >= ?", dayStart/1000),
+			"newUsers":     count("SELECT COUNT(1) FROM users WHERE created_at >= ?", dayStart),
+			"activeUsers":  count("SELECT COUNT(DISTINCT from_id) FROM messages WHERE created_at >= ?", dayStart),
+			"saveUploads":  count("SELECT COUNT(1) FROM cloud_saves WHERE created_at >= ?", dayStart),
+			"redPackets":   count("SELECT COUNT(1) FROM red_packets WHERE created_at >= ?", dayStart),
+			"pointsIssued": count("SELECT COALESCE(SUM(delta),0) FROM point_logs WHERE created_at >= ? AND delta > 0", dayStart),
+			"pointsSpent":  count("SELECT COALESCE(SUM(-delta),0) FROM point_logs WHERE created_at >= ? AND delta < 0", dayStart),
 		}
 
 		total := map[string]any{
@@ -82,6 +83,8 @@ func registerStatsRoutes(a *App) {
 				name = "视频"
 			case "sticker":
 				name = "表情"
+			case "eat_invite":
+				name = "同行邀请"
 			}
 			typeDist = append(typeDist, map[string]any{"name": name, "value": asInt(row["c"])})
 		}
@@ -90,7 +93,8 @@ func registerStatsRoutes(a *App) {
 		for _, row := range queryMaps(`SELECT m.id, m.room, m.type, m.content, m.created_at,
 				u.username, u.nickname, u.avatar
 			FROM messages m LEFT JOIN users u ON u.id = m.from_id
-			ORDER BY m.id DESC LIMIT 8`) {
+			WHERE m.type <> 'eat_invite' OR (m.recalled=0 AND (m.room='group' OR m.from_id=? OR m.to_id=?))
+                ORDER BY m.id DESC LIMIT 8`, admin["id"], admin["id"]) {
 			recent = append(recent, map[string]any{
 				"id":        asInt(row["id"]),
 				"room":      asStr(row["room"]),

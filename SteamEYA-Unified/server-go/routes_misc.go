@@ -312,6 +312,10 @@ func registerTipsRoutes(a *App) {
 		}
 		tid := execSQL("INSERT INTO tips (content, weight, active, created_at) VALUES (?,?,?,?)",
 			content, weight, active, nowMs())
+		if tid == 0 {
+			fail(w, 500, "条目创建失败")
+			return
+		}
 		okJSON(w, map[string]any{"ok": true, "id": tid})
 	})
 
@@ -354,8 +358,23 @@ func registerTipsRoutes(a *App) {
 			return
 		}
 		args = append(args, tipID)
-		execUpdate("UPDATE tips SET "+strings.Join(fields, ", ")+" WHERE id = ?", args...)
-		okJSON(w, map[string]any{"ok": true})
+		// A failed database write must not be reported as successful.
+		res, err := db.Exec("UPDATE tips SET "+strings.Join(fields, ", ")+" WHERE id = ?", args...)
+		if err != nil {
+			fail(w, 500, "条目保存失败")
+			return
+		}
+		n, err := res.RowsAffected()
+		if err != nil || n != 1 {
+			fail(w, 409, "条目已变更或不存在")
+			return
+		}
+		saved := queryMap("SELECT content,weight,active FROM tips WHERE id=?", tipID)
+		if saved == nil {
+			fail(w, 409, "条目已变更，请刷新核实")
+			return
+		}
+		okJSON(w, map[string]any{"ok": true, "tip": map[string]any{"content": asStr(saved["content"]), "weight": asInt(saved["weight"]), "active": asBool(saved["active"])}})
 	})
 
 	a.mux.HandleFunc("DELETE /api/admin/tips/{tip_id}", func(w http.ResponseWriter, r *http.Request) {
@@ -1395,45 +1414,19 @@ func miscQAForceVerify(qid int64, letter any, text string) {
 
 func miscQAContribute(stem string, options []map[string]any, qtype string, letter any, answerText, source, model string,
 	confidence float64, rawOCR string, userID any, forceVerified bool) map[string]any {
-	miscEnsureQASchema()
+	// V2 上线后旧客户端的上报只进隔离区，不再写进可检索的题库，
+	// 避免旧客户端的原始 OCR 和字母答案继续污染题库（与 Python 版一致）。
+	qaV2EnsureSchema()
 	stemNorm := miscQANormalize(stem)
 	if len([]rune(stemNorm)) < 4 {
 		return map[string]any{"ok": false, "reason": "题干过短"}
 	}
-	rows := queryMaps(`SELECT * FROM qa_questions WHERE status IN ('verified','pending') ORDER BY id DESC LIMIT 3000`)
-	for _, row := range rows {
-		qid := asInt(row["id"])
-		if miscQADice(stemNorm, asStr(row["stem_norm"])) >= 0.95 {
-			miscQAAddVote(qid, letter, answerText, source, model, confidence, userID)
-			if rawOCR != "" {
-				execSQL("INSERT INTO qa_variants (question_id, stem_norm, raw_ocr) VALUES (?,?,?)",
-					qid, stemNorm, truncateRunes(rawOCR, 4000))
-			}
-			miscQAAggregate(qid)
-			if forceVerified {
-				miscQAForceVerify(qid, letter, answerText)
-			}
-			return map[string]any{"question_id": qid, "merged": true, "status": miscQAStatusOf(qid)}
-		}
-	}
-	stemHead := string([]rune(stemNorm)[:minInt(len([]rune(stemNorm)), 8)])
-	var letterVal any
-	if s := strings.TrimSpace(asStr(letter)); s != "" {
-		letterVal = s
-	}
-	qid := execSQL(`INSERT INTO qa_questions (type, stem, stem_norm, stem_head, options, answer_letter,
-		answer_text, status, created_by, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)`,
-		qtype, stem, stemNorm, stemHead, miscJSONString(options), letterVal, answerText, "pending", userID, nowMs())
-	if rawOCR != "" {
-		execSQL("INSERT INTO qa_variants (question_id, stem_norm, raw_ocr) VALUES (?,?,?)",
-			qid, stemNorm, truncateRunes(rawOCR, 4000))
-	}
-	miscQAAddVote(qid, letter, answerText, source, model, confidence, userID)
-	miscQAAggregate(qid)
-	if forceVerified {
-		miscQAForceVerify(qid, letter, answerText)
-	}
-	return map[string]any{"question_id": qid, "merged": false, "status": miscQAStatusOf(qid)}
+	execSQL("INSERT INTO qa_legacy_quarantine "+
+		"(legacy_id, course_id, type, stem, options, answer_letter, answer_text, "+
+		" raw_ocr, reason, created_at) VALUES (0, '', ?, ?, ?, ?, ?, '', ?, ?)",
+		qtype, stem, miscJSONString(options), letter, answerText,
+		fmt.Sprintf("旧版上报（%s）", source), nowMs())
+	return map[string]any{"question_id": 0, "merged": false, "status": "quarantined", "quarantined": true}
 }
 
 func minInt(a, b int) int {

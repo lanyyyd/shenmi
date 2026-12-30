@@ -707,7 +707,7 @@ func lanStartForwarder(a *App, d *lanDiscovery) {
 				}
 				rows := queryMaps(`SELECT id, from_id, type, content, file_path, file_name, file_size,
 					created_at, install_id, client_msg_id FROM messages
-					WHERE room = 'group' AND id > ? ORDER BY id ASC LIMIT 200`, lastID)
+					WHERE room = 'group' AND type <> 'eat_invite' AND id > ? ORDER BY id ASC LIMIT 200`, lastID)
 				if len(rows) == 0 {
 					continue
 				}
@@ -929,7 +929,7 @@ func registerLANRoutes(a *App) {
 			m.created_at, m.install_id, m.client_msg_id, m.recalled,
 			COALESCE(NULLIF(u.nickname,''), u.username, '局域网用户') AS from_name
 			FROM messages m LEFT JOIN users u ON u.id = m.from_id
-			WHERE m.room = 'group' AND m.created_at > ?
+			WHERE m.room = 'group' AND m.type <> 'eat_invite' AND m.created_at > ?
 			ORDER BY m.created_at DESC, m.id DESC LIMIT ?`, since, limit)
 
 		ident := d.identity()

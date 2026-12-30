@@ -35,10 +35,39 @@ var aiConfigDefaults = map[string]any{
 	"quiet_start":        "",
 	"quiet_end":          "",
 	"max_context":        20,
-	"max_tokens":         700,
+	"max_tokens":         0, // 0 = 跟随模型最大输出（默认 60000）；>0 作为单次回复上限
 	"temperature":        0.8,
 	"cooldown_sec":       3,
 	"group_daily_limit":  300,
+
+	// 上下文自动压缩（私聊）
+	"auto_compress":               true,
+	"compress_threshold":          700000,
+	"compress_keep_tokens":        20000,
+	"compress_summary_max_tokens": 2000,
+	"compress_model":              "",
+
+	// 模型能力与选择
+	"models":               []any{},
+	"enabled_models":       []any{}, // 管理员勾选的前台可选模型（有序）；为空时回退为默认模型一条
+	"model_context_window": 100000000,
+	"model_max_output":     60000,
+	"reasoning_effort":     "",
+	"effort_styles":        map[string]any{}, // 推理等级滑块样式：模型 id → 样式 id（空=自动）
+
+	// 刷题模式（私聊）
+	"quiz_enabled":            true,
+	"quiz_course_id":          "chat-quiz",
+	"quiz_threshold":          0.90,
+	"quiz_stem_min":           0.80,
+	"quiz_ambiguity_gap":      0.05,
+	"quiz_allow_pending":      true,
+	"quiz_search_all":         false,
+	"quiz_ocr_model":          "",
+	"quiz_ocr_confidence_min": 0.4,
+	"quiz_store_answers":      true,
+	"quiz_hit_prefix":         true,
+	"quiz_answer_max_tokens":  4000,
 }
 
 // ============================================================ AI 自动配图配置
@@ -151,11 +180,41 @@ func aiGetConfig() map[string]any {
 
 func aiSaveConfig(patch map[string]any) map[string]any {
 	cfg := aiGetConfig()
+	_, hasModel := patch["model"]
+	_, hasWindow := patch["model_context_window"]
+	_, hasMaxOut := patch["model_max_output"]
 	for k, v := range patch {
 		if _, ok := aiConfigDefaults[k]; ok {
 			cfg[k] = v
 		}
 	}
+	if eff := strings.ToLower(strings.TrimSpace(asStr(cfg["reasoning_effort"]))); aiValidReasoningEffort(eff) {
+		cfg["reasoning_effort"] = eff
+	} else {
+		cfg["reasoning_effort"] = ""
+	}
+	// 前台可选模型：去空、去重、限 50 个，保留管理员勾选顺序。
+	cfg["enabled_models"] = aiEnabledModels(cfg)
+	// 管理员切换模型但没带能力字段时：优先用模型缓存里的值，否则用默认值（100M / 60000）。
+	if hasModel && (!hasWindow || !hasMaxOut) {
+		info := aiModelCacheLookup(cfg, asStr(cfg["model"]))
+		if info == nil {
+			info = map[string]any{"contextWindow": aiDefaultContextWindow, "maxOutput": aiDefaultMaxOutput}
+		}
+		if !hasWindow {
+			cfg["model_context_window"] = asInt(info["contextWindow"])
+		}
+		if !hasMaxOut {
+			cfg["model_max_output"] = asInt(info["maxOutput"])
+		}
+	}
+	if asInt(cfg["model_context_window"]) <= 0 {
+		cfg["model_context_window"] = aiDefaultContextWindow
+	}
+	if asInt(cfg["model_max_output"]) <= 0 {
+		cfg["model_max_output"] = aiDefaultMaxOutput
+	}
+	cfg["effort_styles"] = aiEffortStylesSanitize(cfg["effort_styles"])
 	setSetting("ai_config", aiJSONString(cfg))
 	name := strings.TrimSpace(asStr(cfg["name"]))
 	if name == "" {
@@ -163,6 +222,24 @@ func aiSaveConfig(patch map[string]any) map[string]any {
 	}
 	execUpdate("UPDATE users SET nickname = ? WHERE is_ai = 1", truncateRunes(name, 20))
 	return cfg
+}
+
+// A migrated Python DB may already own the bot identity. Only backfill a missing
+// identity for a configured, enabled service; never claim an existing human username.
+func ensureConfiguredAIUser(cfg map[string]any) error {
+	if !aiBool(cfg["enabled"]) || aiCfgStr(cfg, "base_url") == "" || aiCfgStr(cfg, "api_key") == "" || aiCfgStr(cfg, "model") == "" {
+		return nil
+	}
+	name := strings.TrimSpace(asStr(cfg["name"]))
+	if name == "" {
+		name = aiDefaultName
+	}
+	// The reserved colon is outside the registration/local-auth username alphabet.
+	// The empty password hash cannot authenticate. Existing rooms keep their exact ID.
+	_, err := db.Exec(`INSERT INTO users(username,password_hash,nickname,is_ai,created_at)
+		SELECT 'sys:chat-ai:'||lower(hex(randomblob(8))), '', ?, 1, ?
+		WHERE NOT EXISTS (SELECT 1 FROM users WHERE is_ai=1)`, truncateRunes(name, 20), nowMs())
+	return err
 }
 
 func aiUser() map[string]any {
@@ -723,6 +800,10 @@ func aiImageScan(scope string, limit int64, dryRun bool) map[string]any {
 func registerAIRoutes(a *App) {
 	// AI 配图后台 worker（全局只启动一次）
 	startAIImageWorker(a)
+	registerAIModelRoutes(a)
+	registerAIPrivateRoutes(a)
+	registerQuizAdminRoutes(a)
+	registerQuizUserRoutes(a)
 
 	a.mux.HandleFunc("GET /api/ai/config", func(w http.ResponseWriter, r *http.Request) {
 		cfg := aiGetConfig()
@@ -734,12 +815,19 @@ func registerAIRoutes(a *App) {
 			avatar = asStr(u["avatar"])
 		}
 		okJSON(w, map[string]any{
-			"ok":          true,
-			"enabled":     aiBool(cfg["enabled"]),
-			"name":        aiDisplayName(),
-			"userId":      uid,
-			"avatar":      avatar,
-			"activeSpeak": aiBool(cfg["active_speak"]),
+			"ok":                 true,
+			"enabled":            aiBool(cfg["enabled"]),
+			"name":               aiDisplayName(),
+			"userId":             uid,
+			"avatar":             avatar,
+			"activeSpeak":        aiBool(cfg["active_speak"]),
+			"model":              aiCfgStr(cfg, "model"),
+			"modelContextWindow": asInt(cfg["model_context_window"]),
+			"modelMaxOutput":     asInt(cfg["model_max_output"]),
+			"reasoningEffort":    aiCfgStr(cfg, "reasoning_effort"),
+			"autoCompress":       aiBool(cfg["auto_compress"]),
+			"compressThreshold":  asInt(cfg["compress_threshold"]),
+			"quizEnabled":        aiBool(cfg["quiz_enabled"]),
 		})
 	})
 
@@ -760,6 +848,10 @@ func registerAIRoutes(a *App) {
 			payload = map[string]any{}
 		}
 		cfg := aiSaveConfig(payload)
+		if err := ensureConfiguredAIUser(cfg); err != nil {
+			fail(w, 500, "AI 配置已保存，但助手账号初始化失败，请重试保存")
+			return
+		}
 		okJSON(w, map[string]any{"ok": true, "config": cfg})
 	})
 

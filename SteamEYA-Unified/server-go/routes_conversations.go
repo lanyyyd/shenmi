@@ -81,6 +81,26 @@ func registerConversationRoutes(a *App) {
 // around=-1 定位第一条未读。向两边翻页都使用 (created_at,id)，支持离线补传。
 func chatHistoryWindow(a *App, w http.ResponseWriter, r *http.Request, u User, room string, limit int64) bool {
 	q := r.URL.Query()
+	// 重连补收使用落库 ID 而非发送时间：离线补传的旧时间消息也不会遗漏。
+	if q.Has("after_id") {
+		if !chatInRoom(asInt(u["id"]), room) {
+			chatErr(w, "无权查看该会话", 403)
+			return true
+		}
+		cursor := max(int64(0), parseIntSafe(q.Get("after_id")))
+		rows := queryMaps(chatSelect+"WHERE m.room=? AND m.id>? ORDER BY m.id LIMIT ?", room, cursor, limit+1)
+		more := int64(len(rows)) > limit
+		if more {
+			rows = rows[:limit]
+		}
+		msgs := make([]map[string]any, 0, len(rows))
+		for _, row := range rows {
+			msgs = append(msgs, chatShapeMsg(a, row, u))
+			cursor = asInt(row["id"])
+		}
+		chatOKJSON(w, map[string]any{"messages": msgs, "nextAfterId": cursor, "hasNewer": more})
+		return true
+	}
 	around, afterTS := parseIntSafe(q.Get("around")), parseIntSafe(q.Get("after_ts"))
 	if around == 0 && afterTS == 0 {
 		return false

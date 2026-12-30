@@ -13,6 +13,27 @@ import (
 
 var adminPMRe = regexp.MustCompile(`^pm:(\d+):(\d+)$`)
 
+// New web requests always specify a cap. Retain the legacy omitted-field default
+// on creation; an omitted field on edit must not silently widen an existing cap.
+func adminInviteCap(body map[string]any, fallback int64) (int64, bool) {
+	v, present := body["maxUses"]
+	if !present {
+		return fallback, true
+	}
+	switch n := v.(type) {
+	case float64:
+		if n >= 0 && n <= 100000 && n == float64(int64(n)) {
+			return int64(n), true
+		}
+	case string:
+		i, err := strconv.ParseInt(strings.TrimSpace(n), 10, 64)
+		if err == nil && i >= 0 && i <= 100000 {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
 const adminInviteAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
 // ---------- 小工具 ----------
@@ -178,6 +199,8 @@ func adminListUsers(a *App) http.HandlerFunc {
 				"id":            uid,
 				"username":      asStr(u["username"]),
 				"nickname":      asStr(u["nickname"]),
+				"title":         asStr(u["title"]),
+				"titleColor":    asStr(u["title_color"]),
 				"online":        devices[uid] != nil,
 				"deviceCount":   len(devices[uid]),
 				"isAdmin":       asBool(u["is_admin"]),
@@ -305,6 +328,32 @@ func registerAdminRoutes(a *App) {
 		okJSON(w, map[string]any{"ok": true, "nickname": nickname})
 	})
 
+	a.mux.HandleFunc("POST /api/admin/set-title", func(w http.ResponseWriter, r *http.Request) {
+		if _, ok := a.requireAdmin(w, r); !ok {
+			return
+		}
+		var body map[string]any
+		_ = readJSON(r, &body)
+		userID := asInt(body["userId"])
+		title := truncateRunes(strings.TrimSpace(asStr(body["title"])), 8)
+		color := strings.TrimSpace(asStr(body["titleColor"]))
+		if color == "" {
+			color = "purple"
+		}
+		switch color {
+		case "purple", "blue", "pink", "green", "amber", "red":
+		default:
+			fail(w, 400, "头衔颜色不合法")
+			return
+		}
+		if adminTargetUser(userID) == nil {
+			fail(w, 404, "用户不存在")
+			return
+		}
+		execUpdate("UPDATE users SET title = ?, title_color = ? WHERE id = ?", title, color, userID)
+		okJSON(w, map[string]any{"ok": true, "title": title, "titleColor": color})
+	})
+
 	a.mux.HandleFunc("POST /api/admin/set-username", func(w http.ResponseWriter, r *http.Request) {
 		admin, ok := a.requireAdmin(w, r)
 		if !ok {
@@ -393,12 +442,13 @@ func registerAdminRoutes(a *App) {
 
 	// ---------- 私聊记录 ----------
 	a.mux.HandleFunc("GET /api/admin/conversations", func(w http.ResponseWriter, r *http.Request) {
-		if _, ok := a.requireAdmin(w, r); !ok {
+		admin, ok := a.requireAdmin(w, r)
+		if !ok {
 			return
 		}
 		out := []map[string]any{}
 		for _, row := range queryMaps(`SELECT room, COUNT(*) AS c, MAX(created_at) AS last FROM messages
-			WHERE room LIKE 'pm:%' GROUP BY room ORDER BY last DESC`) {
+			WHERE room LIKE 'pm:%' AND (type <> 'eat_invite' OR (recalled=0 AND (from_id=? OR to_id=?))) GROUP BY room ORDER BY last DESC`, admin["id"], admin["id"]) {
 			room := asStr(row["room"])
 			m := adminPMRe.FindStringSubmatch(room)
 			if m == nil {
@@ -423,7 +473,8 @@ func registerAdminRoutes(a *App) {
 	})
 
 	a.mux.HandleFunc("GET /api/admin/room-messages", func(w http.ResponseWriter, r *http.Request) {
-		if _, ok := a.requireAdmin(w, r); !ok {
+		admin, ok := a.requireAdmin(w, r)
+		if !ok {
 			return
 		}
 		room := r.URL.Query().Get("room")
@@ -434,7 +485,8 @@ func registerAdminRoutes(a *App) {
 		msgs := []map[string]any{}
 		for _, row := range queryMaps(`SELECT m.*, COALESCE(NULLIF(w.nickname,''), w.username, '已注销用户') AS from_name
 			FROM messages m LEFT JOIN users w ON w.id = m.from_id WHERE m.room = ?
-			ORDER BY m.id ASC LIMIT 300`, room) {
+            AND (m.type <> 'eat_invite' OR (m.recalled=0 AND (m.room='group' OR m.from_id=? OR m.to_id=?)))
+            ORDER BY m.id ASC LIMIT 300`, room, admin["id"], admin["id"]) {
 			msgs = append(msgs, map[string]any{
 				"id":        asInt(row["id"]),
 				"createdAt": asInt(row["created_at"]),
@@ -638,7 +690,10 @@ func registerAdminRoutes(a *App) {
 			return
 		}
 		var body map[string]any
-		_ = readJSON(r, &body)
+		if err := readJSON(r, &body); err != nil || body == nil {
+			fail(w, 400, "请提供有效的邀请码信息")
+			return
+		}
 		code := strings.ToUpper(strings.TrimSpace(asStr(body["code"])))
 		if code == "" {
 			code = adminRandomCode(8)
@@ -647,13 +702,22 @@ func registerAdminRoutes(a *App) {
 			fail(w, 409, "邀请码已存在")
 			return
 		}
-		maxUses := asInt(body["maxUses"])
-		if maxUses < 0 {
-			maxUses = 0
+		maxUses, valid := adminInviteCap(body, 0)
+		if !valid {
+			fail(w, 400, "使用次数必须是 0 至 100000 的整数（0 表示不限）")
+			return
 		}
 		note := truncateRunes(strings.TrimSpace(asStr(body["note"])), 100)
-		execSQL(`INSERT INTO invite_codes (code, max_uses, used_count, note, active, created_by, created_at)
+		n := execSQL(`INSERT INTO invite_codes (code, max_uses, used_count, note, active, created_by, created_at)
 			VALUES (?,?,0,?,1,?,?)`, code, maxUses, note, asInt(admin["id"]), nowMs())
+		if n == 0 {
+			if queryMap("SELECT id FROM invite_codes WHERE code = ?", code) != nil {
+				fail(w, 409, "邀请码已存在")
+			} else {
+				fail(w, 500, "创建邀请码失败，请重试")
+			}
+			return
+		}
 		res := invitePayload()
 		res["created"] = code
 		okJSON(w, res)
@@ -666,19 +730,28 @@ func registerAdminRoutes(a *App) {
 		var body map[string]any
 		_ = readJSON(r, &body)
 		codeID := asInt(body["id"])
-		if queryMap("SELECT id FROM invite_codes WHERE id = ?", codeID) == nil {
+		cur := queryMap("SELECT max_uses, active FROM invite_codes WHERE id = ?", codeID)
+		if cur == nil {
 			fail(w, 404, "邀请码不存在")
 			return
 		}
-		maxUses := asInt(body["maxUses"])
-		if maxUses < 0 {
-			maxUses = 0
+		maxUses, valid := adminInviteCap(body, asInt(cur["max_uses"]))
+		if !valid {
+			fail(w, 400, "使用次数必须是 0 至 100000 的整数（0 表示不限）")
+			return
 		}
-		active := int64(0)
-		if adminBool(body["active"]) {
-			active = 1
+		active := asInt(cur["active"])
+		if val, present := body["active"]; present {
+			if adminBool(val) {
+				active = 1
+			} else {
+				active = 0
+			}
 		}
-		execUpdate("UPDATE invite_codes SET max_uses = ?, active = ? WHERE id = ?", maxUses, active, codeID)
+		if execUpdate("UPDATE invite_codes SET max_uses = ?, active = ? WHERE id = ?", maxUses, active, codeID) == 0 {
+			fail(w, 409, "邀请码未更新，请重新加载后重试")
+			return
+		}
 		okJSON(w, invitePayload())
 	})
 

@@ -1,8 +1,12 @@
 package main
 
 import (
+	"bytes"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"image"
 	"io"
 	"math"
 	"net/http"
@@ -41,6 +45,28 @@ func eatFloatOr(v any, def float64) float64 {
 		return def
 	}
 	return def
+}
+
+// A numeric zero is a free dish; missing prices in legacy create requests default to zero.
+func eatDishPrice(v any) (float64, bool) {
+	var f float64
+	switch x := v.(type) {
+	case float64:
+		f = x
+	case int:
+		f = float64(x)
+	case int64:
+		f = float64(x)
+	case string:
+		n, err := strconv.ParseFloat(strings.TrimSpace(x), 64)
+		if err != nil {
+			return 0, false
+		}
+		f = n
+	default:
+		return 0, false
+	}
+	return f, f >= 0 && !math.IsNaN(f) && !math.IsInf(f, 0)
 }
 
 func eatToInt(v any) (int64, bool) {
@@ -214,17 +240,17 @@ func eatQueueRegen(w http.ResponseWriter, kind string, targetID int64, payload m
 // ---------- 任务 ----------
 
 func eatGlobalTask() map[string]any {
-	return queryMap("SELECT * FROM eat_tasks WHERE owner_id IS NULL AND created_at >= ? ORDER BY id DESC LIMIT 1",
+	return queryMap("SELECT t.* FROM eat_tasks t JOIN eat_dishes d ON d.id=t.dish_id AND d.store_id=t.store_id JOIN eat_stores s ON s.id=t.store_id WHERE t.owner_id IS NULL AND t.created_at >= ? ORDER BY t.id DESC LIMIT 1",
 		bjDayStartMs())
 }
 
 func eatPersonalTask(uid int64) map[string]any {
-	return queryMap("SELECT * FROM eat_tasks WHERE owner_id = ? AND created_at >= ? ORDER BY id DESC LIMIT 1",
+	return queryMap("SELECT t.* FROM eat_tasks t JOIN eat_dishes d ON d.id=t.dish_id AND d.store_id=t.store_id JOIN eat_stores s ON s.id=t.store_id WHERE t.owner_id = ? AND t.created_at >= ? ORDER BY t.id DESC LIMIT 1",
 		uid, bjDayStartMs())
 }
 
 func eatOverride(uid int64) bool {
-	row := queryMap("SELECT override FROM eat_optout WHERE user_id = ?", uid)
+	row := queryMap("SELECT override FROM eat_optout WHERE user_id = ? AND updated_at >= ?", uid, bjDayStartMs())
 	return row != nil && asBool(row["override"])
 }
 
@@ -254,6 +280,9 @@ func eatTaskOut(t map[string]any) any {
 	}
 	dish := queryMap("SELECT * FROM eat_dishes WHERE id = ?", asInt(t["dish_id"]))
 	store := queryMap("SELECT * FROM eat_stores WHERE id = ?", asInt(t["store_id"]))
+	if dish == nil || store == nil || asInt(dish["store_id"]) != asInt(t["store_id"]) {
+		return nil
+	}
 	var rating any
 	if store != nil {
 		rating, _ = eatStoreRating(asInt(t["store_id"]))
@@ -303,13 +332,80 @@ func eatSetTask(uid int64, dishRow map[string]any) map[string]any {
 	}
 }
 
-func eatCreateTask(uid int64, storeID int64) (map[string]any, bool) {
-	var row map[string]any
+// New UI: previews never change anyone's task. Keep spin/pick/choose intact for older clients.
+func eatCandidate(storeID int64) map[string]any {
 	if storeID != 0 {
-		row = queryMap("SELECT * FROM eat_dishes WHERE store_id = ? ORDER BY RANDOM() LIMIT 1", storeID)
-	} else {
-		row = queryMap("SELECT * FROM eat_dishes ORDER BY RANDOM() LIMIT 1")
+		return queryMap("SELECT * FROM eat_dishes WHERE store_id = ? ORDER BY RANDOM() LIMIT 1", storeID)
 	}
+	return queryMap("SELECT * FROM eat_dishes ORDER BY RANDOM() LIMIT 1")
+}
+
+// Commit a confirmed scope and dish together. Roll back if any write fails,
+// so a failed confirmation never deletes a previous selection.
+func eatConfirmTask(uid int64, dish map[string]any, scope string) (map[string]any, error) {
+	tx, err := db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	personal := scope == "personal"
+	override := 0
+	var owner any
+	if personal {
+		override = 1
+		owner = uid
+	}
+	stamp := nowMs()
+	_, err = tx.Exec("INSERT INTO eat_optout (user_id, override, updated_at) VALUES (?,?,?) "+
+		"ON CONFLICT(user_id) DO UPDATE SET override=excluded.override, updated_at=excluded.updated_at", uid, override, stamp)
+	if err != nil {
+		return nil, err
+	}
+	// The UI may hold a candidate while its owner deletes or moves the dish.
+	// Validate while holding this transaction's write lock, before committing any state.
+	var verifiedStore int64
+	if err = tx.QueryRow("SELECT d.store_id FROM eat_dishes d JOIN eat_stores s ON s.id=d.store_id WHERE d.id=? AND d.store_id=?", asInt(dish["id"]), asInt(dish["store_id"])).Scan(&verifiedStore); err != nil {
+		return nil, err
+	}
+	if !personal {
+		if _, err = tx.Exec("DELETE FROM eat_tasks WHERE owner_id = ?", uid); err != nil {
+			return nil, err
+		}
+	}
+	// Same choice in the same scope/day is idempotent (including retries after a lost response).
+	var tid int64
+	did := asInt(dish["id"])
+	err = tx.QueryRow("SELECT COALESCE(MAX(id),0) FROM eat_tasks WHERE owner_id IS ? AND dish_id = ? AND created_at >= ?",
+		owner, did, bjDayStartMs()).Scan(&tid)
+	if err != nil {
+		return nil, err
+	}
+	if tid == 0 {
+		if _, err := tx.Exec("DELETE FROM eat_tasks WHERE owner_id IS ?", owner); err != nil {
+			return nil, err
+		}
+		res, err := tx.Exec("INSERT INTO eat_tasks (owner_id, dish_id, store_id, created_at) VALUES (?,?,?,?)", owner, did, asInt(dish["store_id"]), stamp)
+		if err != nil {
+			return nil, err
+		}
+		tid, err = res.LastInsertId()
+		if err != nil {
+			return nil, err
+		}
+	}
+	var created int64
+	if err = tx.QueryRow("SELECT created_at FROM eat_tasks WHERE id = ?", tid).Scan(&created); err != nil {
+		return nil, err
+	}
+	if err = tx.Commit(); err != nil {
+		return nil, err
+	}
+	task := map[string]any{"id": tid, "owner_id": owner, "dish_id": did, "store_id": asInt(dish["store_id"]), "created_at": created}
+	return map[string]any{"ok": true, "global": !personal, "task": eatTaskOut(task)}, nil
+}
+
+func eatCreateTask(uid int64, storeID int64) (map[string]any, bool) {
+	row := eatCandidate(storeID)
 	if row == nil {
 		return nil, false
 	}
@@ -443,9 +539,131 @@ func eatReviewOut(r map[string]any, uid int64) map[string]any {
 	}
 }
 
+// Remove the entry and everything that depends on it atomically. Do not leave
+// blank active tasks or cancel unrelated image jobs in other restaurants.
+func eatDeleteMenu(kind string, id int64) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	target := "dish_id = ?"
+	dishes := "id = ?"
+	if kind == "store" {
+		target = "store_id = ?"
+		dishes = "store_id = ?"
+	}
+	for _, q := range []string{
+		"DELETE FROM eat_review_likes WHERE review_id IN (SELECT id FROM eat_reviews WHERE " + target + ")",
+		"DELETE FROM eat_review_guests WHERE review_id IN (SELECT id FROM eat_reviews WHERE " + target + ")",
+		"DELETE FROM eat_reviews WHERE " + target,
+		"DELETE FROM eat_tasks WHERE " + target,
+	} {
+		if _, err = tx.Exec(q, id); err != nil {
+			return err
+		}
+	}
+	stamp := nowMs()
+	if _, err = tx.Exec("UPDATE ai_image_jobs SET status='canceled',error='菜品已删除',updated_at=?,finished_at=? WHERE kind='dish' AND status IN ('queued','running') AND target_id IN (SELECT id FROM eat_dishes WHERE "+dishes+")", stamp, stamp, id); err != nil {
+		return err
+	}
+	if _, err = tx.Exec("DELETE FROM eat_dishes WHERE "+dishes, id); err != nil {
+		return err
+	}
+	if kind == "store" {
+		if _, err = tx.Exec("UPDATE ai_image_jobs SET status='canceled',error='店铺已删除',updated_at=?,finished_at=? WHERE kind='store' AND status IN ('queued','running') AND target_id=?", stamp, stamp, id); err != nil {
+			return err
+		}
+		if _, err = tx.Exec("DELETE FROM eat_stores WHERE id=?", id); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// The first statement acquires the write lock and checks the referenced dish,
+// restaurant and optional parent in the same snapshot as the insert. Validate
+// again here even when an old client sends previously valid IDs.
+func eatSaveReview(uid, storeID, dishID, parentID int64, rating any, comment, img string, images []string, rawGuests []any) (int64, []int64, bool, error) {
+	tx, err := db.Begin()
+	if err != nil {
+		return 0, nil, false, err
+	}
+	defer tx.Rollback()
+	stamp := nowMs()
+	res, err := tx.Exec(`INSERT INTO eat_reviews(user_id,store_id,dish_id,parent_id,rating,comment,image,images,created_at)
+    SELECT ?,d.store_id,d.id,NULLIF(?,0),?,?,?,?,? FROM eat_dishes d JOIN eat_stores s ON s.id=d.store_id
+    WHERE d.id=? AND (?=0 OR d.store_id=?) AND (?=0 OR EXISTS(
+      SELECT 1 FROM eat_reviews p WHERE p.id=? AND p.parent_id IS NULL AND p.dish_id=d.id AND p.store_id=d.store_id))`,
+		uid, parentID, rating, comment, img, eatJSONString(images), stamp, dishID, storeID, storeID, parentID, parentID)
+	if err != nil {
+		return 0, nil, false, err
+	}
+	inserted, err := res.RowsAffected()
+	if err != nil {
+		return 0, nil, false, err
+	}
+	if inserted == 0 {
+		return 0, nil, false, sql.ErrNoRows
+	}
+	rid, err := res.LastInsertId()
+	if err != nil {
+		return 0, nil, false, err
+	}
+	guests := []int64{}
+	if parentID == 0 {
+		if len(rawGuests) > 30 {
+			rawGuests = rawGuests[:30]
+		}
+		for _, v := range rawGuests {
+			gid, ok := eatOptInt(v)
+			if !ok || gid == 0 || gid == uid {
+				continue
+			}
+			result, e := tx.Exec("INSERT OR IGNORE INTO eat_review_guests(review_id,user_id,created_at) SELECT ?,id,? FROM users WHERE id=? AND is_active=1", rid, stamp, gid)
+			if e != nil {
+				return 0, nil, false, e
+			}
+			n, e := result.RowsAffected()
+			if e != nil {
+				return 0, nil, false, e
+			}
+			if n != 0 {
+				guests = append(guests, gid)
+			}
+		}
+	}
+	var tid, td int64
+	var owner sql.NullInt64
+	day := bjDayStartMs()
+	err = tx.QueryRow(`SELECT t.id,t.dish_id,t.owner_id FROM eat_tasks t
+    JOIN eat_dishes d ON d.id=t.dish_id AND d.store_id=t.store_id JOIN eat_stores s ON s.id=t.store_id
+    WHERE t.created_at>=? AND (t.owner_id=? OR (t.owner_id IS NULL AND NOT EXISTS (
+      SELECT 1 FROM eat_optout WHERE user_id=? AND override=1 AND updated_at>=?)))
+    ORDER BY (t.owner_id IS NOT NULL) DESC,t.id DESC LIMIT 1`, day, uid, uid, day).Scan(&tid, &td, &owner)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return 0, nil, false, err
+	}
+	matched := err == nil && td == dishID
+	if matched {
+		if owner.Valid {
+			_, err = tx.Exec("DELETE FROM eat_tasks WHERE id=? AND owner_id=?", tid, uid)
+		} else {
+			_, err = tx.Exec("INSERT INTO eat_optout(user_id,override,updated_at) VALUES (?,1,?) ON CONFLICT(user_id) DO UPDATE SET override=1,updated_at=excluded.updated_at", uid, stamp)
+		}
+		if err != nil {
+			return 0, nil, false, err
+		}
+	}
+	err = tx.Commit()
+	return rid, guests, matched, err
+}
+
 // ============================================================ 注册
 
 func registerEatRoutes(a *App) {
+	registerWheelRoutes(a)
+	registerEatInviteRoutes(a)
 	// ---------------- 店铺 / 菜品 ----------------
 
 	a.mux.HandleFunc("GET /api/eat/stores", func(w http.ResponseWriter, r *http.Request) {
@@ -651,15 +869,10 @@ func registerEatRoutes(a *App) {
 			fail(w, 403, "无权删除该店铺")
 			return
 		}
-		execUpdate("DELETE FROM eat_review_likes WHERE review_id IN (SELECT id FROM eat_reviews WHERE store_id = ?)", sid)
-		execUpdate("DELETE FROM eat_review_guests WHERE review_id IN (SELECT id FROM eat_reviews WHERE store_id = ?)", sid)
-		execUpdate("DELETE FROM eat_reviews WHERE store_id = ?", sid)
-		execUpdate("DELETE FROM eat_dishes WHERE store_id = ?", sid)
-		execUpdate("DELETE FROM eat_stores WHERE id = ?", sid)
-		eatCancelJobs("store", sid, "店铺已删除")
-		execUpdate("UPDATE ai_image_jobs SET status = 'canceled', error = '店铺已删除', updated_at = ?, "+
-			"finished_at = ? WHERE kind = 'dish' AND status IN ('queued','running') "+
-			"AND target_id NOT IN (SELECT id FROM eat_dishes)", nowMs(), nowMs())
+		if err := eatDeleteMenu("store", sid); err != nil {
+			fail(w, 500, "删除失败，未更改店铺")
+			return
+		}
 		okJSON(w, map[string]any{"ok": true})
 	})
 
@@ -683,7 +896,15 @@ func registerEatRoutes(a *App) {
 			fail(w, 400, "请填写菜品名")
 			return
 		}
-		price := eatFloatOr(payload["price"], 0)
+		price := 0.0
+		if v, has := payload["price"]; has {
+			n, valid := eatDishPrice(v)
+			if !valid {
+				fail(w, 400, "价格须为非负数，免费请填 0")
+				return
+			}
+			price = n
+		}
 		did := execSQL("INSERT INTO eat_dishes (store_id, name, image, price, owner_id, created_at) VALUES (?,?,?,?,?,?)",
 			storeID, name, truncateRunes(asStr(payload["image"]), 400), price, asInt(u["id"]), nowMs())
 		eatTryEnqueue("dish", did)
@@ -723,7 +944,12 @@ func registerEatRoutes(a *App) {
 		}
 		if _, has := payload["price"]; has {
 			sets = append(sets, "price = ?")
-			vals = append(vals, eatFloatOr(payload["price"], 0))
+			price, valid := eatDishPrice(payload["price"])
+			if !valid {
+				fail(w, 400, "价格须为非负数，免费请填 0")
+				return
+			}
+			vals = append(vals, price)
 		}
 		if _, has := payload["storeId"]; has {
 			if sid, ok := eatOptInt(payload["storeId"]); ok && sid != 0 && queryMap("SELECT id FROM eat_stores WHERE id = ?", sid) != nil {
@@ -756,11 +982,10 @@ func registerEatRoutes(a *App) {
 			fail(w, 403, "无权删除该菜品")
 			return
 		}
-		execUpdate("DELETE FROM eat_review_likes WHERE review_id IN (SELECT id FROM eat_reviews WHERE dish_id = ?)", did)
-		execUpdate("DELETE FROM eat_review_guests WHERE review_id IN (SELECT id FROM eat_reviews WHERE dish_id = ?)", did)
-		execUpdate("DELETE FROM eat_reviews WHERE dish_id = ?", did)
-		execUpdate("DELETE FROM eat_dishes WHERE id = ?", did)
-		eatCancelJobs("dish", did, "菜品已删除")
+		if err := eatDeleteMenu("dish", did); err != nil {
+			fail(w, 500, "删除失败，未更改菜品")
+			return
+		}
 		okJSON(w, map[string]any{"ok": true})
 	})
 
@@ -772,7 +997,7 @@ func registerEatRoutes(a *App) {
 			fail(w, 400, "上传失败：无法解析文件")
 			return
 		}
-		file, hdr, err := r.FormFile("file")
+		file, _, err := r.FormFile("file")
 		if err != nil {
 			fail(w, 400, "缺少文件")
 			return
@@ -787,8 +1012,13 @@ func registerEatRoutes(a *App) {
 			fail(w, 413, "图片超过 8MB")
 			return
 		}
-		ext := strings.ToLower(filepath.Ext(hdr.Filename))
-		if !eatImgExts[ext] {
+		cfg, format, err := image.DecodeConfig(bytes.NewReader(data))
+		ext := "." + format
+		if err != nil || cfg.Width < 1 || cfg.Height < 1 || !eatImgExts[ext] {
+			fail(w, 400, "图片无法读取，请选择有效的 JPG、PNG、GIF、WebP 或 BMP 图片")
+			return
+		}
+		if ext == ".jpeg" {
 			ext = ".jpg"
 		}
 		name := fmt.Sprintf("%d-%s%s", nowMs(), randomHex(6), ext)
@@ -822,6 +1052,97 @@ func registerEatRoutes(a *App) {
 			t = eatGlobalTask()
 		}
 		okJSON(w, map[string]any{"ok": true, "overridden": eatOverride(uid), "task": eatTaskOut(t)})
+	})
+
+	// Additive endpoints: legacy mobile clients can still use the original one-step endpoints.
+	a.mux.HandleFunc("GET /api/eat/candidate", func(w http.ResponseWriter, r *http.Request) {
+		if _, ok := a.requireUser(w, r); !ok {
+			return
+		}
+		var sid int64
+		if raw := r.URL.Query().Get("storeId"); raw != "" {
+			var err error
+			sid, err = strconv.ParseInt(raw, 10, 64)
+			if err != nil || sid <= 0 {
+				fail(w, 400, "无效店铺")
+				return
+			}
+		}
+		var d map[string]any
+		if raw := r.URL.Query().Get("dishId"); raw != "" {
+			did, err := strconv.ParseInt(raw, 10, 64)
+			if err != nil || did <= 0 || sid != 0 {
+				fail(w, 400, "无效候选菜品")
+				return
+			}
+			d = queryMap("SELECT d.* FROM eat_dishes d JOIN eat_stores s ON s.id=d.store_id WHERE d.id=?", did)
+		} else {
+			d = eatCandidate(sid)
+		}
+		if d == nil {
+			fail(w, 404, "没有可抽取的菜品")
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		// A candidate has no owner, scope, ID or creation time until confirmed.
+		store := queryMap("SELECT * FROM eat_stores WHERE id = ?", asInt(d["store_id"]))
+		rating, _ := eatStoreRating(asInt(d["store_id"]))
+		okJSON(w, map[string]any{"ok": true, "candidate": map[string]any{
+			"dishId": asInt(d["id"]), "dishName": asStr(d["name"]), "dishImage": asStr(d["image"]),
+			"storeId": asInt(d["store_id"]), "storeName": asStr(store["name"]), "location": asStr(store["location"]),
+			"rating": rating, "price": eatNum(d["price"]),
+		}})
+	})
+
+	a.mux.HandleFunc("POST /api/eat/task/confirm", func(w http.ResponseWriter, r *http.Request) {
+		u, ok := a.requireUser(w, r)
+		if !ok {
+			return
+		}
+		var p map[string]any
+		_ = readJSON(r, &p)
+		scope, did := asStr(p["scope"]), asInt(p["dishId"])
+		if (scope != "personal" && scope != "shared") || did <= 0 {
+			fail(w, 400, "请确认菜品和任务范围")
+			return
+		}
+		d := queryMap("SELECT * FROM eat_dishes WHERE id = ?", did)
+		if d == nil {
+			fail(w, 404, "菜品已不存在，请重新选择")
+			return
+		}
+		res, err := eatConfirmTask(asInt(u["id"]), d, scope)
+		if errors.Is(err, sql.ErrNoRows) {
+			fail(w, 404, "菜品已不存在，请重新选择")
+			return
+		}
+		if err != nil {
+			fail(w, 500, "保存失败，原任务未变更")
+			return
+		}
+		okJSON(w, res)
+	})
+
+	a.mux.HandleFunc("POST /api/eat/task/rejoin", func(w http.ResponseWriter, r *http.Request) {
+		u, ok := a.requireUser(w, r)
+		if !ok {
+			return
+		}
+		uid := asInt(u["id"])
+		tx, err := db.Begin()
+		if err != nil {
+			fail(w, 500, "恢复失败")
+			return
+		}
+		defer tx.Rollback()
+		if _, err = tx.Exec("DELETE FROM eat_tasks WHERE owner_id = ?", uid); err == nil {
+			_, err = tx.Exec("DELETE FROM eat_optout WHERE user_id = ?", uid)
+		}
+		if err != nil || tx.Commit() != nil {
+			fail(w, 500, "恢复失败")
+			return
+		}
+		okJSON(w, map[string]any{"ok": true, "overridden": false, "task": eatTaskOut(eatGlobalTask())})
 	})
 
 	a.mux.HandleFunc("POST /api/eat/spin", func(w http.ResponseWriter, r *http.Request) {
@@ -1020,70 +1341,21 @@ func registerEatRoutes(a *App) {
 		if len(images) > 0 {
 			image = images[0]
 		}
-		var parentArg any
-		if hasParent && parentID != 0 {
-			parentArg = parentID
+		candidates, _ := payload["guestIds"].([]any)
+		rid, guests, matched, saveErr := eatSaveReview(uid, storeID, dishID, parentID, rating, comment, image, images, candidates)
+		if errors.Is(saveErr, sql.ErrNoRows) {
+			fail(w, 409, "菜品或原评价已变更，请重新选择后提交；草稿未清除")
+			return
 		}
-		var storeArg any
-		if storeID != 0 {
-			storeArg = storeID
-		}
-		rid := execSQL("INSERT INTO eat_reviews (user_id, store_id, dish_id, parent_id, rating, comment, image, images, created_at) "+
-			"VALUES (?,?,?,?,?,?,?,?,?)",
-			uid, storeArg, dishID, parentArg, rating, comment, image, eatJSONString(images), nowMs())
-
-		guests := []int64{}
-		if parent == nil {
-			if raw, ok := payload["guestIds"].([]any); ok {
-				if len(raw) > 30 {
-					raw = raw[:30]
-				}
-				for _, g := range raw {
-					gid, ok := eatOptInt(g)
-					if !ok || gid == 0 || gid == uid {
-						continue
-					}
-					dup := false
-					for _, e := range guests {
-						if e == gid {
-							dup = true
-							break
-						}
-					}
-					if dup {
-						continue
-					}
-					if queryMap("SELECT id FROM users WHERE id = ? AND is_active = 1", gid) == nil {
-						continue
-					}
-					execSQL("INSERT OR IGNORE INTO eat_review_guests (review_id, user_id, created_at) VALUES (?,?,?)",
-						rid, gid, nowMs())
-					guests = append(guests, gid)
-				}
-			}
-		}
-
-		cur := eatPersonalTask(uid)
-		if cur == nil && !eatOverride(uid) {
-			cur = eatGlobalTask()
-		}
-		matched := cur != nil && asInt(cur["dish_id"]) == dishID
-		if parent == nil {
-			execUpdate("DELETE FROM eat_tasks WHERE owner_id = ?", uid)
-			if eatGlobalTask() != nil {
-				eatSetOverride(uid, true)
-			}
-		} else if matched {
-			execUpdate("DELETE FROM eat_tasks WHERE owner_id = ?", uid)
-			if cur["owner_id"] == nil {
-				eatSetOverride(uid, true)
-			}
+		if saveErr != nil {
+			fail(w, 500, "评价未保存，请重试")
+			return
 		}
 		rv := queryMap("SELECT * FROM eat_reviews WHERE id = ?", rid)
 		okJSON(w, map[string]any{
 			"ok":            true,
 			"review":        eatReviewOut(rv, uid),
-			"taskCompleted": matched || parent == nil,
+			"taskCompleted": matched,
 			"guests":        guests,
 		})
 	})
