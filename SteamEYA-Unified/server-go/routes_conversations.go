@@ -48,7 +48,7 @@ func registerConversationRoutes(a *App) {
 		msgs := make([]map[string]any, 0, len(rows))
 		for _, row := range rows {
 			if chatInRoom(uid, asStr(row["room"])) {
-				msgs = append(msgs, chatShapeMsg(a, row, u))
+				msgs = append(msgs, chatShapeMsgView(a, row, u, false))
 			}
 		}
 		chatOKJSON(w, map[string]any{"messages": msgs, "maxId": high, "recallCursor": asInt(bounds["seq"]),

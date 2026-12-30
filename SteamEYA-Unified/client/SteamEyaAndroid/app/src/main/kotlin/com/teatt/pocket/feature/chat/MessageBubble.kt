@@ -75,7 +75,7 @@ internal fun MessageBubble(
                 ai = contact.isAi, size = 38.dp)
         }
     }
-    Column(Modifier.fillMaxWidth().smoothSize().background(if (highlighted) colors.secondary.copy(alpha = .12f)
+    Column(Modifier.fillMaxWidth().then(if (message.thinking != null && message.id == 0L) Modifier else Modifier.smoothSize()).background(if (highlighted) colors.secondary.copy(alpha = .12f)
         else Color.Transparent).padding(horizontal = 8.dp, vertical = 6.dp)) {
         if (showTime) Text(timeLabel(message.createdAt), Modifier.align(Alignment.CenterHorizontally)
             .padding(top = 8.dp, bottom = 14.dp), fontSize = 11.sp, color = labelColor)
@@ -172,16 +172,21 @@ internal fun MessageBubble(
                         else -> {
                             val streaming = message.id == 0L && message.streamId.isNotBlank()
                             val text = if (streaming) message.content.ifEmpty { "正在思考" } + " ▍" else message.content
-                            Text(buildAnnotatedString {
-                                append(text)
-                                if (message.mentions.isNotEmpty()) {
-                                    Regex("@[^\\s@]+").findAll(text).forEach {
-                                        addStyle(SpanStyle(fontWeight = FontWeight.Bold, color = colors.secondary),
-                                            it.range.first, it.range.last + 1)
-                                    }
+                            Column {
+                                ThinkingCard(model, message)
+                                if (message.content.isNotEmpty() || message.thinking?.text.isNullOrBlank()) {
+                                    Text(buildAnnotatedString {
+                                        append(text)
+                                        if (message.mentions.isNotEmpty()) {
+                                            Regex("@[^\\s@]+").findAll(text).forEach {
+                                                addStyle(SpanStyle(fontWeight = FontWeight.Bold, color = colors.secondary),
+                                                    it.range.first, it.range.last + 1)
+                                            }
+                                        }
+                                    }, Modifier.padding(horizontal = 14.dp, vertical = 10.dp), fontSize = 16.sp,
+                                        lineHeight = 23.sp, color = if (mine) colors.onPrimaryContainer else colors.onSurface)
                                 }
-                            }, Modifier.padding(horizontal = 14.dp, vertical = 10.dp), fontSize = 16.sp,
-                                lineHeight = 23.sp, color = if (mine) colors.onPrimaryContainer else colors.onSurface)
+                            }
                         }
                     }
                 }

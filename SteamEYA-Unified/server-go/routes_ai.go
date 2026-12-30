@@ -48,12 +48,13 @@ var aiConfigDefaults = map[string]any{
 	"compress_model":              "",
 
 	// 模型能力与选择
-	"models":               []any{},
-	"enabled_models":       []any{}, // 管理员勾选的前台可选模型（有序）；为空时回退为默认模型一条
-	"model_context_window": 100000000,
-	"model_max_output":     60000,
-	"reasoning_effort":     "",
-	"effort_styles":        map[string]any{}, // 推理等级滑块样式：模型 id → 样式 id（空=自动）
+	"models":                   []any{},
+	"enabled_models":           []any{}, // 管理员勾选的前台可选模型（有序）；为空时回退为默认模型一条
+	"model_context_window":     100000000,
+	"model_max_output":         60000,
+	"reasoning_effort":         "",
+	"thinking_display_enabled": true, "thinking_group_enabled": true, "thinking_model_modes": map[string]any{},
+	"effort_styles": map[string]any{}, // 推理等级滑块样式：模型 id → 样式 id（空=自动）
 
 	// 刷题模式（私聊）
 	"quiz_enabled":            true,
@@ -214,6 +215,9 @@ func aiSaveConfig(patch map[string]any) map[string]any {
 	if asInt(cfg["model_max_output"]) <= 0 {
 		cfg["model_max_output"] = aiDefaultMaxOutput
 	}
+	cfg["thinking_display_enabled"] = aiBool(cfg["thinking_display_enabled"])
+	cfg["thinking_group_enabled"] = aiBool(cfg["thinking_group_enabled"])
+	cfg["thinking_model_modes"] = aiModelThinkingModes(cfg["thinking_model_modes"])
 	cfg["effort_styles"] = aiEffortStylesSanitize(cfg["effort_styles"])
 	setSetting("ai_config", aiJSONString(cfg))
 	name := strings.TrimSpace(asStr(cfg["name"]))

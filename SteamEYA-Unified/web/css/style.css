@@ -1127,3 +1127,20 @@ html[data-theme="light"] .re-effort[data-re-runner="deepseek-winter"] .re-effort
 html[data-theme="dark"] .re-effort[data-re-runner="deepseek-winter"] .re-effort-flare{opacity:.42}
 
 .search-applied{display:flex;gap:7px;align-items:center;justify-content:space-between;flex-wrap:wrap;margin:6px 0;color:var(--text-secondary, #777);font-size:12px;overflow-wrap:anywhere}.search-applied[hidden]{display:none}.search-applied span{min-width:0;flex:1}.search-applied button{flex-shrink:0}
+
+/* 公共思考摘要与正文同属一条消息；折叠后不占用正文宽度与读屏焦点。 */
+.ai-thinking-card{white-space:normal;max-width:100%;min-width:0;line-height:1.5;font-size:13px}
+.ai-thinking-toggle{display:inline-flex;align-items:center;gap:7px;max-width:100%;padding:5px 8px;margin:0 0 3px;min-height:36px;border:1px solid var(--line);border-radius:8px;background:var(--panel-soft);color:inherit;font:inherit;cursor:pointer;touch-action:manipulation}
+.ai-thinking-toggle:focus-visible{outline:2px solid var(--primary);outline-offset:2px}
+.ai-thinking-title{font-weight:600}
+.ai-thinking-time,.ai-thinking-caption,.ai-thinking-note{font-size:12px;color:var(--muted)}
+.ai-thinking-time:empty{display:none}
+.ai-thinking-caret{font-size:18px;line-height:1;transform-origin:center}
+.ai-thinking-toggle[aria-expanded="true"] .ai-thinking-caret{transform:rotate(90deg)}
+.ai-thinking-panel{min-width:0;max-width:100%;max-height:min(28vh,14rem);overflow:auto;overscroll-behavior:contain;padding:4px 8px;margin:3px 0 8px;border-inline-start:2px solid var(--primary);line-height:1.65}
+.ai-thinking-panel[hidden],.ai-thinking-note[hidden],.ai-stream-answer[hidden]{display:none!important}
+.ai-thinking-text,.ai-stream-answer{white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word}
+.ai-thinking-caption{margin-bottom:4px}
+.ai-thinking-note{margin-top:6px}
+.msg.streaming .bubble:has(.ai-thinking-card)::after{display:none}
+@media(max-width:600px){.ai-thinking-toggle{min-height:44px}}

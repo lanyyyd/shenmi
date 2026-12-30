@@ -323,6 +323,9 @@ func chatThumbURL(a *App, p string) any {
 
 // chatShapeMsg 与 Python chat_logic.shape_msg 对齐。
 func chatShapeMsg(a *App, r map[string]any, viewer User) map[string]any {
+	return chatShapeMsgView(a, r, viewer, true)
+}
+func chatShapeMsgView(a *App, r map[string]any, viewer User, includeSummary bool) map[string]any {
 	recalled := asBool(r["recalled"])
 	isAdmin := viewer != nil && asBool(viewer["is_admin"])
 	isSender := viewer != nil && asInt(r["from_id"]) == asInt(viewer["id"])
@@ -372,6 +375,15 @@ func chatShapeMsg(a *App, r map[string]any, viewer User) map[string]any {
 			out["content"] = ""
 		}
 	}
+	if sid := asStr(r["ai_stream_id"]); sid != "" && viewer != nil && chatInRoom(asInt(viewer["id"]), asStr(r["room"])) {
+		out["streamId"] = sid
+		if !recalled && includeSummary {
+			var v aiPublicThinking
+			if raw := asStr(r["ai_thinking"]); raw != "" && json.Unmarshal([]byte(raw), &v) == nil && v.Text != "" {
+				out["thinking"] = &v
+			}
+		}
+	}
 	if isSender && asStr(r["send_key"]) != "" {
 		out["clientMessageId"] = asStr(r["send_key"])
 	}
@@ -397,6 +409,13 @@ func chatInsertChat(a *App, fromID int64, msgType, content string, file map[stri
 func chatInsertWithKey(a *App, fromID int64, msgType, content string, file map[string]any,
 	toID *int64, mentions string, createdAt int64, key string) map[string]any {
 
+	return chatInsertMeta(a, fromID, msgType, content, file, toID, mentions, createdAt, key, "", nil)
+}
+func chatInsertMeta(a *App, fromID int64, msgType, content string, file map[string]any, toID *int64, mentions string, createdAt int64, key, sid string, thinking *aiPublicThinking) map[string]any {
+	var summaryJSON string
+	if thinking != nil && thinking.Text != "" {
+		summaryJSON = aiJSONString(thinking)
+	}
 	me := queryMap("SELECT * FROM users WHERE id = ?", fromID)
 	room := "group"
 	if toID != nil {
@@ -436,9 +455,9 @@ func chatInsertWithKey(a *App, fromID int64, msgType, content string, file map[s
 		toArg = *toID
 	}
 	result, err := db.Exec(`INSERT INTO messages (room, from_id, to_id, type, content, file_path, file_name, file_size,
-        mentions, created_at, install_id, client_msg_id, synced,send_key) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        mentions, created_at, install_id, client_msg_id, synced,send_key,ai_stream_id,ai_thinking) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         ON CONFLICT(from_id,send_key) WHERE send_key<>'' DO NOTHING`,
-		room, fromID, toArg, msgType, content, fileURL, fileName, fileSize, mentions, ts, installID, clientMsgID, synced, key)
+		room, fromID, toArg, msgType, content, fileURL, fileName, fileSize, mentions, ts, installID, clientMsgID, synced, key, sid, summaryJSON)
 	if err != nil {
 		return nil
 	}
@@ -475,6 +494,12 @@ func chatInsertWithKey(a *App, fromID int64, msgType, content string, file map[s
 		"fileName":   fileName,
 		"fileSize":   fileSize,
 		"createdAt":  ts,
+	}
+	if sid != "" {
+		payload["streamId"] = sid
+	}
+	if summaryJSON != "" {
+		payload["thinking"] = thinking
 	}
 	if key != "" {
 		payload["clientMessageId"] = key
@@ -1225,7 +1250,7 @@ func registerChatRoutes(a *App) {
 		}
 		msgs := make([]map[string]any, 0, len(rows))
 		for _, row := range rows {
-			msgs = append(msgs, chatShapeMsg(a, row, u))
+			msgs = append(msgs, chatShapeMsgView(a, row, u, false))
 		}
 		chatOKJSON(w, map[string]any{
 			"messages": msgs, "count": len(rows),

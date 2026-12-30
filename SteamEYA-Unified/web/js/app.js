@@ -938,6 +938,7 @@ function applyRecall(m) {
   el.dataset.recalled = '1';
   const isSelf = ME && Number(el.dataset.fromId) === ME.id;
   const body = el.querySelector('.msg-body'); if (!body) return;
+  body.querySelector('.ai-thinking-card')?.remove();
   const inviteCard=body.querySelector('.eat-invite-card');
   if(inviteCard){window.EatInviteCards?.recalled(m.id);inviteCard.replaceWith(document.createTextNode('同行邀请已撤回'));}
   const timeEl = body.querySelector('.msg-time');
@@ -1074,6 +1075,11 @@ function connectWS() {
     if (m.type === 'ready') {
       const reconnecting = wsEverReady;
       wsReady = true; wsEverReady = true;
+      // Cookie may have changed in another tab. Never reuse a previous account's timeline or pending streams.
+      if (ME?.id && Number(ME.id)!==Number(m.userId)) {
+        clearAiState(); $('msgs').replaceChildren(); WS=null; socket.close(); location.reload(); return;
+      }
+      if(aiOwner!==Number(m.userId)){ clearAiState(); aiOwner=Number(m.userId); }
       ME = { ...ME, id: m.userId, username: m.username, nickname: m.nickname };
       updateHead(); loadUnread();
       retryUnconfirmedSends(); // uploads may even have finished before the first ready frame
@@ -1520,6 +1526,7 @@ function renderHistoryMessages(list) {
   const unique = new Map();
   list.forEach(m => unique.set(Number(m.id), m));
   [...unique.values()].sort(compareChatMessages).forEach(m => {
+    reconcileAiStreams(m);
     const el = buildMsgEl(m);
     box.appendChild(el);
     if (recentRecalls.has(Number(m.id)) && !m.recalled) applyRecall({ id: m.id });
@@ -1939,6 +1946,10 @@ function buildMsgEl(m) {
       ${quizActionsHTML(m, isSelf, mtype)}
       <div class="msg-time">${time}${isSelf ? `<span class="msg-read">${readLabelFor(m.id, m.createdAt)}</span>` : ''}</div>
     </div>`;
+  if(!m.recalled && mtype==='text' && !hasInvite && window.AiThinking){
+    const thinking=AiThinking.normalize(m.thinking),room=m.room||currentRoom;
+    if(thinking)AiThinking.render(el.querySelector('.bubble'),{thinking,key:AiThinking.messageKey(ME?.id,room,m.id),room,live:false});
+  }
   if(hasInvite) window.EatInviteCards.bind(el.querySelector('.eat-invite-card'),m);
   return el;
 }
@@ -2022,74 +2033,171 @@ function mentionHitsMe(m) {
 }
 /* ---------------- 小火人流式回复 ---------------- */
 function removeAiStream(id) {
-  const rec = aiStreams.get(id);
-  if (!rec) return;
-  if (rec.el) rec.el.remove();
+  const rec=aiStreams.get(id);
+  if(rec?.el)rec.el.remove();
   aiStreams.delete(id);
 }
+const finishedAiStreams=new Set();
+let aiPaintTimer=0, aiPaintTime=0, aiOwner=0;
+function clearAiState() {
+  aiStreams.forEach((_,sid)=>removeAiStream(sid));
+  aiCompressions.forEach(r=>r.el?.remove()); aiCompressions.clear();
+  finishedAiStreams.clear(); window.AiThinking?.reset();
+  clearTimeout(aiPaintTimer); aiPaintTimer=0;
+}
 function markAiStreamsDisconnected() {
-  aiStreams.forEach(rec => { rec.interrupted = true; });
+  aiStreams.forEach(rec=>{rec.interrupted=true;});
   aiCompressions.clear();
-  $('msgs').querySelectorAll('.ai-compress-hint').forEach(el => el.remove());
-  if (!historyMode && !historyLoading) renderAiStreams();
+  $('msgs').querySelectorAll('.ai-compress-hint').forEach(el=>el.remove());
+  if(!historyMode&&!historyLoading)renderAiStreams();
 }
 function reconcileAiStreams(m) {
-  aiStreams.forEach((rec, sid) => {
-    if (!rec.interrupted || rec.room !== m.room || Number(rec.start.fromId) !== Number(m.fromId)) return;
-    if (Number(m.createdAt) >= Number(rec.start.createdAt) && rec.text && String(m.content || '').startsWith(rec.text)) removeAiStream(sid);
+  const room=m.room || currentRoom;
+  if(m.streamId){
+    window.AiThinking?.transfer(ME?.id,room,m.streamId,m.id);
+    removeAiStream(m.streamId);
+    finishedAiStreams.add(m.streamId);
+    if(finishedAiStreams.size>1000)finishedAiStreams.delete(finishedAiStreams.values().next().value);
+    return;
+  }
+  // 旧网关的历史没有 streamId，只用兼容路径处理旧的纯正文流，不能靠相同前缀猜测摘要所属消息。
+  aiStreams.forEach((rec,sid)=>{
+    if(!rec.thinking && rec.interrupted && rec.room===room && Number(rec.start.fromId)===Number(m.fromId)
+        && Number(m.createdAt)>=Number(rec.start.createdAt) && rec.text && String(m.content||'').startsWith(rec.text)) removeAiStream(sid);
   });
 }
+function scheduleAiPaint(timer=false) {
+  if(document.hidden || historyMode || historyLoading) return;
+  const delay=timer?1000:Math.max(0,90-(performance.now()-aiPaintTime));
+  // A new frame must not wait for the idle 1-second elapsed-time tick.
+  if(aiPaintTimer && performance.now()+delay>=aiPaintTimerDue) return;
+  clearTimeout(aiPaintTimer);
+  aiPaintTimerDue=performance.now()+delay;
+  aiPaintTimer=setTimeout(()=>{
+    aiPaintTimer=0;
+    if(document.hidden || historyMode || historyLoading)return;
+    aiPaintTime=performance.now();
+    const stick=autoStick;
+    const box=$('msgs');
+    // Only run an anchor lookup while reading older messages with an active visible stream.
+    let anchor=null;
+    if(!stick&&!timer&&box && box.querySelector('.streaming'))anchor=pickAnchor(box);
+    const painted=renderAiStreams();
+    if(painted&&stick&&!timer)scrollBottom();
+    else if(anchor?.el.isConnected){
+      const offset=anchor.el.getBoundingClientRect().top-box.getBoundingClientRect().top-anchor.top;
+      if(Math.abs(offset)>1){programmaticScrollAt=performance.now();box.scrollTop+=offset;}
+    }
+  },delay);
+}
+let aiPaintTimerDue=0;
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)scheduleAiPaint();});
 function renderAiStreams() {
-  if (historyMode || historyLoading) return;
-  const box = $('msgs');
-  aiCompressions.forEach((rec, sid) => {
-    if (rec.room !== currentRoom) return;
-    if (!rec.el || !rec.el.isConnected) {
-      rec.el = document.createElement('div'); rec.el.className = 'ai-compress-hint';
-      rec.el.textContent = '（小火人正在整理上下文…）';
-      box.appendChild(rec.el);
+  if(historyMode||historyLoading||document.hidden)return false;
+  const box=$('msgs');
+  let visible=false,running=false;
+  aiCompressions.forEach(rec=>{
+    if(rec.room!==currentRoom)return;
+    if(!rec.el||!rec.el.isConnected){
+      rec.el=document.createElement('div'); rec.el.className='ai-compress-hint';
+      rec.el.textContent='（小火人正在整理上下文…）'; box.appendChild(rec.el); visible=true;
     }
   });
-  aiStreams.forEach((rec, sid) => {
-    if (rec.room !== currentRoom) return;
-    if (!rec.el || !rec.el.isConnected) {
-      const empty = box.querySelector('.empty-tip'); if (empty) empty.remove();
-      const m = rec.start;
-      rec.el = buildMsgEl({
-        id: 'stream-' + sid, fromId: m.fromId, fromName: m.fromName || getAiName(),
-        fromAvatar: m.fromAvatar || (AI_INFO && AI_INFO.avatar) || '', fromLevel: 0,
-        msgType: 'text', content: '', createdAt: m.createdAt || Date.now()
-      });
-      rec.el.classList.add('streaming'); rec.el.dataset.streamId = String(sid);
-      box.appendChild(rec.el);
+  aiStreams.forEach((rec,sid)=>{
+    if(rec.room!==currentRoom || Number(ME?.id)!==rec.owner)return;
+    visible=true;
+    if(!rec.el||!rec.el.isConnected){
+      box.querySelector('.empty-tip')?.remove();
+      const m=rec.start;
+      rec.el=buildMsgEl({id:'stream-'+sid,fromId:m.fromId,fromName:m.fromName||getAiName(),
+        fromAvatar:m.fromAvatar||(AI_INFO&&AI_INFO.avatar)||'',msgType:'text',content:'',createdAt:m.createdAt||Date.now()});
+      rec.el.classList.add('streaming');rec.el.dataset.streamId=sid;
+      const b=rec.el.querySelector('.bubble');
+      rec.answer=document.createElement('div');rec.answer.className='ai-stream-answer';
+      rec.answerNode=document.createTextNode('');rec.answer.append(rec.answerNode);b.append(rec.answer);
+      rec.statusEl=document.createElement('div');rec.statusEl.className='stream-status';b.append(rec.statusEl);
+      box.appendChild(rec.el); rec.prevAnswer=null;
     }
-    const bubble = rec.el.querySelector('.bubble');
-    if (!bubble) return;
-    if (rec.text || rec.error) bubble.innerHTML = renderContent({ content: rec.text || rec.error });
-    else bubble.innerHTML = '<span class="stream-thinking">正在思考…</span>';
-    const old = rec.el.querySelector('.stream-status'); if (old) old.remove();
-    if (rec.interrupted || rec.error) {
-      const status = document.createElement('div'); status.className = 'stream-status';
-      status.textContent = rec.interrupted ? '连接中断，最终回复待同步' : '回复异常，等待服务器结果';
-      bubble.appendChild(status);
+    const t=rec.thinking;
+    const bodyText=rec.text||rec.error||(t?.text?'':'正在思考…');
+    if(rec.prevAnswer!==bodyText){
+      if(rec.prevAnswer && bodyText.startsWith(rec.prevAnswer))rec.answerNode.appendData(bodyText.slice(rec.prevAnswer.length));
+      else rec.answerNode.data=bodyText;
+      rec.prevAnswer=bodyText;rec.answer.hidden=!bodyText;
+      rec.answer.classList.toggle('stream-thinking',!rec.text&&!rec.error);
     }
+    const stateText=rec.interrupted?'连接中断，最终回复待同步':(rec.error?'回复异常，等待服务器结果':'');
+    if(rec.statusEl.textContent!==stateText)rec.statusEl.textContent=stateText;
+    rec.statusEl.hidden=!stateText;
+    if(t?.text){
+      window.AiThinking?.render(rec.el.querySelector('.bubble'),{thinking:t,key:window.AiThinking.streamKey(rec.owner,rec.room,sid),
+        live:true,room:rec.room,disconnected:rec.interrupted,elapsedMs:rec.baseMs+Math.max(0,performance.now()-rec.clock)});
+      if(t.status==='streaming'&&!rec.interrupted)running=true;
+    }else window.AiThinking?.render(rec.el.querySelector('.bubble'),null);
   });
+  if(running)scheduleAiPaint(true);
+  return visible;
 }
 function onAiStream(m) {
-  const sid = m.streamId; if (!sid) return;
-  if (m.phase === 'compress') {
-    if (m.stage === 'start') aiCompressions.set(sid, { room: m.room, el: null });
-    else { const rec = aiCompressions.get(sid); if (rec && rec.el) rec.el.remove(); aiCompressions.delete(sid); }
-  } else if (m.phase === 'start') {
-    aiStreams.set(sid, { room: m.room, start: m, el: null, text: '', error: '', interrupted: false });
-    if (aiStreams.size > 100) removeAiStream(aiStreams.keys().next().value);
-  } else {
-    const rec = aiStreams.get(sid); if (!rec) return;
-    if (m.phase === 'delta') { rec.text += m.text || ''; rec.interrupted = false; }
-    else if (m.phase === 'error') rec.error = m.text || '（出错了）';
+  const sid=m.streamId, owner=Number(ME?.id);
+  if(!owner || typeof sid!=='string' || !sid || sid.length>160) return;
+  if(aiOwner!==owner){clearAiState();aiOwner=owner;}
+  if(finishedAiStreams.has(sid))return;
+  const visibleRoom=room=>room==='group'||(/^pm:\d+:\d+$/.test(room||'') && room.split(':').slice(1).some(v=>Number(v)===owner));
+  if(m.phase==='compress'){
+    if(!visibleRoom(m.room))return;
+    if(m.stage==='start')aiCompressions.set(sid,{room:m.room,el:null});
+    else{aiCompressions.get(sid)?.el?.remove();aiCompressions.delete(sid);}
+    if(m.room===currentRoom)scheduleAiPaint();
+    return;
   }
-  renderAiStreams();
-  if (!historyMode && !historyLoading && autoStick && !document.hidden) scrollBottom();
+  let rec=aiStreams.get(sid);
+  const seq=Number(m.seq)||0;
+  if(rec && seq && seq<=rec.seq && !(m.phase==='snapshot' && seq===rec.seq && rec.interrupted))return;
+  if(m.phase==='start' || m.phase==='snapshot'){
+    if(!visibleRoom(m.room)||!Number(m.fromId)||(rec&&rec.room!==m.room))return;
+    if(m.room!=='group' && (m.room!==pmRoom(owner,Number(m.fromId)) || (m.toId!=null && Number(m.toId)!==owner)))return;
+    if(m.room==='group' && m.toId!=null)return;
+    if(!rec){
+      rec={room:m.room,owner,start:m,text:'',error:'',thinking:null,el:null,interrupted:false,clock:performance.now(),baseMs:0,seq:0};
+      aiStreams.set(sid,rec);
+      if(aiStreams.size>100)removeAiStream(aiStreams.keys().next().value);
+    }else if(m.phase==='start') return;
+    if(m.phase==='snapshot'){
+      rec.text=typeof m.text==='string'?m.text:'';
+      rec.thinking=window.AiThinking?.normalize(m.thinking);
+      rec.clock=performance.now();rec.baseMs=rec.thinking?.durationMs||0;rec.interrupted=false;
+      rec.error=typeof m.error==='string'?m.error:'';
+    }
+  }else{
+    if(!rec||rec.owner!==owner||(m.room && rec.room!==m.room))return;
+    const elapsed=()=>rec.baseMs+Math.max(0,performance.now()-rec.clock);
+    if(m.phase==='thinking'){
+      rec.thinking=window.AiThinking?.append(rec.thinking,m.text);
+      if(rec.thinking&&m.truncated)rec.thinking.truncated=true;
+      if(Number.isFinite(m.durationMs)&&m.durationMs>=0){rec.baseMs=m.durationMs;rec.clock=performance.now();}
+      rec.interrupted=false;
+    }else if(m.phase==='thinking_end'){
+      if(rec.thinking){
+        rec.thinking.status=m.status==='interrupted'?'interrupted':'completed';
+        rec.thinking.durationMs=Number.isFinite(m.durationMs)?Math.max(0,m.durationMs):elapsed();
+        rec.thinking.truncated ||= !!m.truncated;
+      }
+    }else if(m.phase==='delta' || m.phase==='error'){
+      if(rec.thinking?.status==='streaming'){
+        rec.thinking.status=m.phase==='error'?'interrupted':'completed';rec.thinking.durationMs=elapsed();
+      }
+      if(m.phase==='delta'){rec.text+=typeof m.text==='string'?m.text:'';rec.interrupted=false;}
+      else rec.error=typeof m.text==='string'?m.text:'回复失败';
+    }else if(m.phase==='discard'){
+      removeAiStream(sid);finishedAiStreams.add(sid);
+      if(finishedAiStreams.size>1000)finishedAiStreams.delete(finishedAiStreams.values().next().value);
+      if(rec.room===currentRoom)toast('这条回复未能保存，请重试');
+      return;
+    }else return;
+  }
+  if(seq>rec.seq)rec.seq=seq;
+  if(rec.room===currentRoom)scheduleAiPaint();
 }
 /* ---------------- 小火人私聊：设置 / 模型与推理等级 ---------------- */
 function fmtNum(n) { return Number(n || 0).toLocaleString('en-US'); }
@@ -2510,8 +2618,7 @@ function onIncoming(m, replay = false) {
   if (!m || !m.room || !m.id) return;
   recordHigh(m);
   resolvePendingByMessage(m);
-  if (m.streamId) removeAiStream(m.streamId);
-  // 断线补收的正式回复可能没有流 ID，用同一会话和完整文本匹配已中断的临时气泡。
+  // 正式回复 / 历史游标补拉都由持久化的 streamId 精确替换临时气泡。
   reconcileAiStreams(m);
   const id = String(m.id);
   const already = seenIncoming.has(id);

@@ -22,12 +22,15 @@ type wsClient struct {
 }
 
 func (c *wsClient) send(v any) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.sendLocked(v)
+}
+func (c *wsClient) sendLocked(v any) {
 	raw, err := json.Marshal(v)
 	if err != nil {
 		return
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	_ = c.conn.WriteMessage(websocket.TextMessage, raw)
 }
 

@@ -16,10 +16,11 @@ import (
 
 // App 承载全局依赖与路由表，所有业务模块通过 registerXRoutes(a) 挂载。
 type App struct {
-	cfg   *Config
-	mux   *http.ServeMux
-	hub   *Hub
-	start time.Time
+	liveAI aiLiveRegistry
+	cfg    *Config
+	mux    *http.ServeMux
+	hub    *Hub
+	start  time.Time
 }
 
 func newApp(cfg *Config) *App {

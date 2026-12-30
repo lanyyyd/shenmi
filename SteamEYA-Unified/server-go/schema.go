@@ -131,6 +131,8 @@ CREATE TABLE IF NOT EXISTS messages (
     install_id   TEXT DEFAULT '',
     client_msg_id TEXT DEFAULT '',
     send_key     TEXT DEFAULT '',
+    ai_stream_id TEXT NOT NULL DEFAULT '',
+    ai_thinking TEXT NOT NULL DEFAULT '',
     synced       INTEGER DEFAULT 1
 );
 CREATE INDEX IF NOT EXISTS idx_msg_room ON messages(room, id);

@@ -90,11 +90,10 @@ class ChatModel(
     internal val invites = InviteDeck(scope, me, session.token)
     internal val ai = PrivateAi(api)
     internal val compressing = mutableStateMapOf<String, String>()
-    internal val streamOrder = mutableStateMapOf<String, Long>()
-    private var nextStream = 0L
-    private val finishedStreams = linkedSetOf<String>()
+    internal val aiStreams = AiStreamDeck(me, android.os.SystemClock::elapsedRealtime)
+    internal val streamOrder get() = aiStreams.order
     private val quizRequests = mutableSetOf<Long>()
-    val streams = mutableStateMapOf<String, ChatMessage>()
+    val streams get() = aiStreams.streams
     val packets = mutableStateMapOf<Long, JsonObject>()
     val tombstones = mutableStateMapOf<Long, Boolean>()
     val peerReads = mutableStateMapOf<String, ReadPosition>()
@@ -142,6 +141,7 @@ class ChatModel(
     fun close() {
         if (!root.isActive) return
         val savedDrafts = drafts
+        aiStreams.clearAccount()
         sockets.stop()
         invites.clear()
         root.cancel()
@@ -196,13 +196,21 @@ class ChatModel(
         }
     }
 
+    private var reconnectCleanup: Job? = null
     private fun onState(value: Connection) {
+        reconnectCleanup?.cancel()
         connection = value
-        if (value == Connection.CONNECTED) invites.refreshVisible()
+        if (value == Connection.CONNECTED) {
+            invites.refreshVisible()
+            if (aiStreams.disconnected.isNotEmpty()) reconnectCleanup = scope.launch {
+                delay(15_000); aiStreams.retireUnrestored()
+            }
+        }
         if (value == Connection.EXPIRED) invites.clear()
         queue.connection(value == Connection.CONNECTED, extended)
         if (value == Connection.RETRYING || value == Connection.EXPIRED) {
-            streams.clear(); compressing.clear(); streamOrder.clear()
+            aiStreams.suspendConnection(); compressing.clear()
+            if (value == Connection.EXPIRED) aiStreams.clearAccount()
             if (value == Connection.EXPIRED) notice("登录已过期，请重新登录")
         }
     }
@@ -251,9 +259,7 @@ class ChatModel(
         val saved = try { store.insert(mapped, cursors) } finally { confirming = emptyMap() }
         saved.forEach { message ->
             if (message.streamId.isNotEmpty()) {
-                streams.remove(message.streamId); streamOrder.remove(message.streamId); compressing.remove(message.streamId)
-                finishedStreams.add(message.streamId)
-                if (finishedStreams.size > 200) finishedStreams.remove(finishedStreams.first())
+                aiStreams.finish(message); compressing.remove(message.streamId)
             }
             summarize(message)
         }
@@ -335,24 +341,15 @@ class ChatModel(
 
     private fun stream(data: JsonObject) {
         val key = data.str("streamId")
-        if (key.isBlank() || key in finishedStreams) return
+        if (key.isBlank()) return
         when (data.str("phase")) {
             "compress" -> {
                 val target = data.str("room")
-                if (target.peer(me) == null) return
+                if (target.peer(me) == null || aiStreams.isFinished(target,key)) return
                 if (data.str("stage") == "start") compressing[key] = target else compressing.remove(key)
             }
-            "start" -> {
-                val m = ChatMessage.parse(data)
-                if (m.room.visibleTo(me) && key !in streams) {
-                    streamOrder[key] = ++nextStream
-                    streams[key] = m
-                }
-            }
-            "delta", "error" -> {
-                val old = streams[key] ?: return
-                streams[key] = old.copy(content = old.content + data.str("text"))
-            }
+            else -> if (aiStreams.frame(data) && foreground && conversationVisible && room == data.str("room"))
+                notice("这条回复未能保存，请重试")
         }
     }
 

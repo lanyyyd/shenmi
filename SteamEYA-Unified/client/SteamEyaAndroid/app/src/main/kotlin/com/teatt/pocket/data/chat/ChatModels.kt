@@ -108,7 +108,8 @@ data class ChatMessage(
     val clientId: String = "",
     val streamId: String = "",
     // Server-minted message extension. Never inferred from someone's text.
-    val eatInviteId: Long = 0
+    val eatInviteId: Long = 0,
+    val thinking: PublicThinking? = null
 ) {
     val position get() = ReadPosition(createdAt, id)
     val key get() = when {
@@ -130,7 +131,7 @@ data class ChatMessage(
     fun mentions(me: Int) = room == HALL && ("all" in mentions || me.toString() in mentions)
 
     fun recalledFor(me: Int) = copy(
-        recalled = true, eatInviteId = 0, content = if (fromId == me && kind == "text" && eatInviteId == 0L) content else "",
+        recalled = true, thinking = null, eatInviteId = 0, content = if (fromId == me && kind == "text" && eatInviteId == 0L) content else "",
         filePath = "", fileThumb = "", fileName = "", fileSize = 0, mentions = emptyList(), packet = null
     )
 
@@ -172,6 +173,8 @@ data class ChatMessage(
                 fileSize = j.long("fileSize"), packet = j["redpacket"] as? JsonObject,
                 packetId = if (type == "redpacket") j.long("redpacketId").takeIf { it > 0 } ?: j.long("content") else 0,
                 recalled = j.yes("recalled"), clientId = j.str("clientMessageId"), streamId = j.str("streamId"),
+                thinking = if (type == "text" && !j.yes("recalled"))
+                    (j["thinking"] as? JsonObject)?.let { PublicThinking.parse(it) } else null,
                 eatInviteId = (j["eatInviteId"] as? JsonPrimitive)?.takeUnless { it.isString }?.longOrNull
                     ?.takeIf { it > 0 && it == j.long("id") && type == "text" && !j.yes("recalled") } ?: 0L
             )

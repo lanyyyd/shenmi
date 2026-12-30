@@ -14,6 +14,7 @@
   var MODEL_META = {};
   var ENABLED_MODELS = [];
   var EFFORT_STYLES = {};
+  var THINKING_MODES = Object.create(null), thinkingSupported=false;
   var EFFORT_STYLE_OPTIONS = [
     ['', '自动（按模型匹配）'],
     ['off', '普通滑块（无角色）'],
@@ -101,6 +102,17 @@
         '</div>' +
       '</div>' +
     '</section>' +
+
+    /* 前台公开摘要；这不是推理强度设置。 */
+    '<section class="panel" id="thinkingSection" hidden>' +
+      '<div class="panel-h"><h2>深度思考卡片</h2><span class="sub">网页与安卓聊天室</span></div>' +
+      '<div class="panel-b">' +
+        '<p class="adm-hint">只显示模型接口明确提供的公开思考摘要。没有摘要就直接显示回答，不影响模型的推理强度。</p>' +
+        '<div class="adm-field">' + switchRow('thinking_display_enabled','展示公开思考摘要') + '</div>' +
+        '<div class="adm-field">' + switchRow('thinking_group_enabled','群聊 @ 时也展示（默认折叠）') + '</div>' +
+        '<div class="adm-field"><label>按模型设置</label><div id="thinkingModelsBox"></div>' +
+          '<p class="adm-hint">一般选「接收公开摘要」即可。仅当网关文档明确支持 OpenRouter 摘要请求时选择第三项；不支持的网关可能拒绝该请求。</p></div>' +
+      '</div></section>' +
 
     /* 人设 */
     '<section class="panel">' +
@@ -256,7 +268,33 @@
   }
 
   /* ---------------- 前台可选模型 ---------------- */
+  function renderThinkingModels() {
+    var box=$('thinkingModelsBox'); if(!box)return;
+    var ids=Array.from(new Set([String(($('model')||{}).value||'').trim()].concat(ENABLED_MODELS).filter(Boolean)));
+    box.replaceChildren();
+    if (!ids.length){box.textContent='选择上方的默认模型或添加前台可选模型后可以设置。';return;}
+    ids.forEach(function(id){
+      var row=document.createElement('label');row.className='adm-toolbar';row.style.marginBottom='8px';
+      var label=document.createElement('span');label.textContent=id;label.style.overflowWrap='anywhere';row.appendChild(label);
+      var sel=document.createElement('select');sel.className='adm-select';sel.style.width='auto';sel.style.maxWidth='100%';sel.setAttribute('data-thinking-model',id);
+      [['public_summary','接收公开摘要（默认）'],['off','不显示摘要'],['openrouter_summary','请求 OpenRouter 公开摘要']].forEach(function(pair){
+        var o=document.createElement('option');o.value=pair[0];o.textContent=pair[1];sel.appendChild(o);
+      });
+      sel.value=THINKING_MODES[id]||'public_summary';
+      sel.disabled=!isSwitchOn('thinking_display_enabled');
+      sel.addEventListener('change',function(){if(sel.value==='public_summary')delete THINKING_MODES[id];else THINKING_MODES[id]=sel.value;});
+      row.appendChild(sel);box.appendChild(row);
+    });
+  }
+  function refreshThinkingControls(){
+    var section=$('thinkingSection');if(!section)return;
+    section.hidden=!thinkingSupported;
+    var group=$('thinking_group_enabled');if(group)group.disabled=!isSwitchOn('thinking_display_enabled');
+    if(thinkingSupported)renderThinkingModels();
+  }
+
   function renderEnabledModels() {
+    refreshThinkingControls();
     var box = $('enabledModelsBox'); if (!box) return;
     var ids = Object.keys(MODEL_META);
     ENABLED_MODELS.forEach(function (id) { if (ids.indexOf(id) < 0) ids.push(id); });
@@ -367,6 +405,15 @@
       if (el) el.value = (c[k] != null ? c[k] : '');
     });
     BOOL_FIELDS.forEach(function (k) { setSwitch(k, !!c[k]); });
+    thinkingSupported=Object.prototype.hasOwnProperty.call(c,'thinking_display_enabled');
+    setSwitch('thinking_display_enabled',c.thinking_display_enabled===true);
+    setSwitch('thinking_group_enabled',c.thinking_group_enabled===true);
+    THINKING_MODES=Object.create(null);
+    if(c.thinking_model_modes && typeof c.thinking_model_modes==='object'){
+      Object.keys(c.thinking_model_modes).forEach(function(id){
+        var v=c.thinking_model_modes[id];if(v==='off'||v==='openrouter_summary')THINKING_MODES[id]=v;
+      });
+    }
     var eff = $('reasoning_effort');
     if (eff) eff.value = (c.reasoning_effort || '');
 
@@ -417,6 +464,7 @@
     var modelEl = $('model');
     if (modelEl) modelEl.value = id;
     applyModelMeta(id);
+    refreshThinkingControls();
   }
 
   async function fetchModels() {
@@ -478,6 +526,11 @@
       body[k] = n;
     }
     body.api_key = ($('api_key').value != null ? $('api_key').value : '');
+    if(thinkingSupported){
+      body.thinking_display_enabled=isSwitchOn('thinking_display_enabled');
+      body.thinking_group_enabled=isSwitchOn('thinking_group_enabled');
+      body.thinking_model_modes=Object.assign(Object.create(null),THINKING_MODES);
+    }
     body.reasoning_effort = $('reasoning_effort').value || '';
     body.enabled_models = ENABLED_MODELS.slice();
     body.effort_styles = Object.assign({}, EFFORT_STYLES);
@@ -588,6 +641,10 @@
       });
     });
 
+    ['thinking_display_enabled','thinking_group_enabled'].forEach(function(id){
+      $(id).setAttribute('aria-label',id==='thinking_display_enabled'?'展示公开思考摘要':'群聊展示公开摘要');
+      $(id).addEventListener('click',function(){setSwitch(id,!isSwitchOn(id));refreshThinkingControls();});
+    });
     $('keyToggle').addEventListener('click', toggleKey);
     $('clearKeyBtn').addEventListener('click', clearKey);
     $('fetchModelsBtn').addEventListener('click', fetchModels);
@@ -598,6 +655,7 @@
       var id = String(modelEl.value || '').trim();
       if (MODEL_META[id]) applyModelMeta(id);
       if (!ENABLED_MODELS.length) renderEffortStyles();
+      refreshThinkingControls();
     }
     modelEl.addEventListener('change', onModelChange);
     modelEl.addEventListener('input', onModelChange);
@@ -644,6 +702,7 @@
       MODEL_META = {};
       ENABLED_MODELS = [];
       EFFORT_STYLES = {};
+      THINKING_MODES=Object.create(null);thinkingSupported=false;
       A.setHeader({
         actions: '<button class="admin-btn" id="reloadTopBtn" type="button">' + A.icon('refresh') + '重新加载</button>' +
           '<button class="admin-btn primary" id="saveTopBtn" type="button">' + A.icon('check') + '保存</button>'

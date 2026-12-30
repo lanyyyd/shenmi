@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -125,40 +126,103 @@ func aiStreamReply(a *App, userID, aid int64, isPrivate bool, trigger map[string
 		msgs = append(msgs, aiBuildMessages(a, room, true, int(asInt(cfg["max_context"])))...)
 	}
 
-	var toVal any
-	if isPrivate {
-		toVal = userID
+	opts.ThinkingMode = aiThinkingMode(cfg, opts.Model, isPrivate)
+	live := &aiLive{id: sid, room: room, name: aiName, avatar: aiAvatar, bot: aid, target: target, started: time.Now()}
+	aiSendFrame(a, target, a.liveAI.start(live))
+	defer a.liveAI.remove(live)
+	send := func(phase, text, status string, truncated bool) {
+		if f := a.liveAI.frame(live, phase, text, status, truncated); f != nil {
+			aiSendFrame(a, target, f)
+		}
 	}
-	aiSendFrame(a, target, map[string]any{
-		"type": "ai_stream", "phase": "start", "streamId": sid, "room": room,
-		"fromId": aid, "fromName": aiName, "fromAvatar": aiAvatar,
-		"toId": toVal, "createdAt": nowMs(),
-	})
-
-	var full, buf strings.Builder
-	lastSent := time.Now()
+	var full, answerBuf, summaryBuf, lateSummary strings.Builder
+	var summaryEndedMs int64
+	var lateTruncated bool
+	var summaryRunes int
+	var truncatePending, summaryClosed, summaryStarted bool
+	lastAnswer, lastSummary := time.Now(), time.Time{}
+	flushSummary := func() {
+		if summaryBuf.Len() > 0 || truncatePending {
+			send("thinking", summaryBuf.String(), "", truncatePending)
+			summaryBuf.Reset()
+			truncatePending = false
+			lastSummary = time.Now()
+		}
+	}
+	flushAnswer := func() {
+		if answerBuf.Len() > 0 {
+			send("delta", answerBuf.String(), "", false)
+			answerBuf.Reset()
+			lastAnswer = time.Now()
+		}
+	}
+	endSummary := func(status string) {
+		if !summaryClosed {
+			summaryClosed = true
+			summaryEndedMs = time.Since(live.started).Milliseconds()
+			flushSummary()
+			if summaryStarted {
+				send("thinking_end", "", status, false)
+			}
+		}
+	}
 	errText := ""
 	emit := func(kind, text string) {
 		switch kind {
+		case "thinking":
+			if (summaryRunes >= aiSummaryLimit && live.truncated) || lateTruncated {
+				return
+			}
+			if text == "" || (!summaryStarted && strings.TrimSpace(text) == "") {
+				return
+			}
+			idx := 0
+			for idx < len(text) && summaryRunes < aiSummaryLimit {
+				_, n := utf8.DecodeRuneInString(text[idx:])
+				idx += n
+				summaryRunes++
+			}
+			summaryStarted = true
+			// A few compatible gateways send a final summary after answer deltas.
+			// Do not reopen the thinking UI or restart its timer; include these
+			// public fragments, under the same cap, in the authoritative final row.
+			if summaryClosed {
+				lateSummary.WriteString(text[:idx])
+				lateTruncated = idx < len(text)
+				return
+			}
+			summaryBuf.WriteString(text[:idx])
+			truncatePending = truncatePending || idx < len(text)
+			if time.Since(lastSummary) >= 100*time.Millisecond || truncatePending {
+				flushSummary()
+			}
 		case "delta":
+			if text == "" {
+				return
+			}
+			endSummary("completed")
 			full.WriteString(text)
-			buf.WriteString(text)
-			if time.Since(lastSent) >= 60*time.Millisecond {
-				aiSendFrame(a, target, map[string]any{"type": "ai_stream", "phase": "delta", "streamId": sid, "text": buf.String()})
-				buf.Reset()
-				lastSent = time.Now()
+			answerBuf.WriteString(text)
+			if time.Since(lastAnswer) >= 60*time.Millisecond {
+				flushAnswer()
 			}
 		case "error":
 			errText = text
+			endSummary("interrupted")
+			flushAnswer()
 			if full.Len() == 0 {
-				aiSendFrame(a, target, map[string]any{"type": "ai_stream", "phase": "error", "streamId": sid, "text": text})
+				send("error", text, "interrupted", false)
 			}
 		}
 	}
 	usagePrompt := aiStreamCall(a, msgs, opts, emit)
-	if buf.Len() > 0 {
-		aiSendFrame(a, target, map[string]any{"type": "ai_stream", "phase": "delta", "streamId": sid, "text": buf.String()})
+	if errText != "" || full.Len() == 0 {
+		endSummary("interrupted")
+	} else {
+		endSummary("completed")
 	}
+	flushAnswer()
+
 	if isPrivate && usagePrompt > 0 {
 		execUpdate("UPDATE ai_context_state SET last_prompt_tokens = ?, updated_at = ? WHERE user_id = ? AND ai_id = ?",
 			usagePrompt, nowMs(), userID, aid)
@@ -179,11 +243,25 @@ func aiStreamReply(a *App, userID, aid int64, isPrivate bool, trigger map[string
 	if isPrivate {
 		toPtr = &userID
 	}
-	rep := chatInsertChat(a, aid, "text", final, nil, toPtr, "", 0)
+	a.liveAI.mu.Lock()
+	summary := live.summaryInfo()
+	a.liveAI.mu.Unlock()
+	if lateSummary.Len() > 0 || lateTruncated {
+		if summary == nil {
+			summary = &aiPublicThinking{Status: "completed", DurationMs: summaryEndedMs}
+		}
+		summary.Text += lateSummary.String()
+		summary.Truncated = summary.Truncated || lateTruncated
+	}
+	if summary != nil && errText != "" {
+		summary.Status = "interrupted"
+	}
+	rep := chatInsertMeta(a, aid, "text", final, nil, toPtr, "", 0, "", sid, summary)
+	a.liveAI.remove(live)
 	if rep == nil {
+		send("discard", "最终消息未保存，请重试", "interrupted", false)
 		return
 	}
-	rep["streamId"] = sid
 	chatBroadcastChat(a, rep)
 }
 
@@ -437,6 +515,7 @@ func aiChoices(obj map[string]any) []map[string]any {
 type aiCallOpts struct {
 	Model           string
 	ReasoningEffort string
+	ThinkingMode    string // zero or off: no public summary channel
 	MaxTokens       int64
 }
 
@@ -470,6 +549,14 @@ func aiStreamCall(a *App, msgs []any, opts aiCallOpts, emit func(kind, text stri
 	if eff := strings.TrimSpace(opts.ReasoningEffort); eff != "" {
 		body["reasoning_effort"] = eff
 	}
+	if opts.ThinkingMode == "openrouter_summary" {
+		v := map[string]any{"summary": "auto"}
+		if effort, ok := body["reasoning_effort"]; ok {
+			v["effort"] = effort
+			delete(body, "reasoning_effort")
+		}
+		body["reasoning"] = v
+	}
 	if t := aiFloatOr(cfg["temperature"], 0); t > 0 {
 		body["temperature"] = t
 	}
@@ -489,8 +576,7 @@ func aiStreamCall(a *App, msgs []any, opts aiCallOpts, emit func(kind, text stri
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 300))
-		log.Printf("AI 流式调用失败 HTTP %d: %s", resp.StatusCode, string(b))
+		log.Printf("AI 流式调用失败 HTTP %d", resp.StatusCode)
 		emit("error", fmt.Sprintf("（小火人调用失败：HTTP %d）", resp.StatusCode))
 		return 0
 	}
@@ -504,54 +590,83 @@ func aiStreamCall(a *App, msgs []any, opts aiCallOpts, emit func(kind, text stri
 		}
 	}
 
+	var textFilter, summaryFilter aiPublicTextFilter
+	output := func(msg map[string]any, fallback string) {
+		if opts.ThinkingMode == "openrouter_summary" || opts.ThinkingMode == "public_summary" {
+			if v := summaryFilter.write(aiPublicSummary(msg), false); v != "" {
+				emit("thinking", v)
+			}
+		}
+		text := aiAnswerText(msg)
+		if text == "" {
+			text = fallback
+		}
+		if v := textFilter.write(text, false); v != "" {
+			emit("delta", v)
+		}
+	}
+	finishOutput := func() {
+		if v := summaryFilter.write("", true); v != "" {
+			emit("thinking", v)
+		}
+		if v := textFilter.write("", true); v != "" {
+			emit("delta", v)
+		}
+	}
 	ctype := strings.ToLower(resp.Header.Get("Content-Type"))
 	if strings.Contains(ctype, "json") && !strings.Contains(ctype, "event-stream") {
 		var data map[string]any
-		_ = json.NewDecoder(resp.Body).Decode(&data)
+		if err := json.NewDecoder(io.LimitReader(resp.Body, 16<<20)).Decode(&data); err != nil || data["error"] != nil {
+			emit("error", "（小火人接口返回异常，请重试）")
+			return 0
+		}
 		readUsage(data)
 		if choices := aiChoices(data); len(choices) > 0 {
 			msg, _ := choices[0]["message"].(map[string]any)
-			if text := asStr(msg["content"]); text != "" {
-				emit("delta", text)
-			}
+			output(msg, "")
 		}
+		finishOutput()
 		return promptTokens
 	}
-
 	sc := bufio.NewScanner(resp.Body)
 	sc.Buffer(make([]byte, 64*1024), 4<<20)
+	finished := false
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
 		if !strings.HasPrefix(line, "data:") {
 			continue
 		}
-		data := strings.TrimSpace(line[5:])
-		if data == "" {
+		d := strings.TrimSpace(line[5:])
+		if d == "" {
 			continue
 		}
-		if data == "[DONE]" {
+		if d == "[DONE]" {
+			finished = true
 			break
 		}
 		var obj map[string]any
-		if json.Unmarshal([]byte(data), &obj) != nil {
+		if json.Unmarshal([]byte(d), &obj) != nil {
 			continue
 		}
+		if obj["error"] != nil {
+			emit("error", "（小火人回复中断，请重试）")
+			return promptTokens
+		}
 		readUsage(obj)
-		for _, ch := range aiChoices(obj) {
-			piece := ""
-			if delta, ok := ch["delta"].(map[string]any); ok {
-				piece = asStr(delta["content"])
-			}
-			if piece == "" {
-				piece = asStr(ch["text"])
-			}
-			if piece != "" {
-				emit("delta", piece)
+		if choices := aiChoices(obj); len(choices) > 0 {
+			ch := choices[0]
+			msg, _ := ch["delta"].(map[string]any)
+			fallback, _ := ch["text"].(string)
+			output(msg, fallback)
+			if reason, _ := ch["finish_reason"].(string); reason != "" {
+				finished = true
 			}
 		}
 	}
-	if err := sc.Err(); err != nil {
-		emit("error", "（小火人开小差了："+err.Error()+"）")
+	finishOutput()
+	if sc.Err() != nil || !finished {
+		emit("error", "（小火人回复中断，请重试）")
 	}
+
 	return promptTokens
 }

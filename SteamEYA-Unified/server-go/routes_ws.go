@@ -78,13 +78,19 @@ func registerWSRoutes(a *App) {
 			conn: conn, connID: connID, userID: asInt(user["id"]),
 			username: asStr(user["username"]), nickname: nickname, deviceID: deviceID,
 		}
+		// Queue new live broadcasts behind ready + authorized cumulative snapshots.
+		// Only this client's writer is paused, not the hub or other connections.
+		client.mu.Lock()
 		a.hub.add(client)
-
-		client.send(map[string]any{
+		client.sendLocked(map[string]any{
 			"type": "ready", "chatV2": true, "userId": asInt(user["id"]), "username": asStr(user["username"]),
 			"nickname": asStr(user["nickname"]), "avatar": asStr(user["avatar"]),
 			"displayName": displayNameOf(user), "connId": connID,
 		})
+		for _, m := range a.liveAI.snapshots(client.userID) {
+			client.sendLocked(m)
+		}
+		client.mu.Unlock()
 		a.hub.broadcastOnline()
 
 		defer func() {
