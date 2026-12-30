@@ -133,7 +133,7 @@ internal fun SearchDialog(
         }
         LazyColumn(Modifier.weight(1f)) {
             items(rows.filter { it.id !in model.tombstones }, key = { it.id }) { m ->
-                Row(Modifier.fillMaxWidth().clickable { pick(m) }.padding(14.dp)) {
+                Row(Modifier.fillMaxWidth().testTag("history-result-${m.id}").clickable { pick(m) }.padding(14.dp)) {
                     Avatar(m.fromName, m.fromAvatar, m.fromId, size = 40.dp)
                     Column(Modifier.padding(start = 12.dp).weight(1f)) {
                         Text(if (room == null) "${model.title(m.room)} · ${m.fromName}" else m.fromName,

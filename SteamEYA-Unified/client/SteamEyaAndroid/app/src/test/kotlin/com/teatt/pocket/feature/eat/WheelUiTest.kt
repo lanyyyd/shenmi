@@ -7,6 +7,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.ui.test.*
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.junit4.createComposeRule
 import com.teatt.pocket.core.Api
 import mockwebserver3.*
@@ -50,7 +51,11 @@ class WheelUiTest {
     }
     @After fun close(){ screen.runOnIdle {active=false};Api.useLocalGatewayForTests(null);server.close() }
     private fun waitText(text:String,substring:Boolean=false){
-        screen.waitUntil(15_000){shadowOf(Looper.getMainLooper()).idle();screen.onAllNodesWithText(text,substring=substring).fetchSemanticsNodes().isNotEmpty()}
+        try {
+            screen.waitUntil(15_000){shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(24));screen.onAllNodesWithText(text,substring=substring).fetchSemanticsNodes().isNotEmpty()}
+        } catch(e:Throwable) {
+            throw AssertionError("等待 [$text]，UI："+screen.onAllNodes(isRoot(),useUnmergedTree=true).printToString(maxDepth=20),e)
+        }
     }
     private fun tap(s:String){screen.onNodeWithText(s).performClick()}
     @Test fun restaurantRequiresActualConfirmationAndNoWriteOnCancel(){
@@ -67,7 +72,7 @@ class WheelUiTest {
         screen.onNodeWithText("开始转盘").performScrollTo().performClick();waitText("就喝这个");tap("就喝这个");waitText("我今天的饮品：白开水（仅本机）")
         screen.onNodeWithText("今天喝点啥 ▾").performScrollTo().performClick()
         tap("朋友的轮盘 · @alice");waitText("朋友的轮盘 ▾");screen.onNodeWithText("编辑").assertDoesNotExist()
-        screen.onNodeWithText("开始转盘").performScrollTo().performClick();waitText("抽到：保留");tap("查看各项实际概率");waitText("暂停   0%")
+        screen.onNodeWithText("开始转盘").performScrollTo().performSemanticsAction(SemanticsActions.OnClick);waitText("抽到：保留");screen.onNodeWithText("查看各项实际概率").performScrollTo().performSemanticsAction(SemanticsActions.OnClick);waitText("暂停   0%")
         assertFalse(calls.any{it.startsWith("POST")})
     }
     @Test fun backgroundDraftSurvivesAndStaleVersionCannotBeSaved(){

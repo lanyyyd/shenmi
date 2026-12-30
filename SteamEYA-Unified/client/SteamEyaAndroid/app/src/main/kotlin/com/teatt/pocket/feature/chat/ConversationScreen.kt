@@ -82,6 +82,7 @@ private fun ConversationBody(model: ChatModel, room: String, covered: Boolean,
     var contact by remember { mutableStateOf<Person?>(null) }
     var menu by remember { mutableStateOf<ChatMessage?>(null) }
     var packet by remember { mutableLongStateOf(0) }
+    var invite by remember(model, room) { mutableStateOf<ChatMessage?>(null) }
     var panel by remember { mutableStateOf(Panel.NONE) }
     var composerDialog by remember { mutableStateOf(false) }
     val list = rememberLazyListState()
@@ -94,7 +95,7 @@ private fun ConversationBody(model: ChatModel, room: String, covered: Boolean,
     var leaving by remember { mutableStateOf(false) }
     var draggingBack by remember { mutableStateOf(false) }
     val visible = !leaving && !draggingBack && !covered && overlay == null && contact == null && menu == null && media == null &&
-        packet == 0L && !composerDialog
+        packet == 0L && invite == null && !composerDialog
     DisposableEffect(visible) {
         model.conversationVisible = visible
         onDispose { model.conversationVisible = false }
@@ -163,7 +164,7 @@ private fun ConversationBody(model: ChatModel, room: String, covered: Boolean,
             }
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 com.teatt.pocket.feature.profile.appearance.AccountChatWallpaper(Modifier.matchParentSize())
-                ChatTimeline(model, room, list, visible, onTap = ::hideInput, onLongPress = {
+                ChatTimeline(model, room, list, visible, invite.takeUnless { covered }, onInvite = { hideInput(); invite = it }, onTap = ::hideInput, onLongPress = {
                     menu = it
                 }, onMedia = { hideInput(); show(it) }, onPacket = { packet = it }, onProfile = { contact = it },
                     onMention = { if (hall && it.id != model.me) mention(it) })
@@ -215,6 +216,11 @@ private fun ConversationBody(model: ChatModel, room: String, covered: Boolean,
         MediaDialog(model, item) { show(null) }
     }
     if (packet > 0) PacketDialog(model, packet) { packet = 0 }
+    invite?.let { item ->
+        if (model.tombstones.containsKey(item.id) || covered || model.room != item.room ||
+            model.connection == Connection.EXPIRED) LaunchedEffect(item.id) { invite = null }
+        else InviteDetail(model.invites, item) { invite = null }
+    }
 }
 
 internal fun ChatMessage.bubbleKey(me: Int): String = when {
@@ -234,7 +240,7 @@ private data class ViewportSample(val ids: Set<Long>, val position: Pair<Int,Int
 @Composable
 private fun BoxScope.ChatTimeline(
     model: ChatModel, room: String, list: LazyListState, visible: Boolean,
-    onTap: () -> Unit, onLongPress: (ChatMessage) -> Unit, onMedia: (ChatMessage) -> Unit,
+    openedInvite: ChatMessage?, onInvite: (ChatMessage) -> Unit, onTap: () -> Unit, onLongPress: (ChatMessage) -> Unit, onMedia: (ChatMessage) -> Unit,
     onPacket: (Long) -> Unit, onProfile: (Person) -> Unit, onMention: (Person) -> Unit
 ) {
     val pending = model.queue.items.toMap() + model.confirming
@@ -250,6 +256,28 @@ private fun BoxScope.ChatTimeline(
     })
     val scope = rememberCoroutineScope()
     val view = remember(room) { Viewport() }
+    // Observe only the invite cards actually on screen (or the currently open detail).
+    // Sheet visibility does not advance the unread cursor. Background stops all detail reads.
+    val owner = remember(model,room) { Any() }
+    DisposableEffect(model, owner) { onDispose { model.invites.detach(owner) } }
+    LaunchedEffect(owner, visible, openedInvite, model.foreground, model.connection == Connection.EXPIRED, model.room) {
+        if (!model.foreground || model.connection == Connection.EXPIRED || model.room != room) {
+            model.invites.detach(owner)
+            return@LaunchedEffect
+        }
+        snapshotFlow {
+            if (openedInvite != null && openedInvite.id !in model.tombstones) listOf(openedInvite)
+            else if (!visible) emptyList()
+            else list.layoutInfo.visibleItemsInfo.mapNotNull { byKey[it.key as? String] }
+                .filter { it.eatInviteId > 0 && it.room == room && !it.recalled }
+        }.collect { model.invites.watch(owner, room, it) }
+    }
+    // A lost socket must not freeze an open card. Do not poll during a healthy stream.
+    LaunchedEffect(owner, visible, openedInvite, model.foreground, model.connection) {
+        if (!model.foreground || (!visible && openedInvite == null) || model.connection == Connection.CONNECTED ||
+            model.connection == Connection.EXPIRED) return@LaunchedEffect
+        while (true) { delay(20_000); model.invites.refreshOwned(owner) }
+    }
     val motion = LocalMotion.current
     val bottom by remember { derivedStateOf { !list.canScrollBackward && !model.newer } }
     var highlight by remember { mutableLongStateOf(0) }
@@ -371,7 +399,7 @@ private fun BoxScope.ChatTimeline(
                     if (msg.kind == "redpacket") .16f else .045f) else Modifier
             Box(entry) {
                 MessageBubble(model, msg, pending[msg.clientId], time, highlight > 0 && highlight == msg.id,
-                    onLongPress, onMedia, onPacket, onProfile, onMention)
+                    onLongPress, onMedia, onPacket, onProfile, onMention, onInvite)
             }
         }
         item("earlier") {

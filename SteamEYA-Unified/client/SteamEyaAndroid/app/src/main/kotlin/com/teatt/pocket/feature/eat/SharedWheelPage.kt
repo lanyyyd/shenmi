@@ -16,6 +16,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
@@ -136,7 +137,7 @@ private fun WheelSurface(token: String, topInset: Dp, refreshTick: Int, foregrou
                     val now = LocalDate.now().toString()
                     prefs.edit().putString("$pref:date",now).putString("$pref:drink",drink).apply()
                     todayDrink=drink; onToast("已记下今天的饮品")
-                },{ state=it; tick++; onToast("已确认用餐任务") })
+                },{ state=it; tick++; onToast("已确认用餐任务") },onToast)
             }
             if(w.kind=="food") {
                 val task=state?.task
@@ -160,7 +161,7 @@ private fun WheelSurface(token: String, topInset: Dp, refreshTick: Int, foregrou
 private fun visibilityLabel(s:String)=when(s){"public"->"公开";"selected"->"指定成员可见";else->"仅自己可见"}
 
 @Composable
-private fun WheelRound(w:EatWheel, options:List<Wedge>, token:String, account:Int, todayDrink:String, onDrink:(String)->Unit, onConfirm:(EatTaskState)->Unit) {
+private fun WheelRound(w:EatWheel, options:List<Wedge>, token:String, account:Int, todayDrink:String, onDrink:(String)->Unit, onConfirm:(EatTaskState)->Unit, onToast:(String)->Unit) {
     val pool=remember(options){slices(options)}
     var picked by remember { mutableStateOf<Slice?>(null) }
     var confirm by remember { mutableStateOf<EatTask?>(null) }
@@ -168,6 +169,11 @@ private fun WheelRound(w:EatWheel, options:List<Wedge>, token:String, account:In
     var looking by remember { mutableStateOf(false) }
     var err by remember { mutableStateOf("") }
     var showOdds by remember { mutableStateOf(false) }
+    // Personal, ephemeral share state for this exact draw. Wheel/version/account changes
+    // already dispose WheelRound. Never carry a private result into another account.
+    var drawNumber by remember { mutableIntStateOf(0) }
+    var showShare by remember { mutableStateOf(false) }
+    val shareKeys = remember(drawNumber) { InviteShareKeys() }
     val angle=remember{Animatable(0f)}
     val scope=rememberCoroutineScope(); val motion=LocalMotion.current; val haptic=tapFeedback()
     if(pool.isNotEmpty()) WheelFace(pool,{angle.value})
@@ -183,7 +189,7 @@ private fun WheelRound(w:EatWheel, options:List<Wedge>, token:String, account:In
                 val dest=next.landing.toFloat()
                 val delta=(dest-angle.value+360f)%360f
                 if(motion.full) angle.animateTo(angle.value+1440f+delta,tween(2450,easing=CubicBezierEasing(.16f,.9f,.18f,1f)))
-                angle.snapTo(dest); picked=next
+                angle.snapTo(dest); picked=next; drawNumber++
             } finally {busy=false}
         }
     }
@@ -196,6 +202,13 @@ private fun WheelRound(w:EatWheel, options:List<Wedge>, token:String, account:In
         }) { Text("选择用餐范围并确认") }
         else if(w.kind=="drink") OutlinedButton(onClick={onDrink(landed.wedge.name)}, enabled=todayDrink!=landed.wedge.name) { Text(if(todayDrink==landed.wedge.name) "已记为今日饮品" else "就喝这个") }
         else Text("这是选择建议，不会生成用餐任务。",style=MaterialTheme.typography.bodySmall)
+        OutlinedButton(onClick={showShare=true},enabled=!looking,modifier=Modifier.fillMaxWidth().testTag("open-invite-picker")) {
+            Text("分享到聊天室")
+        }
+        if (showShare) InviteShareDialog(token, w.kind, landed.wedge, shareKeys,
+            onDismiss={showShare=false}, onSent={ target ->
+                showShare=false; onToast("邀请已发送至$target")
+            })
     }
     if(err.isNotEmpty()) Text(err,color=MaterialTheme.colorScheme.error)
     if(w.kind=="custom") {

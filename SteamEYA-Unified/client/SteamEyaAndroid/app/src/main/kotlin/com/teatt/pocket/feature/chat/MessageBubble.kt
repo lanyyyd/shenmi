@@ -24,6 +24,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -47,7 +48,7 @@ import kotlinx.serialization.json.JsonObject
 internal fun MessageBubble(
     model: ChatModel, message: ChatMessage, outgoing: Outgoing?, showTime: Boolean, highlighted: Boolean,
     onMenu: (ChatMessage) -> Unit, onMedia: (ChatMessage) -> Unit, onPacket: (Long) -> Unit,
-    onProfile: (Person) -> Unit, onMention: (Person) -> Unit
+    onProfile: (Person) -> Unit, onMention: (Person) -> Unit, onInvite: (ChatMessage) -> Unit = {}
 ) {
     val mine = message.fromId == model.me
     val hall = message.room == HALL
@@ -59,6 +60,7 @@ internal fun MessageBubble(
     val width = LocalConfiguration.current.screenWidthDp.dp
     val limit = (width * .68f).coerceAtMost(500.dp)
     val packet = message.kind == "redpacket" && message.packetId > 0L
+    val invitation = message.eatInviteId > 0 && message.eatInviteId == message.id && !message.recalled
     val shape = RoundedCornerShape(
         topStart = if (mine) 18.dp else 5.dp,
         topEnd = if (mine) 5.dp else 18.dp, bottomStart = 18.dp, bottomEnd = 18.dp
@@ -111,18 +113,19 @@ internal fun MessageBubble(
                 }
                 val picture = message.kind == "image" || message.kind == "sticker"
                 val tint = when {
-                    packet || picture -> Color.Transparent
+                    packet || picture || invitation -> Color.Transparent
                     mine -> colors.primaryContainer
                     else -> colors.surface
                 }
                 val sourceBounds = remember { BubbleOrigin() }
                 val cardOrigin = LocalBubbleOrigin.current
-                val card = packet || message.kind == "file" || message.kind == "video"
+                val card = packet || invitation || message.kind == "file" || message.kind == "video"
                 val measure = if (card) Modifier.onGloballyPositioned {
                     sourceBounds.bounds = it.boundsInWindow()
                 } else Modifier
-                Box(Modifier.then(measure).pressMotion().clip(shape).background(tint)
+                Box(Modifier.then(measure).then(if (invitation) Modifier.testTag("invite-card-${message.id}") else Modifier).pressMotion().clip(shape).background(tint)
                     .combinedClickable(
+                        onClickLabel = if (invitation) "打开同行邀请" else null,
                         onLongClickLabel = "消息选项", onLongClick = {
                             cardOrigin?.bounds = sourceBounds.bounds
                             onMenu(message)
@@ -131,6 +134,7 @@ internal fun MessageBubble(
                             cardOrigin?.bounds = sourceBounds.bounds
                             when {
                                 outgoing != null -> onMenu(message)
+                                invitation -> onInvite(message)
                                 packet -> onPacket(message.packetId)
                                 message.filePath.isNotBlank() -> onMedia(message)
                                 else -> onMenu(message)
@@ -138,6 +142,7 @@ internal fun MessageBubble(
                         }
                     )) {
                     when {
+                        invitation -> InviteBubble(message, model.invites.cards[message.eatInviteId])
                         packet -> PacketBubble(model.packets[message.packetId] ?: message.packet)
                         picture -> {
                             val image = message.fileThumb.ifBlank { message.filePath }

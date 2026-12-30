@@ -87,6 +87,7 @@ class ChatModel(
         private set
     private val arrivals = linkedMapOf<Long, Long>()
     fun justArrived(id: Long) = arrivals[id]?.let { android.os.SystemClock.uptimeMillis() - it in 0..450 } == true
+    internal val invites = InviteDeck(scope, me, session.token)
     internal val ai = PrivateAi(api)
     internal val compressing = mutableStateMapOf<String, String>()
     internal val streamOrder = mutableStateMapOf<String, Long>()
@@ -142,6 +143,7 @@ class ChatModel(
         if (!root.isActive) return
         val savedDrafts = drafts
         sockets.stop()
+        invites.clear()
         root.cancel()
         alerts.clear()
         // 在所有旧账号任务结束后再关库，最后一笔草稿也要落盘。
@@ -157,10 +159,13 @@ class ChatModel(
         val was = foreground
         foreground = resumed
         if (!resumed) {
+            // Roster and privileges are foreground-only, never a durable chat preview.
+            invites.clear()
             persistDrafts()
             readJob?.cancel()
             banner = null
         } else if (!was && loaded.isCompleted) {
+            invites.refreshVisible()
             if (connection == Connection.CONNECTED) refresh() else sockets.reconnect()
         }
     }
@@ -193,6 +198,8 @@ class ChatModel(
 
     private fun onState(value: Connection) {
         connection = value
+        if (value == Connection.CONNECTED) invites.refreshVisible()
+        if (value == Connection.EXPIRED) invites.clear()
         queue.connection(value == Connection.CONNECTED, extended)
         if (value == Connection.RETRYING || value == Connection.EXPIRED) {
             streams.clear(); compressing.clear(); streamOrder.clear()
@@ -266,7 +273,7 @@ class ChatModel(
             batch.recalled(timeline, me, mine[active], removed)
             firstUnread = batch.remaining
         }
-        removed.forEach { tombstones[it] = true }
+        removed.forEach { tombstones[it] = true; invites.forget(it) }
         timeline = timeline.map { if (it.id in removed) it.recalledFor(me) else it }
         latest.values.toList().filter { it.id in removed }.forEach { latest[it.room] = it.recalledFor(me) }
         if (banner?.message?.id in removed) banner = null
@@ -274,6 +281,12 @@ class ChatModel(
 
     private suspend fun onEvent(data: JsonObject) {
         when (data.str("type")) {
+            "eat_invite_update" -> {
+                val id = data.long("inviteId")
+                val target = data.str("room")
+                if (foreground && id > 0 && id == data.long("messageId") && target == room && target.visibleTo(me))
+                    invites.invalidate(target, id)
+            }
             "online" -> presence(data)
             "chat", "chat_ack" -> {
                 val ack = data.str("type") == "chat_ack"
